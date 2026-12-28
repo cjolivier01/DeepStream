@@ -39,6 +39,7 @@ artifacts/
 *.tar.gz
 *.tgz
 *.zip
+*.tbz2
 
 # Debian packages built locally; `make publish` writes the Ubuntu 26.04
 # compatibility deb to the repo root, and build/package.sh writes to build/
