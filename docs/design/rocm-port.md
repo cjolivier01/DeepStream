@@ -101,32 +101,67 @@ The machine-readable contract is [`rocm-parity.schema.json`](rocm-parity.schema.
 validated by `scripts/validate_rocm_parity.py` before PR0A ledger population.
 The validator has negative fixtures for contradictory status/evidence,
 dependencies, assets, manifests, and numerical/performance/stress records.
-Version 2 requires a nonempty baseline, CUDA/AMD install manifests,
-`evaluation_commit`, and component mappings. A semantic validator proves
-bidirectional reconciliation: every baseline item has exactly one disposition,
-every installed artifact maps to a reviewed component, and every component maps
-to a baseline item or reviewed AMD addition. Globally unique IDs resolve to an
-acyclic dependency graph whose prerequisites have current passing evidence at
-the dependent commit.
+Version 2 requires a nonempty baseline, typed evaluation platform and
+applicability mapping, CUDA/AMD install manifests, `evaluation_commit`, a
+content-addressed baseline-run registry, and component mappings. A semantic
+validator proves bidirectional reconciliation: every baseline item has exactly
+one leaf disposition, every installed artifact maps to its reviewed leaf owner,
+and every leaf maps to a baseline item or reviewed AMD addition. A portable
+in-scope baseline requires both AMD positive evidence and current NVIDIA
+regression evidence; only a reviewed AMD-only addition may omit the latter.
+Groups own no source targets, assets, or installed artifacts. A source-less
+disposition does not waive the build record for a built implementation, and a
+separate no-installed-artifact disposition covers genuine header/test-only
+leaves. Build outputs match manifested paths and digests for the same backend,
+root, and install digest.
+
+Each logical package-set record reconciles exactly the backend install
+manifest. Its payload inventory accounts for every installed artifact,
+reviewed asset payload, and reviewed package-metadata file with no additions or
+omissions. Packaged assets match the registry's reviewed digest and require
+AMD-use plus redistribution permission on AMD. Required runtime assets are
+packaged or have an explicit external disposition for each consuming backend.
+Dependency replacements carry immutable version/revision, destination, license,
+consumer, and generated Debian dependency dispositions.
 
 Components are groups or leaves. Groups have nonempty children and derived
 summaries only; leaves own behavior/build validation with nonempty behavior
 coverage. Behaviors inherit their leaf's `portability` and `applicability`, and
-leaf/group status is derived from all descendants. Full parity rejects every
+leaf/group status uses one shared reducer with validation precedence
+`failed`, `blocked-external`, `unverified`, `passed`. Full parity rejects every
 applicable portable leaf that is open, failed, unverified, or
-`blocked-external`. Reviewer-approved NVIDIA-only leaves require scoped
-rationale, criterion, reviewer, platform, and passing AMD negative-test IDs and
-do not enter the portable pass numerator. External blockers require evidence,
-remedy, and reviewer.
+`blocked-external`. A not-applicable exclusion requires matching typed baseline
+scope, two distinct reviewers, and passing AMD tests explicitly marked
+`negative`. Reviewer-approved NVIDIA-only leaves require scoped rationale,
+criterion, reviewer, platform, and passing AMD negative-test IDs and do not
+enter the portable pass numerator. Positive implementation tests cannot double
+as negative evidence. External blockers require evidence, remedy, and reviewer.
 
 Every pass requires current backend-qualified validation runs, unique test IDs,
 exact expected-ID coverage, JUnit/artifact/input digests, and counts summing to
-expected with all selected cases passed. Skips, xfails/xpasses, codegen-only,
-and missing assets/bindings map to `unverified`. Numerical behaviors require a
-typed oracle with units, datatype, comparator, reference/result digests, sample
-counts, thresholds, and measured values. Performance and stress passes require
-the typed records defined in section 10. `depends_on` requires current passing
-prerequisite evidence, not merely a merged owner PR.
+expected with all selected cases passed. Each test names its covered behavior
+IDs, owning artifact paths, and `positive`, `negative`, or `informational`
+evidence role. Every required run kind is satisfied independently for every
+required backend and behavior in ordinary and full-parity validation. Any
+failed or unverified current result associated with a passed leaf blocks it;
+supplied performance and stress records are checked even when optional.
+Skips, xfails/xpasses, codegen-only, and missing assets/bindings map to
+`unverified`.
+
+Numerical behaviors require one typed oracle per validator-required metric and
+scope: per-element tensors, per-plane image error/PSNR, overall and per-class
+detector/classifier/segmentation metrics, and all tracker metrics including ID
+switches. PR1 completes the registry for codec, audio, and other specialized
+profiles. Each oracle binds units, datatype, comparator, sample counts,
+reference/result digests, and a CUDA baseline-run identity. Thresholds resolve
+to validator-known versioned policies rather than ledger-supplied limits;
+relaxations require two distinct reviewers and distributional evidence.
+Performance and stress passes require the typed records defined in section 10,
+including the designated canonical full-acceptance stress behavior.
+`depends_on` has build/runtime/negative-evidence and backend semantics. Positive
+prerequisites require current positive implementation and test evidence on each
+consumer backend, recursively through groups; negative dependencies use actual
+expected-rejection tests.
 
 ## 2. Current constraints confirmed by inspection
 
@@ -1669,24 +1704,30 @@ Then run the complete ledger, including:
   ReID embedding/Rank-1 thresholds recorded per workload on identical datasets
   and aggregation rules rather than frame-visual checks only;
 - a machine-readable performance record for every end-to-end workload, with
-  configuration/install/asset digests, fixed-host AMD baseline backend/commit and
-  matching current hardware/toolchain digests, positive warmup and measured
+  configuration/install/asset digests and a baseline resolving to the immutable
+  baseline-run registry. Current and baseline records use the same backend,
+  hardware, and toolchain digests; AMD acceptance is AMD-to-AMD and CUDA
+  regression uses its fixed NVIDIA host. Require positive warmup and measured
   frame/time minima, a policy-pinned minimum latency-sample count, enough samples
-  for p50/p95/p99, aggregate and per-stream throughput cross-checks, defined
-  latency endpoints, and peak/retained per-process/device memory from
-  ROCprofiler/ROCtx. Fixed reference hosts enforce explicit AMD-to-AMD regression,
-  peak, and retained memory budgets with `retained <= peak`; cross-GPU CUDA
-  comparisons are informational and subject to the license publication rule;
-- a two-hour four-stream stress run, 100 dynamic add/remove cycles, and 100
-  pipeline restarts. Require continuous per-source progress, fresh output after
-  every re-add, and a fixed nonzero frame count after every restart. Record
-  per-cycle and per-restart source deltas, checkpoint cycle identities, bounded
-  quiescence durations, and final live-object/FD limits, in addition to
-  host/device allocations, live pools, and mappings after quiescence. PR1 pins
-  the cache plateau, numeric growth-slope/growth limits, and final object/FD
-  baselines; leak/tracer reports,
-  missing dumps, insufficient samples, early exit, incomplete cycles, sanitizer
-  failures, and GPU errors fail aggregation.
+  for p50/p95/p99, and ordered aggregate/per-stream percentiles. All streams
+  share the measured interval: aggregate throughput equals frames/time and the
+  sum of per-stream frames/time within the pinned arithmetic tolerance. Define
+  latency endpoints and record peak/retained per-process/device memory from
+  ROCprofiler/ROCtx. Fixed reference hosts enforce explicit regression, peak,
+  and retained memory budgets with `retained <= peak`; cross-GPU CUDA comparisons
+  are informational and subject to the license publication rule;
+- a two-hour four-stream stress run, exactly 100 dynamic add/remove cycles and
+  100 pipeline restarts numbered 1..100. Require continuous per-source progress,
+  fresh output after every re-add, identical source-key sets in every record,
+  and the pinned nonzero per-source frame deltas after every restart. Record an
+  initial checkpoint plus one after every restart with elapsed time and cycle/
+  restart identity, bounded quiescence durations, final live-object/FD limits,
+  host/device allocations, live pools, and mappings after quiescence. Derive
+  resource growth slopes and post-plateau growth from those checkpoints rather
+  than accepting self-reported slopes. PR1 pins the cache plateau, per-resource
+  numeric growth-slope/growth limits, and final object/FD baselines; leak/tracer
+  reports, missing dumps, insufficient samples, early exit, incomplete cycles,
+  sanitizer failures, and GPU errors fail aggregation.
 
 Run the repository's standard NVIDIA build/package and source4 sanity test on an
 NVIDIA host after shared-code changes. A result is marked unverified when the
