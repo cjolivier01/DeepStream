@@ -84,12 +84,24 @@
     },
     "install_manifest": {
       "type": "object",
-      "required": ["id", "backend", "root", "digest", "artifacts"],
+      "required": ["id", "backend", "root", "digest", "rocm_version", "gpu_architecture", "toolchain", "artifacts"],
       "properties": {
         "id": { "$ref": "#/$defs/id" },
         "backend": { "type": "string", "enum": ["amd", "nvidia"] },
         "digest": { "$ref": "#/$defs/digest" },
         "root": { "type": "string", "minLength": 1 },
+        "rocm_version": { "type": "string", "minLength": 1 },
+        "gpu_architecture": { "type": "string", "minLength": 1 },
+        "toolchain": {
+          "type": "object",
+          "required": ["hip_version", "compiler", "migraphx_version"],
+          "properties": {
+            "hip_version": { "type": "string", "minLength": 1 },
+            "compiler": { "type": "string", "minLength": 1 },
+            "migraphx_version": { "type": "string", "minLength": 1 }
+          },
+          "additionalProperties": false
+        },
         "artifacts": {
           "type": "array",
           "items": {
@@ -129,10 +141,17 @@
           "type": "array",
           "items": {
             "type": "object",
-            "required": ["from", "to", "destination", "license", "consumer"],
+            "required": ["from", "to", "disposition", "version", "revision", "destination", "license", "consumer"],
             "properties": {
               "from": { "type": "string", "minLength": 1 },
               "to": { "type": "string", "minLength": 1 },
+              "disposition": {
+                "type": "string",
+                "enum": ["build-only", "bundled-runtime", "debian", "external-runtime"]
+              },
+              "version": { "type": "string", "minLength": 1 },
+              "revision": { "type": "string", "minLength": 1 },
+              "asset_id": { "$ref": "#/$defs/id" },
               "destination": { "type": "string", "minLength": 1 },
               "license": { "type": "string", "minLength": 1 },
               "consumer": { "type": "string", "minLength": 1 }
@@ -147,7 +166,8 @@
       "type": "object",
       "required": [
         "backend", "command", "source_commit", "install_manifest_id",
-        "manifest_digest", "package_digest", "log_digest", "asset_ids", "external_asset_ids"
+        "manifest_digest", "package_digest", "log_digest", "asset_ids", "external_asset_ids",
+        "artifacts", "debian_dependencies", "rocm_version", "gpu_architecture", "toolchain"
       ],
       "properties": {
         "backend": { "type": "string", "enum": ["amd", "nvidia"] },
@@ -157,6 +177,36 @@
         "manifest_digest": { "$ref": "#/$defs/digest" },
         "package_digest": { "$ref": "#/$defs/digest" },
         "log_digest": { "$ref": "#/$defs/digest" },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["path", "digest", "component_id"],
+            "properties": {
+              "path": { "type": "string", "minLength": 1 },
+              "digest": { "$ref": "#/$defs/digest" },
+              "component_id": { "$ref": "#/$defs/id" }
+            },
+            "additionalProperties": false
+          }
+        },
+        "debian_dependencies": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "rocm_version": { "type": "string", "minLength": 1 },
+        "gpu_architecture": { "type": "string", "minLength": 1 },
+        "toolchain": {
+          "type": "object",
+          "required": ["hip_version", "compiler", "migraphx_version"],
+          "properties": {
+            "hip_version": { "type": "string", "minLength": 1 },
+            "compiler": { "type": "string", "minLength": 1 },
+            "migraphx_version": { "type": "string", "minLength": 1 }
+          },
+          "additionalProperties": false
+        },
         "asset_ids": {
           "type": "array", "items": { "$ref": "#/$defs/id" }, "uniqueItems": true
         },
@@ -214,7 +264,7 @@
       "required": [
         "metric", "aggregation", "units", "binding_datatype", "comparator",
         "comparator_version", "reference_digest", "sample_count", "threshold",
-        "policy", "policy_threshold", "reference_value", "measured", "nan_inf_policy"
+        "policy", "policy_threshold", "measured", "nan_inf_policy"
       ],
       "properties": {
         "metric": { "type": "string", "minLength": 1 },
@@ -348,9 +398,9 @@
         },
         {
           "if": {
-            "required": ["numerical"],
+            "required": ["numerical_profile"],
             "properties": {
-              "numerical": { "const": true },
+              "numerical_profile": { "not": { "const": "non-numerical" } },
               "validation_status": { "const": "passed" }
             }
           },
@@ -579,6 +629,7 @@
           "type": "string",
           "enum": ["unit", "integration", "end-to-end", "performance", "stress"]
         },
+        "informational": { "type": "boolean", "default": false },
         "backend": { "type": "string", "enum": ["amd", "nvidia"] },
         "commit": { "$ref": "#/$defs/commit" },
         "host": { "type": "string", "minLength": 1 },
@@ -633,6 +684,18 @@
         "depends_on": {
           "type": "array", "items": { "$ref": "#/$defs/id" }, "uniqueItems": true
         },
+        "dependency_kinds": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["kind"],
+            "properties": {
+              "kind": { "type": "string", "enum": ["build", "runtime", "negative-evidence"] },
+              "backend": { "type": "string", "enum": ["amd", "nvidia"] }
+            },
+            "additionalProperties": false
+          }
+        },
         "portability": { "type": "string", "enum": ["portable", "nvidia-only"] },
         "applicability": { "type": "string", "enum": ["applicable", "not-applicable"] },
         "applicability_evidence": { "$ref": "#/$defs/applicability_evidence" },
@@ -667,6 +730,15 @@
         "build_method": { "type": "string", "minLength": 1 },
         "assets": {
           "type": "array", "items": { "$ref": "#/$defs/asset" }
+        },
+        "no_installed_artifact_disposition": {
+          "type": "object",
+          "required": ["reviewer", "rationale"],
+          "properties": {
+            "reviewer": { "type": "string", "minLength": 1 },
+            "rationale": { "type": "string", "minLength": 1 }
+          },
+          "additionalProperties": false
         },
         "source_less_disposition": {
           "type": "object",

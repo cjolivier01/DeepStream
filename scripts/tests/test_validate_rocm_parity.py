@@ -68,12 +68,24 @@ def ledger():
             }
         ],
         "install_manifests": [
-            {"id": "amd-manifest", "backend": "amd", "root": "/tmp/amd", "digest": DIGEST, "artifacts": []},
+            {
+                "id": "amd-manifest",
+                "backend": "amd",
+                "root": "/tmp/amd",
+                "digest": DIGEST,
+                "rocm_version": "7.19",
+                "gpu_architecture": "gfx1200",
+                "toolchain": {"hip_version": "7.19", "compiler": "amdclang", "migraphx_version": "2.21"},
+                "artifacts": [],
+            },
             {
                 "id": "nvidia-manifest",
                 "backend": "nvidia",
                 "root": "/tmp/nvidia",
                 "digest": DIGEST,
+                "rocm_version": "7.19",
+                "gpu_architecture": "gfx1200",
+                "toolchain": {"hip_version": "7.19", "compiler": "amdclang", "migraphx_version": "2.21"},
                 "artifacts": [
                     {"path": "libprobe.so", "digest": DIGEST, "component_id": "probe"}
                 ],
@@ -104,6 +116,11 @@ def ledger():
                 "log_digest": DIGEST,
                 "asset_ids": [],
                 "external_asset_ids": [],
+                "artifacts": [],
+                "debian_dependencies": [],
+                "rocm_version": "7.19",
+                "gpu_architecture": "gfx1200",
+                "toolchain": {"hip_version": "7.19", "compiler": "amdclang", "migraphx_version": "2.21"},
             }
         ],
         "components": [component()],
@@ -219,6 +236,9 @@ def mark_passing(data, kind="unit", outcome="passed"):
         amd_manifest["artifacts"].append(
             {"path": "libprobe.so", "digest": DIGEST, "component_id": "probe"}
         )
+    data["package_records"][0]["artifacts"].append(
+        {"path": "libprobe.so", "digest": DIGEST, "component_id": "probe"}
+    )
     node = data["components"][0]
     node["source_targets"] = ["probe.c"]
     node["implementation_status"] = "implemented"
@@ -236,6 +256,10 @@ def add_nvidia_package(data):
     record["backend"] = "nvidia"
     record["install_manifest_id"] = "nvidia-manifest"
     data["package_records"].append(record)
+    build = copy.deepcopy(data["build_records"][0])
+    build["backend"] = "nvidia"
+    build["root"] = "/tmp/nvidia"
+    data["build_records"].append(build)
 
 
 def make_group(child):
@@ -249,7 +273,7 @@ def make_group(child):
                 "validation_status": "passed",
             },
         }.items()
-        if key not in {"behaviors", "validation_runs", "implementation_status", "validation_status", "blocker"}
+        if key not in {"behaviors", "validation_runs", "implementation_status", "validation_status", "blocker", "installed_artifacts"}
     }
 
 
@@ -300,6 +324,7 @@ def test_denied_asset_cannot_pass():
         }
     ]
     node["behaviors"][0]["required_asset_ids"] = ["restricted"]
+    data["package_records"][0]["external_asset_ids"] = ["restricted"]
     mark_passing(data)
     with pytest.raises(ParityError, match="unlicensed AMD asset"):
         validate_ledger(data)
@@ -342,6 +367,7 @@ def test_nested_group_and_group_dependency():
     leaf = data["components"][0]
     group = make_group(leaf)
     group["id"] = "group"
+    group["installed_artifacts"] = []
     group["children"] = [leaf]
     data["components"] = [group]
     validate_ledger(data)
@@ -446,3 +472,50 @@ def test_placeholder_baseline_fails_full_parity():
     data["components"][0]["behaviors"][0]["baseline"] = "unverified"
     with pytest.raises(ParityError, match="placeholder baseline"):
         validate_ledger(data, full_parity=True)
+
+
+def make_oracle(threshold, reference_value=None):
+    oracle = {
+        "metric": "normalized-error",
+        "aggregation": "max",
+        "units": "error",
+        "binding_datatype": "FP32",
+        "comparator": "max-abs-error",
+        "comparator_version": "1",
+        "reference_digest": DIGEST,
+        "sample_count": 1,
+        "threshold": threshold,
+        "policy": {"name": "test-policy", "version": "1", "digest": DIGEST},
+        "policy_threshold": copy.deepcopy(threshold),
+        "measured": {
+            "value": 0.005,
+            "sample_count": 1,
+            "raw_digest": DIGEST,
+            "result_digest": DIGEST,
+        },
+        "nan_inf_policy": "error",
+    }
+    if reference_value is not None:
+        oracle["reference_value"] = reference_value
+    return oracle
+
+
+def test_atol_only_oracle_does_not_require_reference_value():
+    data = ledger()
+    mark_passing(data)
+    behavior = data["components"][0]["behaviors"][0]
+    behavior["numerical_profile"] = "tensor"
+    behavior["numerical"] = True
+    behavior["oracle"] = make_oracle({"atol": 0.01})
+    validate_ledger(data)
+
+
+def test_rtol_requires_reference_value():
+    data = ledger()
+    mark_passing(data)
+    behavior = data["components"][0]["behaviors"][0]
+    behavior["numerical_profile"] = "tensor"
+    behavior["numerical"] = True
+    behavior["oracle"] = make_oracle({"rtol": 0.01})
+    with pytest.raises(ParityError, match="missing reference value"):
+        validate_ledger(data)

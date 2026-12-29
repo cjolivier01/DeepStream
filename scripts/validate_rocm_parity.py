@@ -141,8 +141,7 @@ def _check_finite(value: Any, path: str = "ledger") -> None:
 
 
 def _check_numerical(behavior: dict[str, Any]) -> None:
-    if behavior["numerical_profile"] != "non-numerical":
-        _fail(behavior.get("numerical") is True, f"missing numerical profile for {behavior['id']}")
+    _fail("oracle" in behavior, f"missing oracle for {behavior['id']}")
     oracle = behavior["oracle"]
     _fail(oracle["nan_inf_policy"] != "ignore", f"nonfinite values ignored for {behavior['id']}")
     _fail(
@@ -163,7 +162,11 @@ def _check_numerical(behavior: dict[str, Any]) -> None:
     if "max_value" in threshold:
         _fail(value <= threshold["max_value"], f"numerical maximum missed for {behavior['id']}")
     if "atol" in threshold or "rtol" in threshold:
-        allowed = threshold.get("atol", 0) + threshold.get("rtol", 0) * abs(oracle["reference_value"])
+        relative = 0
+        if "rtol" in threshold:
+            _fail("reference_value" in oracle, f"missing reference value for {behavior['id']}")
+            relative = threshold["rtol"] * abs(oracle["reference_value"])
+        allowed = threshold.get("atol", 0) + relative
         _fail(value <= allowed, f"absolute/relative tolerance missed for {behavior['id']}")
 
 
@@ -294,7 +297,7 @@ def _check_behavior(component: dict[str, Any], behavior: dict[str, Any], assets:
             set(behavior["expected_test_ids"]).issubset(passing),
             f"missing expected {backend} passing evidence for {behavior_id}",
         )
-    if behavior.get("numerical"):
+    if behavior["numerical_profile"] != "non-numerical":
         _check_numerical(behavior)
     if behavior.get("performance_required") or behavior["kind"] == "workflow":
         runs = [run for run in component["validation_runs"] if run["kind"] == "performance" and run["backend"] == "amd"]
@@ -363,6 +366,7 @@ def _check_group_summary(component: dict[str, Any]) -> None:
             f"leaf implementation mismatch for {component['_validation_path']}",
         )
         return
+    _fail(not component["installed_artifacts"], f"group declares artifacts for {component['_validation_path']}")
     children = component["children"]
     child_validations = {_effective_validation(child) for child in children}
     if "failed" in child_validations:
@@ -400,6 +404,7 @@ def _check_packages(
             key = (manifest["backend"], artifact["path"])
             _fail(key not in manifest_artifacts, f"duplicate manifest artifact {key}")
             component = index[artifact["component_id"]]
+            _fail(component["node_type"] == "leaf", f"manifest artifact owned by non-leaf {artifact['component_id']}")
             _fail(artifact["path"] in component["installed_artifacts"], f"undeclared artifact {artifact['path']}")
             manifest_artifacts[key] = artifact
     for component in _leaves(data):
@@ -407,18 +412,32 @@ def _check_packages(
             len(component["installed_artifacts"]) == len(set(component["installed_artifacts"])),
             f"duplicate installed artifact for {component['_validation_path']}",
         )
-        if full_parity and component["validation_status"] == "passed":
+        if component["validation_status"] == "passed":
             for backend in _required_backends(component):
                 for path in component["installed_artifacts"]:
                     _fail((backend, path) in manifest_artifacts, f"missing {backend} artifact {path}")
+                    if full_parity:
+                        package = next((record for record in data["package_records"] if record["backend"] == backend), None)
+                        _fail(package is not None, f"missing {backend} package for {path}")
+                        _fail(any(artifact["path"] == path for artifact in package["artifacts"]), f"missing {backend} package artifact {path}")
             if not component["installed_artifacts"]:
-                _fail("source_less_disposition" in component, f"missing installed artifact for {component['_validation_path']}")
-            build_components = {component_id for record in data["build_records"] for component_id in record["component_ids"]}
-            _fail(
-                component["id"] in build_components or "source_less_disposition" in component,
-                f"missing build record for {component['_validation_path']}",
-            )
+                _fail("no_installed_artifact_disposition" in component, f"missing installed artifact for {component['_validation_path']}")
+            for backend in _required_backends(component):
+                manifest = next(manifest for manifest in data["install_manifests"] if manifest["backend"] == backend)
+                matching = [
+                    record for record in data["build_records"]
+                    if component["id"] in record["component_ids"] and record["backend"] == backend
+                ]
+                _fail(bool(matching), f"missing {backend} build record for {component['_validation_path']}")
+                for record in matching:
+                    _fail(record["root"] == manifest["root"], f"build root mismatch for {backend}")
+                    _fail(record["install_digest"] == manifest["digest"], f"build install digest mismatch for {backend}")
+    packaged_asset_ids = {asset_id for record in data["package_records"] for asset_id in record["asset_ids"]}
+    external_asset_ids = {asset_id for record in data["package_records"] for asset_id in record["external_asset_ids"]}
     for run_owner in _leaves(data):
+        for behavior in run_owner["behaviors"]:
+            for asset_id in behavior["required_asset_ids"]:
+                _fail(asset_id in packaged_asset_ids or asset_id in external_asset_ids, f"required asset {asset_id} lacks package disposition")
         if run_owner["validation_status"] != "passed":
             continue
         for run in run_owner["validation_runs"]:
@@ -431,11 +450,28 @@ def _check_packages(
         _fail(manifest is not None, f"unknown install manifest {record['install_manifest_id']}")
         _fail(manifest["backend"] == record["backend"], "package backend mismatch")
         _fail(manifest["digest"] == record["manifest_digest"], "package manifest digest mismatch")
+        for artifact in record["artifacts"]:
+            component = index[artifact["component_id"]]
+            _fail(artifact["path"] in component["installed_artifacts"], f"package artifact not installed: {artifact['path']}")
+            manifest_artifact = manifest_artifacts.get((record["backend"], artifact["path"]))
+            _fail(manifest_artifact is not None and manifest_artifact["digest"] == artifact["digest"], f"package artifact digest mismatch: {artifact['path']}")
         _fail(not set(record["asset_ids"]).intersection(record["external_asset_ids"]), "asset is both packaged and external")
         for asset_id in record["asset_ids"] + record["external_asset_ids"]:
             _fail(asset_id in assets, f"unknown package asset {asset_id}")
         for asset_id in record["asset_ids"]:
+            _fail(assets[asset_id]["amd_use"]["allowed"], f"AMD use denied for {asset_id}")
             _fail(assets[asset_id]["redistribution"]["allowed"], f"redistribution denied for {asset_id}")
+    for record in data["build_records"]:
+        for replacement in record["dependency_replacements"]:
+            _fail(replacement["consumer"] in index, f"unknown dependency consumer {replacement['consumer']}")
+            if "asset_id" in replacement:
+                _fail(replacement["asset_id"] in assets, f"unknown dependency asset {replacement['asset_id']}")
+            package = next((item for item in data["package_records"] if item["backend"] == record["backend"]), None)
+            _fail(package is not None, f"missing package for dependency {replacement['to']}")
+            if replacement["disposition"] == "debian":
+                _fail(replacement["to"] in package["debian_dependencies"], f"missing Debian dependency {replacement['to']}")
+            else:
+                _fail(replacement["to"] not in package["debian_dependencies"], f"unexpected Debian dependency {replacement['to']}")
     if full_parity:
         backends = {record["backend"] for record in data["package_records"]}
         _fail(backends == {"amd", "nvidia"}, "full parity requires current AMD and NVIDIA packages")
@@ -459,6 +495,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
     baseline_component_ids = set()
     for item in data["baseline_items"]:
         _fail(item["component_id"] in index, f"baseline references unknown component {item['component_id']}")
+        _fail(index[item["component_id"]]["node_type"] == "leaf", f"baseline references non-leaf {item['component_id']}")
         baseline_component_ids.add(item["component_id"])
     for component in leaves:
         if component["id"] not in baseline_component_ids:
@@ -495,7 +532,14 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
     for component in nodes:
         if _effective_validation(component) == "passed":
             for dependency_id in component["depends_on"]:
-                _fail(_effective_validation(index[dependency_id]) == "passed", f"unpassed dependency {dependency_id}")
+                dependency = index[dependency_id]
+                details = component.get("dependency_kinds", {}).get(dependency_id, {"kind": "build"})
+                if details["kind"] == "negative-evidence":
+                    continue
+                _fail(_effective_implementation(dependency) == "implemented", f"unimplemented dependency {dependency_id}")
+                _fail(_effective_validation(dependency) == "passed", f"unpassed dependency {dependency_id}")
+                if "backend" in details:
+                    _fail(details["backend"] in _required_backends(dependency), f"dependency backend mismatch for {dependency_id}")
     if full_parity:
         for component in leaves:
             for behavior in component["behaviors"]:
@@ -503,19 +547,26 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                     raise ParityError(f"external blocker in {component['_validation_path']}")
             if component["portability"] == "portable" and component["applicability"] == "applicable":
                 _fail(component["validation_status"] == "passed", f"unpassed portable component {component['_validation_path']}")
+                for run in component["validation_runs"]:
+                    if not run.get("informational", False):
+                        _fail(
+                            all(test["outcome"] == "passed" for test in run["test_results"]),
+                            f"failed current evidence for {component['_validation_path']}",
+                        )
                 required = set(component["validation_profile"]["required_run_kinds"])
                 if any(behavior["kind"] == "workflow" for behavior in component["behaviors"]):
                     required.update({"integration", "end-to-end", "performance"})
                 if any(behavior.get("stress_required") for behavior in component["behaviors"]):
                     required.add("stress")
-                for kind in required:
-                    runs = [run for run in component["validation_runs"] if run["kind"] == kind]
-                    _fail(bool(runs), f"missing {kind} evidence for {component['_validation_path']}")
-                    for run in runs:
-                        _fail(
-                            all(test["outcome"] == "passed" for test in run["test_results"]),
-                            f"unpassed {kind} evidence for {component['_validation_path']}",
-                        )
+                for backend in _required_backends(component):
+                    for kind in required:
+                        runs = [run for run in component["validation_runs"] if run["kind"] == kind and run["backend"] == backend]
+                        _fail(bool(runs), f"missing {backend} {kind} evidence for {component['_validation_path']}")
+                        for run in runs:
+                            _fail(
+                                all(test["outcome"] == "passed" for test in run["test_results"]),
+                                f"unpassed {backend} {kind} evidence for {component['_validation_path']}",
+                            )
                 for behavior in component["behaviors"]:
                     _fail(behavior["validation_status"] == "passed", f"unpassed behavior in {component['_validation_path']}")
 
