@@ -1,0 +1,172 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/cjolivier01/DeepStream/docs/design/rocm-parity.schema.json",
+  "title": "DeepStream AMD parity ledger",
+  "$comment": "SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. SPDX-License-Identifier: Apache-2.0",
+  "type": "object",
+  "required": ["schema_version", "components"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "components": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/component" }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "status": {
+      "type": "string",
+      "enum": ["not-started", "in-progress", "implemented", "blocked-external"]
+    },
+    "validation": {
+      "type": "string",
+      "enum": ["unverified", "passed", "failed", "skipped", "blocked-external"]
+    },
+    "blocker": {
+      "type": ["object", "null"],
+      "required": ["type", "evidence", "remedy"],
+      "properties": {
+        "type": { "type": "string", "minLength": 1 },
+        "evidence": { "type": "string", "minLength": 1 },
+        "remedy": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "behavior": {
+      "type": "object",
+      "required": [
+        "id", "kind", "baseline", "implementation_status", "validation_status",
+        "blocker"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "property", "event", "query", "signal", "action", "caps", "api",
+            "format", "datatype", "filter", "algorithm", "artifact", "workflow"
+          ]
+        },
+        "baseline": { "type": "string" },
+        "implementation_status": { "$ref": "#/$defs/status" },
+        "validation_status": { "$ref": "#/$defs/validation" },
+        "oracle": {
+          "type": "object",
+          "required": ["metric", "aggregation", "tolerance", "nan_inf_policy"],
+          "properties": {
+            "metric": { "type": "string", "minLength": 1 },
+            "aggregation": { "type": "string", "minLength": 1 },
+            "tolerance": { "type": "string", "minLength": 1 },
+            "nan_inf_policy": { "type": "string", "minLength": 1 }
+          },
+          "additionalProperties": false
+        },
+        "blocker": { "$ref": "#/$defs/blocker" },
+        "expected_test_ids": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "asset": {
+      "type": "object",
+      "required": ["uri", "digest", "license", "amd_use", "redistribution"],
+      "properties": {
+        "uri": { "type": "string", "minLength": 1 },
+        "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "license": { "type": "string", "minLength": 1 },
+        "amd_use": { "type": "boolean" },
+        "redistribution": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "evidence": {
+      "type": "object",
+      "required": ["commit", "host", "gpu", "rocm", "test_results"],
+      "properties": {
+        "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+        "host": { "type": "string", "minLength": 1 },
+        "gpu": { "type": "string", "minLength": 1 },
+        "rocm": { "type": "string", "minLength": 1 },
+        "cuda": { "type": "string" },
+        "artifact_digests": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$"
+          }
+        },
+        "test_results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["test_id", "expected", "passed", "failed", "skipped", "duration_seconds"],
+            "properties": {
+              "test_id": { "type": "string", "minLength": 1 },
+              "expected": { "type": "integer", "minimum": 1 },
+              "passed": { "type": "integer", "minimum": 0 },
+              "failed": { "type": "integer", "minimum": 0 },
+              "skipped": { "type": "integer", "minimum": 0 },
+              "duration_seconds": { "type": "number", "exclusiveMinimum": 0 },
+              "junit_digest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "component": {
+      "type": "object",
+      "required": [
+        "id", "owner_pr", "depends_on", "portability", "applicability",
+        "implementation_status", "validation_status", "blocker", "source_targets",
+        "installed_artifacts", "build_method", "behaviors", "assets", "children"
+      ],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._/-]*$" },
+        "owner_pr": { "type": "string", "pattern": "^[0-9]+[A-Z]?$" },
+        "depends_on": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._/-]*$" },
+          "uniqueItems": true
+        },
+        "portability": { "type": "string", "enum": ["portable", "nvidia-only"] },
+        "applicability": { "type": "string", "enum": ["applicable", "not-applicable"] },
+        "implementation_status": { "$ref": "#/$defs/status" },
+        "validation_status": { "$ref": "#/$defs/validation" },
+        "blocker": { "$ref": "#/$defs/blocker" },
+        "source_targets": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "installed_artifacts": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "build_method": { "type": "string", "minLength": 1 },
+        "behaviors": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/behavior" }
+        },
+        "assets": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/asset" }
+        },
+        "evidence": { "$ref": "#/$defs/evidence" },
+        "children": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/component" }
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}
