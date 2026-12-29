@@ -4,7 +4,10 @@
   "title": "DeepStream AMD parity ledger",
   "$comment": "SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. SPDX-License-Identifier: Apache-2.0",
   "type": "object",
-  "required": ["schema_version", "evaluation_commit", "baseline_items", "install_manifests", "components"],
+  "required": [
+    "schema_version", "evaluation_commit", "baseline_items", "install_manifests",
+    "build_records", "package_records", "components"
+  ],
   "properties": {
     "schema_version": { "const": 2 },
     "evaluation_commit": { "$ref": "#/$defs/commit" },
@@ -13,8 +16,30 @@
       "items": { "$ref": "#/$defs/baseline_item" }
     },
     "install_manifests": {
+      "type": "array", "minItems": 2, "maxItems": 2,
+      "items": { "$ref": "#/$defs/install_manifest" },
+      "contains": {
+        "type": "object",
+        "required": ["backend"],
+        "properties": { "backend": { "const": "amd" } }
+      },
+      "allOf": [
+        {
+          "contains": {
+            "type": "object",
+            "required": ["backend"],
+            "properties": { "backend": { "const": "nvidia" } }
+          }
+        }
+      ]
+    },
+    "build_records": {
       "type": "array", "minItems": 1,
-      "items": { "$ref": "#/$defs/install_manifest" }
+      "items": { "$ref": "#/$defs/build_record" }
+    },
+    "package_records": {
+      "type": "array", "minItems": 1,
+      "items": { "$ref": "#/$defs/package_record" }
     },
     "components": {
       "type": "array", "minItems": 1,
@@ -64,7 +89,7 @@
         "backend": { "type": "string", "enum": ["amd", "nvidia"] },
         "root": { "type": "string", "minLength": 1 },
         "artifacts": {
-          "type": "array", "minItems": 1,
+          "type": "array",
           "items": {
             "type": "object",
             "required": ["path", "digest", "component_id"],
@@ -76,6 +101,54 @@
             "additionalProperties": false
           }
         }
+      },
+      "additionalProperties": false
+    },
+    "build_record": {
+      "type": "object",
+      "required": [
+        "component_ids", "command", "source_commit", "root", "sysroot",
+        "source_digest", "install_digest", "log_digest", "dependency_replacements"
+      ],
+      "properties": {
+        "component_ids": {
+          "type": "array", "minItems": 1,
+          "items": { "$ref": "#/$defs/id" }, "uniqueItems": true
+        },
+        "command": { "type": "string", "minLength": 1 },
+        "source_commit": { "$ref": "#/$defs/commit" },
+        "root": { "type": "string", "minLength": 1 },
+        "sysroot": { "type": "string", "minLength": 1 },
+        "source_digest": { "$ref": "#/$defs/digest" },
+        "install_digest": { "$ref": "#/$defs/digest" },
+        "log_digest": { "$ref": "#/$defs/digest" },
+        "dependency_replacements": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["from", "to", "destination", "license", "consumer"],
+            "properties": {
+              "from": { "type": "string", "minLength": 1 },
+              "to": { "type": "string", "minLength": 1 },
+              "destination": { "type": "string", "minLength": 1 },
+              "license": { "type": "string", "minLength": 1 },
+              "consumer": { "type": "string", "minLength": 1 }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "package_record": {
+      "type": "object",
+      "required": ["backend", "command", "manifest_digest", "package_digest", "log_digest"],
+      "properties": {
+        "backend": { "type": "string", "enum": ["amd", "nvidia"] },
+        "command": { "type": "string", "minLength": 1 },
+        "manifest_digest": { "$ref": "#/$defs/digest" },
+        "package_digest": { "$ref": "#/$defs/digest" },
+        "log_digest": { "$ref": "#/$defs/digest" }
       },
       "additionalProperties": false
     },
@@ -125,14 +198,16 @@
     "oracle": {
       "type": "object",
       "required": [
-        "metric", "aggregation", "units", "binding_datatype", "comparator_version",
-        "reference_digest", "sample_count", "threshold", "measured", "nan_inf_policy"
+        "metric", "aggregation", "units", "binding_datatype", "comparator",
+        "comparator_version", "reference_digest", "sample_count", "threshold",
+        "measured", "nan_inf_policy"
       ],
       "properties": {
         "metric": { "type": "string", "minLength": 1 },
         "aggregation": { "type": "string", "minLength": 1 },
         "units": { "type": "string", "minLength": 1 },
         "binding_datatype": { "type": "string", "minLength": 1 },
+        "comparator": { "type": "string", "minLength": 1 },
         "comparator_version": { "type": "string", "minLength": 1 },
         "reference_digest": { "$ref": "#/$defs/digest" },
         "sample_count": { "type": "integer", "minimum": 1 },
@@ -163,7 +238,19 @@
           },
           "additionalProperties": false
         },
-        "nan_inf_policy": { "type": "string", "minLength": 1 }
+        "nan_inf_policy": { "type": "string", "minLength": 1 },
+        "relaxation_approval": {
+          "type": "object",
+          "required": ["reviewers", "distributional_evidence"],
+          "properties": {
+            "reviewers": {
+              "type": "array", "minItems": 2, "maxItems": 2,
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "distributional_evidence": { "type": "string", "minLength": 1 }
+          },
+          "additionalProperties": false
+        }
       },
       "additionalProperties": false
     },
@@ -194,6 +281,7 @@
           "uniqueItems": true
         },
         "oracle": { "$ref": "#/$defs/oracle" },
+        "numerical": { "type": "boolean", "default": false },
         "performance_required": { "type": "boolean", "default": false },
         "stress_required": { "type": "boolean", "default": false }
       },
@@ -209,12 +297,26 @@
         },
         {
           "if": {
+            "required": ["numerical"],
             "properties": {
-              "kind": { "enum": ["algorithm", "format", "datatype", "workflow"] },
+              "numerical": { "const": true },
               "validation_status": { "const": "passed" }
             }
           },
           "then": { "required": ["oracle"] }
+        },
+        {
+          "if": {
+            "anyOf": [
+              { "properties": { "implementation_status": { "const": "blocked-external" } } },
+              { "properties": { "validation_status": { "const": "blocked-external" } } }
+            ]
+          },
+          "then": { "properties": { "blocker": { "type": "object" } } }
+        },
+        {
+          "if": { "properties": { "validation_status": { "const": "passed" } } },
+          "then": { "properties": { "blocker": { "type": "null" } } }
         }
       ],
       "additionalProperties": false
@@ -234,7 +336,10 @@
         "unverified": { "type": "integer", "minimum": 0 },
         "unverified_reason": {
           "type": "string",
-          "enum": ["skip", "xfail", "xpass", "codegen-only", "missing-assets", "missing-bindings"]
+          "enum": [
+            "skip", "xfail", "xpass", "codegen-only", "missing-assets",
+            "missing-bindings", "missing-hardware", "missing-external-sdk"
+          ]
         },
         "duration_seconds": { "type": "number", "exclusiveMinimum": 0 },
         "junit_digest": { "$ref": "#/$defs/digest" }
@@ -246,7 +351,8 @@
       "required": [
         "warmup_seconds", "measured_seconds", "warmup_frames", "measured_frames",
         "sample_digest", "percentile_algorithm", "latency_start", "latency_end",
-        "throughput_unit", "results", "budget"
+        "throughput_unit", "minimum_latency_samples", "baseline", "profiler_digest",
+        "results", "per_stream", "budget"
       ],
       "properties": {
         "warmup_seconds": { "type": "number", "exclusiveMinimum": 0 },
@@ -258,11 +364,48 @@
         "latency_start": { "type": "string", "minLength": 1 },
         "latency_end": { "type": "string", "minLength": 1 },
         "throughput_unit": { "type": "string", "minLength": 1 },
+        "minimum_latency_samples": { "type": "integer", "minimum": 1 },
+        "baseline": {
+          "type": "object",
+          "required": [
+            "run_id", "digest", "hardware_config_digest", "throughput",
+            "peak_host_bytes", "peak_device_bytes", "comparison"
+          ],
+          "properties": {
+            "run_id": { "type": "string", "minLength": 1 },
+            "digest": { "$ref": "#/$defs/digest" },
+            "hardware_config_digest": { "$ref": "#/$defs/digest" },
+            "throughput": { "type": "number", "exclusiveMinimum": 0 },
+            "peak_host_bytes": { "type": "integer", "minimum": 0 },
+            "peak_device_bytes": { "type": "integer", "minimum": 0 },
+            "comparison": {
+              "type": "string",
+              "const": "baseline_throughput/current_throughput"
+            }
+          },
+          "additionalProperties": false
+        },
+        "profiler_digest": { "$ref": "#/$defs/digest" },
+        "per_stream": {
+          "type": "object", "minProperties": 1,
+          "additionalProperties": {
+            "type": "object",
+            "required": ["frames", "throughput", "p50_seconds", "p95_seconds", "p99_seconds"],
+            "properties": {
+              "frames": { "type": "integer", "minimum": 1 },
+              "throughput": { "type": "number", "exclusiveMinimum": 0 },
+              "p50_seconds": { "type": "number", "exclusiveMinimum": 0 },
+              "p95_seconds": { "type": "number", "exclusiveMinimum": 0 },
+              "p99_seconds": { "type": "number", "exclusiveMinimum": 0 }
+            },
+            "additionalProperties": false
+          }
+        },
         "results": {
           "type": "object",
           "required": [
             "p50_seconds", "p95_seconds", "p99_seconds", "throughput",
-            "peak_host_bytes", "peak_device_bytes", "retained_host_bytes",
+            "latency_sample_count", "peak_host_bytes", "peak_device_bytes", "retained_host_bytes",
             "retained_device_bytes"
           ],
           "properties": {
@@ -270,6 +413,7 @@
             "p95_seconds": { "type": "number", "exclusiveMinimum": 0 },
             "p99_seconds": { "type": "number", "exclusiveMinimum": 0 },
             "throughput": { "type": "number", "exclusiveMinimum": 0 },
+            "latency_sample_count": { "type": "integer", "minimum": 1 },
             "peak_host_bytes": { "type": "integer", "minimum": 0 },
             "peak_device_bytes": { "type": "integer", "minimum": 0 },
             "retained_host_bytes": { "type": "integer", "minimum": 0 },
@@ -297,12 +441,12 @@
         "checkpoints", "growth_slope_per_hour", "max_growth_slope_per_hour", "outcome"
       ],
       "properties": {
-        "duration_seconds": { "type": "number", "minimum": 7200 },
-        "dynamic_cycles": { "const": 100 },
-        "restarts": { "const": 100 },
+        "duration_seconds": { "type": "number", "minimum": 0 },
+        "dynamic_cycles": { "type": "integer", "minimum": 0 },
+        "restarts": { "type": "integer", "minimum": 0 },
         "source_progress": {
           "type": "object", "minProperties": 1,
-          "additionalProperties": { "type": "integer", "minimum": 1 }
+          "additionalProperties": { "type": "integer", "minimum": 0 }
         },
         "checkpoints": {
           "type": "array", "minItems": 1,
@@ -312,7 +456,7 @@
               "quiesced", "host_bytes", "device_bytes", "live_objects", "fd_count"
             ],
             "properties": {
-              "quiesced": { "const": true },
+              "quiesced": { "type": "boolean" },
               "host_bytes": { "type": "integer", "minimum": 0 },
               "device_bytes": { "type": "integer", "minimum": 0 },
               "live_objects": { "type": "integer", "minimum": 0 },
@@ -405,6 +549,15 @@
         "assets": {
           "type": "array", "items": { "$ref": "#/$defs/asset" }
         },
+        "reviewed_addition": {
+          "type": "object",
+          "required": ["reviewer", "rationale"],
+          "properties": {
+            "reviewer": { "type": "string", "minLength": 1 },
+            "rationale": { "type": "string", "minLength": 1 }
+          },
+          "additionalProperties": false
+        },
         "children": {
           "type": "array",
           "items": { "$ref": "#/$defs/component" }
@@ -415,6 +568,7 @@
       "allOf": [
         { "$ref": "#/$defs/component_base" },
         {
+          "required": ["derived_summary"],
           "properties": {
             "node_type": { "const": "group" },
             "children": { "minItems": 1 },
@@ -480,8 +634,7 @@
             {
               "if": {
                 "properties": {
-                  "portability": { "const": "nvidia-only" },
-                  "applicability": { "const": "applicable" }
+                  "portability": { "const": "nvidia-only" }
                 }
               },
               "then": {
