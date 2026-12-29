@@ -84,9 +84,11 @@
     },
     "install_manifest": {
       "type": "object",
-      "required": ["backend", "root", "artifacts"],
+      "required": ["id", "backend", "root", "digest", "artifacts"],
       "properties": {
+        "id": { "$ref": "#/$defs/id" },
         "backend": { "type": "string", "enum": ["amd", "nvidia"] },
+        "digest": { "$ref": "#/$defs/digest" },
         "root": { "type": "string", "minLength": 1 },
         "artifacts": {
           "type": "array",
@@ -107,7 +109,7 @@
     "build_record": {
       "type": "object",
       "required": [
-        "component_ids", "command", "source_commit", "root", "sysroot",
+        "component_ids", "backend", "command", "source_commit", "root", "sysroot",
         "source_digest", "install_digest", "log_digest", "dependency_replacements"
       ],
       "properties": {
@@ -115,6 +117,7 @@
           "type": "array", "minItems": 1,
           "items": { "$ref": "#/$defs/id" }, "uniqueItems": true
         },
+        "backend": { "type": "string", "enum": ["amd", "nvidia"] },
         "command": { "type": "string", "minLength": 1 },
         "source_commit": { "$ref": "#/$defs/commit" },
         "root": { "type": "string", "minLength": 1 },
@@ -142,13 +145,24 @@
     },
     "package_record": {
       "type": "object",
-      "required": ["backend", "command", "manifest_digest", "package_digest", "log_digest"],
+      "required": [
+        "backend", "command", "source_commit", "install_manifest_id",
+        "manifest_digest", "package_digest", "log_digest", "asset_ids", "external_asset_ids"
+      ],
       "properties": {
         "backend": { "type": "string", "enum": ["amd", "nvidia"] },
+        "source_commit": { "$ref": "#/$defs/commit" },
+        "install_manifest_id": { "$ref": "#/$defs/id" },
         "command": { "type": "string", "minLength": 1 },
         "manifest_digest": { "$ref": "#/$defs/digest" },
         "package_digest": { "$ref": "#/$defs/digest" },
-        "log_digest": { "$ref": "#/$defs/digest" }
+        "log_digest": { "$ref": "#/$defs/digest" },
+        "asset_ids": {
+          "type": "array", "items": { "$ref": "#/$defs/id" }, "uniqueItems": true
+        },
+        "external_asset_ids": {
+          "type": "array", "items": { "$ref": "#/$defs/id" }, "uniqueItems": true
+        }
       },
       "additionalProperties": false
     },
@@ -200,7 +214,7 @@
       "required": [
         "metric", "aggregation", "units", "binding_datatype", "comparator",
         "comparator_version", "reference_digest", "sample_count", "threshold",
-        "measured", "nan_inf_policy"
+        "policy", "policy_threshold", "reference_value", "measured", "nan_inf_policy"
       ],
       "properties": {
         "metric": { "type": "string", "minLength": 1 },
@@ -227,6 +241,33 @@
           ],
           "additionalProperties": false
         },
+        "policy": {
+          "type": "object",
+          "required": ["name", "version", "digest"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1 },
+            "version": { "type": "string", "minLength": 1 },
+            "digest": { "$ref": "#/$defs/digest" }
+          },
+          "additionalProperties": false
+        },
+        "policy_threshold": {
+          "type": "object",
+          "properties": {
+            "atol": { "type": "number", "minimum": 0 },
+            "rtol": { "type": "number", "minimum": 0 },
+            "max_error": { "type": "number", "minimum": 0 },
+            "min_value": { "type": "number" },
+            "max_value": { "type": "number" }
+          },
+          "anyOf": [
+            { "required": ["atol"] }, { "required": ["rtol"] },
+            { "required": ["max_error"] }, { "required": ["min_value"] },
+            { "required": ["max_value"] }
+          ],
+          "additionalProperties": false
+        },
+        "reference_value": { "type": "number" },
         "measured": {
           "type": "object",
           "required": ["value", "sample_count", "raw_digest", "result_digest"],
@@ -238,7 +279,10 @@
           },
           "additionalProperties": false
         },
-        "nan_inf_policy": { "type": "string", "minLength": 1 },
+        "nan_inf_policy": {
+          "type": "string",
+          "enum": ["error", "propagate", "classify"]
+        },
         "relaxation_approval": {
           "type": "object",
           "required": ["reviewers", "distributional_evidence"],
@@ -257,8 +301,8 @@
     "behavior": {
       "type": "object",
       "required": [
-        "id", "kind", "baseline", "implementation_status", "validation_status",
-        "blocker", "required_asset_ids", "expected_test_ids"
+        "id", "kind", "baseline", "numerical_profile", "implementation_status",
+        "validation_status", "blocker", "required_asset_ids", "expected_test_ids"
       ],
       "properties": {
         "id": { "$ref": "#/$defs/id" },
@@ -270,6 +314,13 @@
           ]
         },
         "baseline": { "type": "string", "minLength": 1 },
+        "numerical_profile": {
+          "type": "string",
+          "enum": [
+            "tensor", "image", "detector", "classifier", "segmentation", "tracker",
+            "codec", "audio", "other", "non-numerical"
+          ]
+        },
         "implementation_status": { "$ref": "#/$defs/status" },
         "validation_status": { "$ref": "#/$defs/validation" },
         "blocker": { "$ref": "#/$defs/blocker" },
@@ -364,15 +415,17 @@
         "latency_start": { "type": "string", "minLength": 1 },
         "latency_end": { "type": "string", "minLength": 1 },
         "throughput_unit": { "type": "string", "minLength": 1 },
-        "minimum_latency_samples": { "type": "integer", "minimum": 1 },
+        "minimum_latency_samples": { "type": "integer", "minimum": 30 },
         "baseline": {
           "type": "object",
           "required": [
-            "run_id", "digest", "hardware_config_digest", "throughput",
-            "peak_host_bytes", "peak_device_bytes", "comparison"
+            "run_id", "backend", "commit", "digest", "hardware_config_digest",
+            "throughput", "peak_host_bytes", "peak_device_bytes", "comparison"
           ],
           "properties": {
             "run_id": { "type": "string", "minLength": 1 },
+            "backend": { "type": "string", "enum": ["amd", "nvidia"] },
+            "commit": { "$ref": "#/$defs/commit" },
             "digest": { "$ref": "#/$defs/digest" },
             "hardware_config_digest": { "$ref": "#/$defs/digest" },
             "throughput": { "type": "number", "exclusiveMinimum": 0 },
@@ -423,11 +476,16 @@
         },
         "budget": {
           "type": "object",
-          "required": ["max_regression_ratio", "max_host_bytes", "max_device_bytes"],
+          "required": [
+            "max_regression_ratio", "max_host_bytes", "max_device_bytes",
+            "max_peak_host_bytes", "max_peak_device_bytes"
+          ],
           "properties": {
             "max_regression_ratio": { "type": "number", "exclusiveMinimum": 0 },
             "max_host_bytes": { "type": "integer", "minimum": 0 },
-            "max_device_bytes": { "type": "integer", "minimum": 0 }
+            "max_device_bytes": { "type": "integer", "minimum": 0 },
+            "max_peak_host_bytes": { "type": "integer", "minimum": 0 },
+            "max_peak_device_bytes": { "type": "integer", "minimum": 0 }
           },
           "additionalProperties": false
         }
@@ -438,7 +496,9 @@
       "type": "object",
       "required": [
         "duration_seconds", "dynamic_cycles", "restarts", "source_progress",
-        "checkpoints", "growth_slope_per_hour", "max_growth_slope_per_hour", "outcome"
+        "checkpoints", "cycle_records", "restart_records", "max_quiescence_seconds",
+        "final_live_object_budget", "final_fd_budget", "growth_slope_per_hour",
+        "max_growth_slope_per_hour", "outcome"
       ],
       "properties": {
         "duration_seconds": { "type": "number", "minimum": 0 },
@@ -453,10 +513,12 @@
           "items": {
             "type": "object",
             "required": [
-              "quiesced", "host_bytes", "device_bytes", "live_objects", "fd_count"
+              "quiesced", "quiescence_seconds", "host_bytes", "device_bytes",
+              "live_objects", "fd_count"
             ],
             "properties": {
               "quiesced": { "type": "boolean" },
+              "quiescence_seconds": { "type": "number", "minimum": 0 },
               "host_bytes": { "type": "integer", "minimum": 0 },
               "device_bytes": { "type": "integer", "minimum": 0 },
               "live_objects": { "type": "integer", "minimum": 0 },
@@ -465,6 +527,41 @@
             "additionalProperties": false
           }
         },
+        "cycle_records": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["cycle", "source_progress", "fresh"],
+            "properties": {
+              "cycle": { "type": "integer", "minimum": 1 },
+              "source_progress": {
+                "type": "object", "minProperties": 1,
+                "additionalProperties": { "type": "integer", "minimum": 1 }
+              },
+              "fresh": { "type": "boolean" }
+            },
+            "additionalProperties": false
+          }
+        },
+        "restart_records": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["restart", "source_progress", "quiescence_seconds"],
+            "properties": {
+              "restart": { "type": "integer", "minimum": 1 },
+              "source_progress": {
+                "type": "object", "minProperties": 1,
+                "additionalProperties": { "type": "integer", "minimum": 1 }
+              },
+              "quiescence_seconds": { "type": "number", "minimum": 0 }
+            },
+            "additionalProperties": false
+          }
+        },
+        "max_quiescence_seconds": { "type": "number", "exclusiveMinimum": 0 },
+        "final_live_object_budget": { "type": "integer", "minimum": 0 },
+        "final_fd_budget": { "type": "integer", "minimum": 0 },
         "growth_slope_per_hour": { "type": "number" },
         "max_growth_slope_per_hour": { "type": "number", "exclusiveMinimum": 0 },
         "outcome": { "type": "string", "enum": ["passed", "failed", "unverified"] }
@@ -474,8 +571,8 @@
     "validation_run": {
       "type": "object",
       "required": [
-        "kind", "backend", "commit", "host", "gpu", "artifact_digests",
-        "input_digests", "test_results"
+        "kind", "backend", "commit", "host", "gpu", "hardware_config_digest",
+        "artifact_digests", "input_digests", "test_results"
       ],
       "properties": {
         "kind": {
@@ -486,6 +583,7 @@
         "commit": { "$ref": "#/$defs/commit" },
         "host": { "type": "string", "minLength": 1 },
         "gpu": { "type": "string", "minLength": 1 },
+        "hardware_config_digest": { "$ref": "#/$defs/digest" },
         "rocm": { "type": "string", "minLength": 1 },
         "cuda": { "type": "string", "minLength": 1 },
         "artifact_digests": {
@@ -524,7 +622,8 @@
       "type": "object",
       "required": [
         "id", "node_type", "owner_pr", "depends_on", "portability", "applicability",
-        "applicability_evidence", "source_targets", "installed_artifacts",
+        "applicability_evidence", "required_backends", "validation_profile",
+        "source_targets", "installed_artifacts",
         "build_method", "assets", "children"
       ],
       "properties": {
@@ -537,6 +636,26 @@
         "portability": { "type": "string", "enum": ["portable", "nvidia-only"] },
         "applicability": { "type": "string", "enum": ["applicable", "not-applicable"] },
         "applicability_evidence": { "$ref": "#/$defs/applicability_evidence" },
+        "required_backends": {
+          "type": "array", "minItems": 1,
+          "items": { "type": "string", "enum": ["amd", "nvidia"] },
+          "uniqueItems": true
+        },
+        "validation_profile": {
+          "type": "object",
+          "required": ["required_run_kinds"],
+          "properties": {
+            "required_run_kinds": {
+              "type": "array", "minItems": 1,
+              "items": {
+                "type": "string",
+                "enum": ["unit", "integration", "end-to-end", "performance", "stress"]
+              },
+              "uniqueItems": true
+            }
+          },
+          "additionalProperties": false
+        },
         "source_targets": {
           "type": "array", "items": { "type": "string", "minLength": 1 },
           "uniqueItems": true
@@ -548,6 +667,15 @@
         "build_method": { "type": "string", "minLength": 1 },
         "assets": {
           "type": "array", "items": { "$ref": "#/$defs/asset" }
+        },
+        "source_less_disposition": {
+          "type": "object",
+          "required": ["reviewer", "rationale"],
+          "properties": {
+            "reviewer": { "type": "string", "minLength": 1 },
+            "rationale": { "type": "string", "minLength": 1 }
+          },
+          "additionalProperties": false
         },
         "reviewed_addition": {
           "type": "object",
@@ -569,6 +697,15 @@
         { "$ref": "#/$defs/component_base" },
         {
           "required": ["derived_summary"],
+          "not": {
+            "anyOf": [
+              { "required": ["behaviors"] },
+              { "required": ["validation_runs"] },
+              { "required": ["implementation_status"] },
+              { "required": ["validation_status"] },
+              { "required": ["blocker"] }
+            ]
+          },
           "properties": {
             "node_type": { "const": "group" },
             "children": { "minItems": 1 },

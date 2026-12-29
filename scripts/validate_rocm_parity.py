@@ -4,6 +4,7 @@
 
 import argparse
 import json
+import math
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -24,6 +25,10 @@ NVIDIA_ONLY_CRITERIA = {
 
 class ParityError(ValueError):
     pass
+
+
+def _reject_constant(value: str) -> None:
+    raise ParityError(f"nonstandard numeric constant {value}")
 
 
 def _fail(condition: bool, message: str) -> None:
@@ -108,18 +113,42 @@ def _check_test_results(run: dict[str, Any], evaluation_commit: str) -> None:
             )
 
 
+def _check_unique_leaf_test_ids(component: dict[str, Any]) -> None:
+    seen: set[tuple[str, str]] = set()
+    for run in component["validation_runs"]:
+        for test in run["test_results"]:
+            key = (run["backend"], test["test_id"])
+            _fail(key not in seen, f"duplicate or contradictory test evidence for {key}")
+            seen.add(key)
+
+
 def _required_backends(component: dict[str, Any]) -> set[str]:
-    scope = component["applicability_evidence"]["platform_scope"].lower()
-    if scope == "shared":
-        return {"amd", "nvidia"}
-    if scope == "nvidia":
-        return {"nvidia"}
-    return {"amd"}
+    required = set(component["required_backends"])
+    if component["portability"] == "portable" and component["applicability"] == "applicable":
+        required.add("amd")
+    return required
+
+
+def _check_finite(value: Any, path: str = "ledger") -> None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _check_finite(item, f"{path}.{key}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _check_finite(item, f"{path}[{index}]")
+    elif isinstance(value, float):
+        _fail(math.isfinite(value), f"nonfinite number at {path}")
 
 
 def _check_numerical(behavior: dict[str, Any]) -> None:
+    if behavior["numerical_profile"] != "non-numerical":
+        _fail(behavior.get("numerical") is True, f"missing numerical profile for {behavior['id']}")
     oracle = behavior["oracle"]
     _fail(oracle["nan_inf_policy"] != "ignore", f"nonfinite values ignored for {behavior['id']}")
+    _fail(
+        oracle["threshold"] == oracle["policy_threshold"] or "relaxation_approval" in oracle,
+        f"unapproved numerical relaxation for {behavior['id']}",
+    )
     measured = oracle["measured"]
     _fail(
         measured["sample_count"] == oracle["sample_count"],
@@ -133,10 +162,23 @@ def _check_numerical(behavior: dict[str, Any]) -> None:
         _fail(value >= threshold["min_value"], f"numerical minimum missed for {behavior['id']}")
     if "max_value" in threshold:
         _fail(value <= threshold["max_value"], f"numerical maximum missed for {behavior['id']}")
+    if "atol" in threshold or "rtol" in threshold:
+        allowed = threshold.get("atol", 0) + threshold.get("rtol", 0) * abs(oracle["reference_value"])
+        _fail(value <= allowed, f"absolute/relative tolerance missed for {behavior['id']}")
 
 
 def _check_performance(run: dict[str, Any], behavior_id: str) -> None:
     perf = run["performance"]
+    _fail(
+        all(test["outcome"] == "passed" for test in run["test_results"]),
+        f"failed test result in performance evidence for {behavior_id}",
+    )
+    baseline = perf["baseline"]
+    _fail(baseline["backend"] == "amd", f"non-AMD performance baseline for {behavior_id}")
+    _fail(
+        baseline["hardware_config_digest"] == run["hardware_config_digest"],
+        f"performance hardware mismatch for {behavior_id}",
+    )
     results = perf["results"]
     _fail(
         results["latency_sample_count"] >= perf["minimum_latency_samples"],
@@ -146,7 +188,6 @@ def _check_performance(run: dict[str, Any], behavior_id: str) -> None:
         results["p50_seconds"] <= results["p95_seconds"] <= results["p99_seconds"],
         f"unordered percentiles for {behavior_id}",
     )
-    baseline = perf["baseline"]
     ratio = baseline["throughput"] / results["throughput"]
     _fail(ratio <= perf["budget"]["max_regression_ratio"], f"performance regression for {behavior_id}")
     _fail(
@@ -157,12 +198,32 @@ def _check_performance(run: dict[str, Any], behavior_id: str) -> None:
         results["retained_device_bytes"] <= perf["budget"]["max_device_bytes"],
         f"device memory budget missed for {behavior_id}",
     )
+    _fail(
+        results["peak_host_bytes"] <= perf["budget"]["max_peak_host_bytes"],
+        f"peak host memory budget missed for {behavior_id}",
+    )
+    _fail(
+        results["peak_device_bytes"] <= perf["budget"]["max_peak_device_bytes"],
+        f"peak device memory budget missed for {behavior_id}",
+    )
+    _fail(
+        results["retained_host_bytes"] <= results["peak_host_bytes"]
+        and results["retained_device_bytes"] <= results["peak_device_bytes"],
+        f"retained memory exceeds peak for {behavior_id}",
+    )
+    _fail(
+        sum(stream["frames"] for stream in perf["per_stream"].values()) == perf["measured_frames"],
+        f"per-stream frame count mismatch for {behavior_id}",
+    )
 
 
 def _check_stress(run: dict[str, Any], behavior_id: str) -> None:
     stress = run["stress"]
-    if stress["outcome"] != "passed":
-        return
+    _fail(stress["outcome"] == "passed", f"unpassed stress evidence for {behavior_id}")
+    _fail(
+        all(test["outcome"] == "passed" for test in run["test_results"]),
+        f"failed test result in stress evidence for {behavior_id}",
+    )
     _fail(stress["duration_seconds"] >= 7200, f"short stress run for {behavior_id}")
     _fail(stress["dynamic_cycles"] == 100, f"incomplete dynamic cycles for {behavior_id}")
     _fail(stress["restarts"] == 100, f"incomplete restarts for {behavior_id}")
@@ -172,6 +233,39 @@ def _check_stress(run: dict[str, Any], behavior_id: str) -> None:
     _fail(
         stress["growth_slope_per_hour"] <= stress["max_growth_slope_per_hour"],
         f"resource growth above budget for {behavior_id}",
+    )
+    _fail(
+        len(stress["cycle_records"]) == stress["dynamic_cycles"],
+        f"missing dynamic-cycle records for {behavior_id}",
+    )
+    _fail(
+        len(stress["restart_records"]) == stress["restarts"],
+        f"missing restart records for {behavior_id}",
+    )
+    for record in stress["cycle_records"]:
+        _fail(record["fresh"], f"stale output after re-add for {behavior_id}")
+        _fail(
+            all(frames > 0 for frames in record["source_progress"].values()),
+            f"no frames after re-add for {behavior_id}",
+        )
+    for record in stress["restart_records"]:
+        _fail(
+            all(frames > 0 for frames in record["source_progress"].values()),
+            f"no frames after restart for {behavior_id}",
+        )
+        _fail(
+            record["quiescence_seconds"] <= stress["max_quiescence_seconds"],
+            f"quiescence timeout for {behavior_id}",
+        )
+    final = stress["checkpoints"][-1]
+    _fail(
+        final["live_objects"] <= stress["final_live_object_budget"],
+        f"final live-object budget missed for {behavior_id}",
+    )
+    _fail(final["fd_count"] <= stress["final_fd_budget"], f"final FD budget missed for {behavior_id}")
+    _fail(
+        all(point["quiescence_seconds"] <= stress["max_quiescence_seconds"] for point in stress["checkpoints"]),
+        f"checkpoint quiescence timeout for {behavior_id}",
     )
 
 
@@ -188,6 +282,11 @@ def _check_behavior(component: dict[str, Any], behavior: dict[str, Any], assets:
     if behavior["validation_status"] != "passed":
         return
     _fail(behavior["implementation_status"] == "implemented", f"unimplemented pass for {behavior_id}")
+    _fail(behavior["baseline"] not in {"", "unverified", "unknown", "placeholder"}, f"placeholder baseline for {behavior_id}")
+    _fail(
+        bool(component["source_targets"]) or "source_less_disposition" in component,
+        f"missing source/build input for {behavior_id}",
+    )
     _fail(behavior["blocker"] is None, f"blocker attached to passing behavior {behavior_id}")
     for backend in _required_backends(component):
         passing = _passing_test_ids(component["validation_runs"], backend)
@@ -209,27 +308,46 @@ def _check_behavior(component: dict[str, Any], behavior: dict[str, Any], assets:
             _check_stress(run, behavior_id)
 
 
-def _derive_validation(component: dict[str, Any]) -> str:
-    behaviors = component["behaviors"]
-    statuses = {behavior["validation_status"] for behavior in behaviors}
-    if "failed" in statuses:
-        return "failed"
+def _combine_status(statuses: set[str], implementation: bool) -> str:
     if "blocked-external" in statuses:
         return "blocked-external"
+    if not implementation and "failed" in statuses:
+        return "failed"
     if "unverified" in statuses:
         return "unverified"
+    if "failed" in statuses:
+        return "failed"
+    if implementation and statuses == {"implemented"}:
+        return "implemented"
+    if implementation and "in-progress" in statuses:
+        return "in-progress"
+    if implementation:
+        return "not-started"
     return "passed"
 
 
+def _derive_validation(component: dict[str, Any]) -> str:
+    if component["node_type"] == "leaf":
+        return _combine_status({behavior["validation_status"] for behavior in component["behaviors"]}, False)
+    return _combine_status({_derive_validation(child) for child in component["children"]}, False)
+
+
 def _derive_implementation(component: dict[str, Any]) -> str:
-    statuses = {behavior["implementation_status"] for behavior in component["behaviors"]}
-    if "blocked-external" in statuses:
-        return "blocked-external"
-    if statuses == {"implemented"}:
-        return "implemented"
-    if "in-progress" in statuses:
-        return "in-progress"
-    return "not-started"
+    if component["node_type"] == "leaf":
+        return _combine_status({behavior["implementation_status"] for behavior in component["behaviors"]}, True)
+    return _combine_status({_derive_implementation(child) for child in component["children"]}, True)
+
+
+def _effective_validation(component: dict[str, Any]) -> str:
+    if component["node_type"] == "leaf":
+        return component["validation_status"]
+    return component["derived_summary"]["validation_status"]
+
+
+def _effective_implementation(component: dict[str, Any]) -> str:
+    if component["node_type"] == "leaf":
+        return component["implementation_status"]
+    return component["derived_summary"]["implementation_status"]
 
 
 def _check_group_summary(component: dict[str, Any]) -> None:
@@ -246,7 +364,7 @@ def _check_group_summary(component: dict[str, Any]) -> None:
         )
         return
     children = component["children"]
-    child_validations = {_derive_validation(child) for child in children}
+    child_validations = {_effective_validation(child) for child in children}
     if "failed" in child_validations:
         validation = "failed"
     elif "blocked-external" in child_validations:
@@ -255,7 +373,7 @@ def _check_group_summary(component: dict[str, Any]) -> None:
         validation = "unverified"
     else:
         validation = "passed"
-    child_implementations = {_derive_implementation(child) for child in children}
+    child_implementations = {_effective_implementation(child) for child in children}
     if "blocked-external" in child_implementations:
         implementation = "blocked-external"
     elif child_implementations == {"implemented"}:
@@ -272,7 +390,59 @@ def _check_group_summary(component: dict[str, Any]) -> None:
     )
 
 
+def _check_packages(
+    data: dict[str, Any], index: dict[str, dict[str, Any]], assets: dict[str, Any], full_parity: bool
+) -> None:
+    manifests = {manifest["id"]: manifest for manifest in data["install_manifests"]}
+    manifest_artifacts = {}
+    for manifest in data["install_manifests"]:
+        for artifact in manifest["artifacts"]:
+            key = (manifest["backend"], artifact["path"])
+            _fail(key not in manifest_artifacts, f"duplicate manifest artifact {key}")
+            component = index[artifact["component_id"]]
+            _fail(artifact["path"] in component["installed_artifacts"], f"undeclared artifact {artifact['path']}")
+            manifest_artifacts[key] = artifact
+    for component in _leaves(data):
+        _fail(
+            len(component["installed_artifacts"]) == len(set(component["installed_artifacts"])),
+            f"duplicate installed artifact for {component['_validation_path']}",
+        )
+        if full_parity and component["validation_status"] == "passed":
+            for backend in _required_backends(component):
+                for path in component["installed_artifacts"]:
+                    _fail((backend, path) in manifest_artifacts, f"missing {backend} artifact {path}")
+            if not component["installed_artifacts"]:
+                _fail("source_less_disposition" in component, f"missing installed artifact for {component['_validation_path']}")
+            build_components = {component_id for record in data["build_records"] for component_id in record["component_ids"]}
+            _fail(
+                component["id"] in build_components or "source_less_disposition" in component,
+                f"missing build record for {component['_validation_path']}",
+            )
+    for run_owner in _leaves(data):
+        if run_owner["validation_status"] != "passed":
+            continue
+        for run in run_owner["validation_runs"]:
+            for path, digest in run["artifact_digests"].items():
+                artifact = manifest_artifacts.get((run["backend"], path))
+                _fail(artifact is not None and artifact["digest"] == digest, f"artifact digest mismatch for {run['backend']}:{path}")
+    for record in data["package_records"]:
+        _fail(record["source_commit"] == data["evaluation_commit"], "stale package record")
+        manifest = manifests.get(record["install_manifest_id"])
+        _fail(manifest is not None, f"unknown install manifest {record['install_manifest_id']}")
+        _fail(manifest["backend"] == record["backend"], "package backend mismatch")
+        _fail(manifest["digest"] == record["manifest_digest"], "package manifest digest mismatch")
+        _fail(not set(record["asset_ids"]).intersection(record["external_asset_ids"]), "asset is both packaged and external")
+        for asset_id in record["asset_ids"] + record["external_asset_ids"]:
+            _fail(asset_id in assets, f"unknown package asset {asset_id}")
+        for asset_id in record["asset_ids"]:
+            _fail(assets[asset_id]["redistribution"]["allowed"], f"redistribution denied for {asset_id}")
+    if full_parity:
+        backends = {record["backend"] for record in data["package_records"]}
+        _fail(backends == {"amd", "nvidia"}, "full parity requires current AMD and NVIDIA packages")
+
+
 def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path: Path = SCHEMA_PATH) -> None:
+    _check_finite(data)
     schema = json.loads(schema_path.read_text())
     try:
         Draft202012Validator(schema).validate(data)
@@ -305,7 +475,9 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         for asset in component["assets"]:
             _fail(asset["id"] not in assets, f"duplicate asset ID {asset['id']}")
             assets[asset["id"]] = asset
+    _check_packages(data, index, assets, full_parity)
     for run_owner in leaves:
+        _check_unique_leaf_test_ids(run_owner)
         for run in run_owner["validation_runs"]:
             _check_test_results(run, data["evaluation_commit"])
         if run_owner["validation_status"] == "passed":
@@ -318,16 +490,32 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             _fail(criterion in NVIDIA_ONLY_CRITERIA, f"invalid NVIDIA-only criterion for {run_owner['_validation_path']}")
             negative_ids = set(run_owner["applicability_evidence"]["negative_test_ids"])
             _fail(negative_ids.issubset(_passing_test_ids(run_owner["validation_runs"], "amd")), f"missing NVIDIA-only negative evidence for {run_owner['_validation_path']}")
-        if run_owner["validation_status"] == "passed":
-            for dependency_id in run_owner["depends_on"]:
-                _fail(dependency_id in index, f"unknown dependency {dependency_id}")
-                _fail(index[dependency_id]["validation_status"] == "passed", f"unpassed dependency {dependency_id}")
     for component in nodes:
         _check_group_summary(component)
+    for component in nodes:
+        if _effective_validation(component) == "passed":
+            for dependency_id in component["depends_on"]:
+                _fail(_effective_validation(index[dependency_id]) == "passed", f"unpassed dependency {dependency_id}")
     if full_parity:
         for component in leaves:
+            for behavior in component["behaviors"]:
+                if behavior["validation_status"] == "blocked-external":
+                    raise ParityError(f"external blocker in {component['_validation_path']}")
             if component["portability"] == "portable" and component["applicability"] == "applicable":
                 _fail(component["validation_status"] == "passed", f"unpassed portable component {component['_validation_path']}")
+                required = set(component["validation_profile"]["required_run_kinds"])
+                if any(behavior["kind"] == "workflow" for behavior in component["behaviors"]):
+                    required.update({"integration", "end-to-end", "performance"})
+                if any(behavior.get("stress_required") for behavior in component["behaviors"]):
+                    required.add("stress")
+                for kind in required:
+                    runs = [run for run in component["validation_runs"] if run["kind"] == kind]
+                    _fail(bool(runs), f"missing {kind} evidence for {component['_validation_path']}")
+                    for run in runs:
+                        _fail(
+                            all(test["outcome"] == "passed" for test in run["test_results"]),
+                            f"unpassed {kind} evidence for {component['_validation_path']}",
+                        )
                 for behavior in component["behaviors"]:
                     _fail(behavior["validation_status"] == "passed", f"unpassed behavior in {component['_validation_path']}")
 
@@ -338,7 +526,7 @@ def main() -> None:
     parser.add_argument("--schema", type=Path, default=SCHEMA_PATH)
     parser.add_argument("--full-parity", action="store_true")
     args = parser.parse_args()
-    validate_ledger(json.loads(args.ledger.read_text()), args.full_parity, args.schema)
+    validate_ledger(json.loads(args.ledger.read_text(), parse_constant=_reject_constant), args.full_parity, args.schema)
     print("parity ledger: valid")
 
 
