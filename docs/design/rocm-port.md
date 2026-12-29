@@ -31,7 +31,8 @@ and reference workloads with AMD implementations of the GPU operations.
 The portability boundary is the existing DeepStream public surface where that
 surface is vendor-neutral in behavior:
 
-- GStreamer element names, pad capabilities, events, properties, and metadata.
+- GStreamer element names, pad capabilities, properties, events, queries,
+  signals, actions, and metadata.
 - Existing application configuration keys and YAML graphs, with backend-specific
   additions only where no portable interpretation exists.
 - Public C/C++ metadata, buffer, inference, custom parser, and Service Maker APIs.
@@ -63,6 +64,10 @@ entry. A component cannot be marked complete because it compiled, loaded, or was
 skipped. Each ledger entry records:
 
 - source target, installed artifact, public element/API, and CUDA dependencies;
+- `owner_pr`, `depends_on`, platform applicability, required assets, and status;
+- every factory property, event, query, signal, action, caps field, public entry
+  point, format, datatype, filter, and algorithm with default/non-default
+  baseline behavior;
 - AMD implementation and replacement ROCm/system dependencies;
 - unit, integration, and end-to-end tests;
 - supported formats, data types, batch modes, and multi-GPU behavior;
@@ -81,8 +86,9 @@ implementation is closed. Reviewers must approve every NVIDIA-only ledger entry
 against these criteria; AMD equivalents such as ROCm P2P are separate portable
 entries.
 
-NVIDIA-only entries fail explicitly if requested in an AMD build. Unimplemented
-or untested portable entries prevent a full-parity declaration.
+NVIDIA-only entries fail explicitly if requested in an AMD build. Rejected,
+no-op, unimplemented, or untested portable behavior remains an open parity entry
+with an owner and prevents a full-parity declaration.
 
 ## 2. Current constraints confirmed by inspection
 
@@ -192,21 +198,30 @@ portable aliases and legacy DeepStream memory selections where their behavior is
 unambiguous.
 
 Every backing allocation privately tracks its backend, device, planes, pitches,
-offsets, ownership, and external-memory handle. No public reserved fields are
-repurposed. Reference-counted backing identity uses device-address intervals,
-DMA-BUF identity, and batch-storage identity, rather than only the original
-`NvBufSurface` address. Internal shallow-copy and demux, mux, and inference view
-construction migrate to explicit borrowed-view helpers that retain the backing
-allocation. Unregistered application pointers are validated with
+offsets, ownership, external-memory handle, and consumer leases. No public
+reserved fields are repurposed. Reference-counted backing identity uses
+device-address intervals, DMA-BUF identity/generation, and batch-storage
+identity. Unregistered application pointers are validated with
 `hipPointerGetAttributes` and treated as caller-owned. Registry locking and
-interval-lookup overhead are measured. Tests cover synthetic, sliced, and
-mixed-source surfaces and retain demuxed frames and inference crops beyond
-upstream buffer release.
+interval-lookup overhead are measured.
 
-No hidden per-surface pending-sync state is inferred from copied structures.
-Synchronous entry points complete their GPU work before returning; an async
-entry point's returned synchronization object is the sole completion token.
-Cross-device and cross-backend operations are validated rather than reinterpreted.
+Each borrowed view has a control block owning a deep copy of its selected
+`NvBufSurfaceParams[]`, independent mapping state, and references to every frame
+backing and parent `GstBuffer`. Supported secondary objects are retained;
+unsupported ones reject view creation. Top-level device, memory type, and
+contiguity are recomputed for mixed/nonadjacent views. Parent and sibling
+map/unmap operations cannot overwrite each other's state. Tests cover synthetic,
+sliced, mixed-source, and concurrent-mapping views plus retention beyond
+upstream release.
+
+Async operations register completion-backed consumer leases against every input
+and output backing before enqueue. Returned sync objects share those leases;
+they are caller-visible completion handles, not the only internal references.
+CPU mapping and destruction locate backing writers through the registry and
+drain them before proceeding; an unregistered pointer uses a documented
+whole-device synchronization baseline. Pool reuse drains all HIP/VA/GL/peer
+leases. A null transform `sync_obj` blocks before return as required by the
+legacy API. Cross-device and cross-backend operations fail explicitly.
 
 A versioned `DsGpuExternalSurfaceDesc` carries structure size/version, backend,
 DRM format, multiple object FDs and modifiers, per-plane object indices, pitches,
@@ -219,17 +234,27 @@ branch. Multi-object or tiled layouts are converted into the canonical pool
 before projection. The legacy one-FD `NvBufSurfaceMapParams` never describes a
 multi-object VA-API surface.
 
+`drm-format` caps are allocator preferences, not layout proof. Validate every
+acquired buffer's `VADRMPRIMESurfaceDescriptor`: `num_objects == 1`, every plane
+`object_index == 0`, layer/plane counts, modifier, pitch, offsets, and extents
+within the object. Same-caps multi-object buffers take the staging path and have
+a dedicated negative test.
+
 `NvBufSurfTransform` operations accept a HIP stream through the neutral session
-API. Synchronous entry points wait exactly as their contracts require; async
-entry points return a HIP-event-backed synchronization object. CPU mapping waits
-for pending writes. Destruction waits or records safe ownership transfer so
-in-flight work cannot outlive imported memory.
+API. HIP-to-VA/DRM/GL handoffs record events with
+`hipEventRecordWithFlags(..., hipEventReleaseToSystem)` or use
+`hipStreamSynchronize` as the correctness baseline. `hipEventReleaseToDevice`
+and `hipEventDisableSystemFence` are forbidden on these paths;
+`hipStreamWaitEvent` alone is insufficient. Each new VA-produced generation
+calls `vaSyncSurface` before enqueueing HIP reads. Test alternating VA/HIP
+writers through VA readback and display.
 
 PR2 includes an explicit table for every `NvBufSurfaceMemType`, all public
 surface/transform entry points, thread-local session behavior, and the format ×
 operation × filter matrix. `NVBUF_MEM_DEFAULT` maps to GPU device memory on AMD;
 Jetson-only types return the documented unsupported error. Every interpolation
-`Algo1–4` is mapped to a measured HIP algorithm or rejected explicitly.
+`Algo1–4` receives a measured HIP implementation; an unsupported portable
+algorithm remains an open parity entry rather than a passing rejection.
 
 A conformance harness first records the NVIDIA implementation's pitch/alignment,
 chroma siting, color matrix/range, ROI rounding, mapping, copy, transform, and
@@ -251,14 +276,20 @@ Before codec and pipeline parity is claimed, PR0A must complete this spike:
    pool with a linear DRM modifier.
 2. Decode H.264 and transfer the decoded frame into the canonical pool. Test
    direct import separately to establish whether it is a valid optimization.
-3. Call `vaSyncSurface` before HIP reads, duplicate and transfer required FDs,
-   and cache one HIP import per pool buffer.
+3. Call `vaSyncSurface` before HIP reads. Export canonical surfaces with
+   `VA_EXPORT_SURFACE_READ_WRITE`; use `hipExternalMemoryHandleTypeOpaqueFd` as
+   the baseline, import/map the complete object, derive planes from the VA
+   descriptor, and close exported FDs after successful import. VMM/DMA-BUF
+   handle variants are separate probes.
 4. Run HIP color conversion and MIGraphX inference without a host tensor copy.
-5. Record HIP completion and wait for it before VA encode or display consumption
-   unless a demonstrated fence-FD interoperability path exists. Report the
-   synchronization cost.
+5. Record a system-scope HIP event and wait for it before VA encode or display,
+   or use `hipStreamSynchronize` as the baseline. Report synchronization cost.
 6. Encode from the pool's VA surface and decode the result again. Verify frame
    contents, timestamps, event ordering, pool reuse, FD closure, and cleanup.
+
+After leases drain, release the mapped HIP pointer, destroy the HIP
+external-memory handle, then destroy VA wrappers/native surfaces in ownership
+order. The 10,000-iteration test checks mappings and FD counts throughout.
 
 A non-linear modifier requires VPP de-tiling; `num_objects != 1` requires GPU
 staging into the canonical pool. Renegotiation destroys import caches after all
@@ -268,22 +299,34 @@ resolution changes, pool exhaustion, writable-copy-on-write handling for
 in-place OSD, teardown under load, and a 10,000-iteration import/release leak
 loop.
 
-Direct sharing, GPU staging, and host staging are distinct measured states
-reported through element properties, statistics, and bus messages rather than
-falsely encoded in pad caps. Host staging prevents the zero-copy ledger entry
-from passing.
+“Zero-copy” means the same backing allocation identity from producer through
+consumer. VPP de-tiling or HIP staging is reported as **zero-host-copy**, with
+device-copy counts and bytes, and does not pass the zero-copy entry. Host
+staging is a third state and passes neither. These states are reported through
+element properties, statistics, and bus messages rather than pad caps.
 
 ### 4.4 Cross-process and RDMA transport
 
 Replace native-structure serialization and single-FD caches with a versioned
-wire contract containing backend, allocation identity, descriptor version,
-format/modifiers, plane layout, object FDs, and fence FDs. HIP IPC handles are
-backend-tagged and never placed in a CUDA IPC field. FD reuse, mapping-cache
-generation, disconnect, and peer rejection are covered by two-process tests.
-ROCm-enabled UCX is a separate dependency from CUDA-enabled UCX; GPU RDMA is
-claimed only after two-host tests demonstrate registered HIP memory and fence
-ordering. A system-memory transport can provide functional messaging with an
-explicit copy, but it does not pass the zero-copy or RDMA ledger entries.
+wire contract containing backend, allocation identity/generation, descriptor
+version, format/modifiers, plane layout, batch composition, timestamps, flags,
+chroma/colorimetry, SEI and ancillary metadata, object FDs, and fence records.
+HIP IPC handles are backend-tagged and never placed in a CUDA IPC field.
+
+The selected HIP external-semaphore API is unsupported on Linux, so the initial
+protocol is synchronous at the sender boundary: complete a system-scope HIP wait
+before sending and require generation-tagged consumer-release acknowledgements
+before pool reuse. A fence record has kind, access mode, generation, timeline
+point where applicable, and close ownership; FDs use `SCM_RIGHTS`/`GUnixFDList`.
+Typed sync-file/DRM-syncobj fences are enabled only after a demonstrated
+implementation; `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` is not a HIP-event converter.
+
+Validate truncation, length/count overflow, FD count, metadata preservation,
+reordering, disconnect during frames, FD reuse, and peer rejection in two-process
+tests. ROCm-enabled UCX is separate from CUDA-enabled UCX; GPU RDMA requires
+two-host registered-HIP-memory and ordering tests. System-memory transport can
+provide functional messaging with explicit copies but passes neither zero-copy
+nor RDMA entries.
 
 ### 4.5 GStreamer memory contract
 
@@ -297,15 +340,21 @@ magic. The separate source-built `libnvdsgst_bufferpool` remains a distinct API.
 A VA/DMABuf-to-NVMM bridge holds a reference to the parent `GstBuffer` and its
 canonical VA/DRM pool allocation until every NVMM view and GPU consumer is
 released. It constrains `drm-format` to the negotiated linear single-object
-layout and invalidates imports on renegotiation. Mapping, writability,
-copy-on-write, timestamps, and GstMeta ownership follow the existing pool
-contract. In-place elements such as OSD never mutate a shared decoder surface
-without making it writable.
+layout and invalidates imports on renegotiation. Mapping, timestamps, and GstMeta
+ownership follow the existing pool contract. Writability is decided from private
+backing identity and exclusive leases. A shared buffer requires a deep copy of
+the complete parameter array and every GPU plane into a new canonical
+allocation; copying the `NvBufSurface` descriptor alone is insufficient. Define
+allocator `mem_copy`/`mem_share`, require distinct DMA-BUF identities and
+unchanged source pixels, and run OSD through `prepare_output_buffer` or disable
+passthrough so detachment precedes every write.
 
-PR2 enumerates every pad template and validates caps negotiation with unmodified
-NVMM consumers, including `dsexample`, in an AMD pipeline. Tests verify that a
-mapped NVMM buffer has exactly the expected `NvBufSurface` representation and
-that VA-only `VAMemory`/`DMABuf` caps remain confined to the adapter boundary.
+PR2 enumerates every pad template and validates caps negotiation with an
+unmodified, genuinely vendor-neutral NVMM consumer fixture in an AMD pipeline.
+The separately ported `dsexample` is tested later as an AMD integration workload,
+including its neutral stream, transform, and mapping paths. Tests verify the
+exact mapped `NvBufSurface` representation and confine VA-only
+`VAMemory`/`DMABuf` caps to the adapter boundary.
 
 ## 5. Inference engine
 
@@ -329,21 +378,37 @@ creation. PR1 records a per-header disposition for every CUDA/TensorRT-typed
 public header, including mask, OSD, OBB, Warp360, logger, preprocessing, and DS3D
 interfaces. Existing include paths continue to work for CUDA consumers.
 
-A pointer-sized `DsGpuStreamHandle` is the neutral public stream type. The legacy
-`NvBufSurfTransformConfigParams.cuda_stream` keeps its existing type, size, and
-offset and is valid only for CUDA callers; AMD callers use the neutral session
-API, and a non-NULL legacy AMD value is rejected. Compile every `includes/*.h`
-standalone on a ROCm-only host, build stock parsers without TensorRT, and run
-`static_assert` plus abidiff layout checks across backends.
+A pointer-sized `DsGpuStreamHandle` is introduced in PR2A with the neutral public
+session header. Versioned V2 callbacks/create structures carry it through
+preprocessing, postprocess, video-template, DS3D, and transform interfaces while
+retaining legacy CUDA layouts. Legacy AMD callbacks are default-stream-only;
+unsupported nondefault-stream configurations fail rather than silently selecting
+the default. `NvBufSurfTransformConfigParams.cuda_stream` keeps its CUDA type,
+size, and offset and is valid only for CUDA callers.
+
+Generate the public-header inventory recursively from repository and installed
+manifests, covering `.h`/`.hpp`, DS3D, nvinferserver, plugin custom interfaces,
+Service Maker, and installed `sources/` layouts. Compile each header standalone
+with its proper language/include path on a ROCm-only host, build stock parsers
+without TensorRT, and run `static_assert` plus abidiff layout checks. Compare
+old-CUDA-SDK versus refactored-CUDA ABI as well as CUDA-versus-AMD source ABI.
 
 TensorRT-specific public custom model-builder interfaces remain available to
-CUDA custom plugins and produce a clear AMD diagnostic before any candidate
-library is loaded. Portable custom output parsers continue to work unchanged
-when their tensor dependencies are portable. All configured parser, tracker,
-GStreamer, and inference plugins use trusted backend-specific search paths and a
-pre-load compatibility manifest plus an ELF dependency check; a library is
-rejected before constructors can load a different GPU runtime. Post-load process
-audits and stale-registry tests verify that no dependency escaped the boundary.
+CUDA custom plugins and produce a clear AMD diagnostic before candidate loading.
+Portable custom output parsers retain their source contract. Repository DSOs are
+constructor-free for backend selection and route every `dlopen`/ctypes load
+through one checked loader with transitive dependency validation. The launcher
+preflights every DSO in trusted GStreamer paths and its dependency closure before
+process start, then uses origin-relative RPATHs, trusted paths, and a validated
+registry. It sanitizes `LD_PRELOAD`, `LD_AUDIT`, and both versioned and
+unversioned GStreamer path/registry variables. Direct NVML/NVTX loads move
+behind the neutral runtime before consumers.
+
+AMD DSOs require backend notes; legacy CUDA DSOs without notes use a
+CUDA-only compatibility path after dependency validation. Old CUDA custom DSOs
+must load on CUDA and be rejected on AMD. Tests include a constructor-only
+wrong-backend dependency, poisoned environments/registries, old-CUDA fixtures,
+and `/proc/self/maps` audits proving the wrong constructor never runs.
 
 ### 5.2 MIGraphX behavior
 
@@ -352,40 +417,93 @@ audits and stale-registry tests verify that no dependency escaped the boundary.
   existing config supplies both a TensorRT cache and ONNX, AMD uses ONNX and
   logs that the backend-specific cache is inapplicable. A TensorRT-only config
   fails before model deserialization.
-- Support static and configured dynamic batches, FP32, FP16, prequantized INT8
-  ONNX, input/output binding order, tensor metadata, and asynchronous output
-  copies. MIGraphX's fixed-shape representative-data INT8 calibration is a
-  separate workflow with declared symmetric per-tensor coverage; TensorRT
-  calibration tables and entropy calibration are rejected explicitly.
-- Key compiled-program caches by model digest, full input shapes, dynamic-shape
-  profile, batch, precision, calibration/preprocessing and quantization settings,
-  actual kernel precision, MIGraphX version, and GPU architecture.
-- Compile a bounded admissible shape set at initialization. Partial batches use
-  a compiled specialization or explicit padding; runtime cold-shape compilation
-  is opt-in. A per-device memory budget, LRU eviction only for idle programs,
-  single-flight compilation, and bounded compile queues prevent resource
-  exhaustion. Each execution lane owns a MIGraphX program/context and serializes
-  submission because async submission changes the context queue. Live
-  replacement retains old contexts until their GPU events complete.
-- Recover output names from ONNX `graph.output` order and validate positional
-  MIGraphX outputs against it. Define per-execution output shapes, allocation
-  bounds, strides, logical lengths, binding names, and parser-visible metadata.
-  Normalize data-dependent
-  outputs such as NMS into a bounded legacy layout where required, and reject a
-  legacy fixed-layout parser for a dynamic layer it cannot represent.
-- Pin the MIGraphX version and probe its actual asynchronous queue behavior.
-  Establish event ordering with the caller's HIP stream using that version's
-  verified mechanism rather than assuming direct execution on the caller queue.
-  Pass external input/output buffers with offload copies disabled. Inspect every
-  compiled specialization and execution trace for host operations and
-  `sync_stream`. Permit only documented control/shape transfers; reject or
-  replace host tensor staging and CPU/reference tensor operators, naming each
-  offending operator. Test alternating partial batches, multiple inputs, zero
-  detections,
-  variable detection counts, concurrent streams, cold shapes, eviction, and live
-  replacement.
+- Support static and configured dynamic batches, FP32, FP16, and explicitly
+  validated prequantized INT8 Q/DQ ONNX. Define accepted Q/DQ placement,
+  zero-point, per-axis/per-tensor, activation/weight types, and output
+  dequantization; reject unvalidated forms before compilation. Built-in INT8
+  calibration is limited to fixed shapes, nonempty finite exactly shaped
+  representative inputs in deterministic order, and MIGraphX's symmetric
+  per-tensor max-abs `dot`/`convolution` coverage. TensorRT calibration tables,
+  entropy calibration, and missing calibration inputs fail explicitly. Validate
+  captured scales/operators and per-layer plus end-to-end accuracy.
+- Use a checksummed versioned cache sidecar. Hash the ONNX graph and every
+  external initializer/weights blob transitively, plus the ordered calibration
+  corpus, quantization operator lists, full input shapes/profiles/batch,
+  preprocessing, precision and actual kernel precision. Include fast-math,
+  compile-mode, offload-copy, output-contiguity, MLIR/tuning/backend options,
+  environment overrides, MIGraphX commit, HIP/compiler/MIOpen/rocBLAS versions,
+  GPU architecture, and ABI identity. Validate loaded shapes, outputs, graph,
+  and target; reject every mismatch before deserialization or execution.
+- Compile a bounded admissible shape set at initialization. Exact-batch dynamic
+  programs or exact compiled specializations are the default; runtime cold-shape
+  compilation is opt-in. Padding is allowed only after proving per-sample
+  independence and fixed per-sample output shape for the graph, using
+  deterministic values, stripping padded outputs, and comparing against exact
+  execution. Batch reductions, normalization, NMS, TopK, and global selection
+  are presumed unsafe for padding.
+- Enforce a per-device memory budget, LRU eviction only for idle programs with
+  no returned-output aliases, cross-process single-flight compilation with
+  atomic publication, and bounded compile queues. Isolate MIGraphX/MIOpen cache
+  roots per backend. Disable affected MIOpen fusion or version/package its
+  external problem cache because tuned fusion solutions are not fully serialized.
+- Independently parse/load/instantiate every runtime MIGraphX program and GPU
+  context; copied program handles do not define independent lanes. Pin one HIP
+  stream to each lane and serialize its submissions. Stream switching is outside
+  the initial AMD contract. Bridge caller producer streams into the lane and
+  consumer streams out of it with recorded events.
+- Record the pinned TensorRT engine's complete all-layer order for each
+  reference model. Define a backend-neutral `bindingIndex` space, including the
+  image-input index and input/output interleaving, and map MIGraphX outputs by
+  exact ONNX `graph.output` name into that schema. Bind generated
+  `main:#output_i` parameters by exact name and graph-output ordinal; never use
+  unordered parameter-shape iteration. Keep host-buffer binding indices distinct
+  from output-vector ordinals.
+- Validate `shape.standard()` for every exposed output or insert an explicit HIP
+  contiguous conversion. Unchanged generic raw-output/tensor-meta paths accept
+  only dynamic batch with invariant per-frame dimensions and dense strides.
+  Data-dependent outputs such as NMS require a fixed, bounded, packed legacy
+  representation with compatible valid-count semantics; otherwise reject the
+  affected raw/tensor path during initialization and leave its parity entry open.
+- Define per-execution output shapes, allocation bounds, logical lengths, and
+  parser-visible metadata within that public dense ABI. Test models whose
+  TensorRT and ONNX output orders differ and unchanged positional custom parsers.
+- Pass the known lane stream to `run_async` and record `inferDone` with
+  `hipEventRecord` on that same stream immediately after successful submission.
+  Queue D2D/D2H copies into DeepStream-owned output-pool buffers on an explicitly
+  ordered stream and record `outputDone` after those copies. MIGraphX output
+  arguments are not caller output parameters; retain execution inputs, returned
+  arguments, programs, contexts, and streams through `inferDone`/`outputDone`.
+  Do not reuse a lane's result/scratch storage before `outputDone`.
+- Assign context-level sequence numbers and a FIFO of batch records.
+  `dequeueOutputBatch()` waits on the FIFO head's applicable `outputDone`, never
+  the first completed lane. DeepStream output storage remains valid and cannot
+  recycle until `releaseBatchOutput()`; GPU completion alone does not release it.
+  Preserve input-callback timings and prevent eviction while outputs alias
+  program-owned storage. Test back-to-back/out-of-order execution, partial
+  batches, pool exhaustion, parser retention, and destruction during copies.
+- Pin the MIGraphX version and probe its asynchronous queue behavior. Pass
+  external inputs with offload copies disabled; external output buffers receive
+  subsequent copies unless a verified output-aliasing API exists. Audit compiled
+  instructions statically and profile ordinary untraced execution with HIP/ROCm
+  tooling for host operations and `sync_stream`. `run_trace` is prohibited as
+  no-staging or performance evidence because it adds synchronization and host
+  copies. Permit only documented control/shape transfers; reject or replace host
+  tensor staging and CPU/reference tensor operators, naming each operator.
+- Test alternating streams and independent lanes with nontrivial scratch,
+  alternating partial batches, multiple inputs, zero detections, variable
+  detection counts, cold shapes, eviction, and live replacement.
 - Report unsupported ONNX operators and engine-specific configuration precisely.
   CPU execution is never selected silently for an unsupported GPU model.
+
+PR1 and PR5 include a per-field/per-config-key contract for every
+`NvDsInferContextInitParams` member: vectorized CHW2/CHW4/HWC8/CHW16/CHW32
+packing, per-layer precision/device controls, preprocessed input tensors,
+GPU-resident outputs and `disableOutputHostCopy`, automatic output-pool growth
+and its memory cap, tensor dump/overwrite, dynamic properties, and warmup.
+Compute precision is separate from binding I/O types; FLOAT, HALF, INT8, INT32,
+INT64, UINT8, and BOOL-to-UINT8 mapping receive metadata/copy/parser tests.
+Implement each behavior or reject it while leaving its portable parity entry
+open; no property is ignored.
 
 Model-preparation scripts gain an AMD path that produces or consumes ONNX and
 MIGraphX artifacts. TAO/TLT and TensorRT-only models require a portable ONNX
@@ -404,22 +522,30 @@ fallback is disabled.
 
 ### 5.3 Triton inference server
 
-Treat `nvdsinferserver` as a distinct workstream. Pin and build a Triton server
-distribution with demonstrated ROCm backends (MIGraphX, ROCm PyTorch, Python,
-and required custom backends), preserving model-repository and model-mux
-semantics. TensorRT-plan repositories require AMD backend configs produced from
-the same model source. Implement remote gRPC with explicit system-shared-memory
-or host-copy accounting; CUDA IPC registration is never reused for HIP. Local
-HIP shared memory is enabled only when both client and server implement the
-same versioned handle and fence contract.
+Treat `nvdsinferserver` as a distinct client/server workstream. Pin exact ROCm
+server, core, backend, and client commits. Use the ROCm distribution's ONNX
+Runtime backend with its MIGraphX execution provider unless a separately
+implemented standalone backend passes the same tests; ROCm PyTorch, Python, and
+required custom backends are pinned individually. PR0A includes an in-process
+C-API/HIP-memory spike and validates generated `tritonserver.h` against the
+selected server ABI. Build a matching AMD `libgrpcclient` without the NVIDIA
+client SDK, CUDA IPC, or CUDA event dependencies, and audit both closures.
 
-Build and execute real in-process and remote servers with ensembles, custom
-pre/postprocessors, dynamic batching, and model replacement. Verify the complete
-server dependency closure for NVIDIA libraries and test every transport's copy
-behavior. A link-time dummy `libtritonserver.so` never counts as runtime
-validation. If a supported in-process AMD server cannot be produced, that
-portable parity entry remains open rather than being replaced silently by a
-remote-only result.
+Use AMD-only backend and repository-agent directories under `DS_ROOT`, validated
+before server creation. Add per-option dispositions for minimum CUDA compute
+capability, CUDA memory pools, backend directories, and backend-specific
+settings. Produce validated AMD configs for TensorRT and existing
+`onnxruntime_onnx` repositories from the same model sources, preserving
+model-repository and model-mux semantics without CPU fallback. Test with a
+poisoned `/opt/tritonserver/backends` and NVIDIA client SDK absent.
+
+Implement remote gRPC with explicit system-shared-memory or host-copy
+accounting; CUDA IPC registration is never reused for HIP. Local HIP shared
+memory is enabled only when client and server implement the same versioned
+handle and fence contract. Build and execute real in-process and remote servers
+with ensembles, custom pre/postprocessors, dynamic batching, and model
+replacement. A link-time dummy `libtritonserver.so` never counts as validation.
+An unsupported in-process AMD server leaves that portable parity entry open.
 
 ## 6. Media, plugins, and GPU libraries
 
@@ -429,10 +555,12 @@ AMD adapters preserve the DeepStream decode/encode element contracts while using
 VA-API codec elements internally. They translate supported properties, caps,
 DRM formats, timestamps, force-key-unit events, draining, errors, and dynamic
 resolution changes. PR0A publishes a per-property table: implemented, emulated,
-accepted no-op, or accepted only for the default value. Existing application
-writes such as `drop-frame-interval`, `num-extra-surfaces`, `cudadec-memtype`,
-and `gpu-id` must not fail merely because the backend changed; unsupported
-non-default behavior fails with a named error.
+accepted only for the default value, or rejected. A no-op is permitted only for
+a setting provably behaviorless in every AMD configuration, with evidence.
+Existing application writes such as `drop-frame-interval`, `num-extra-surfaces`,
+`cudadec-memtype`, and `gpu-id` receive working behavior or an explicit error.
+Rejected portable behavior leaves the corresponding parity entry open, and tests
+validate observable behavior in addition to `g_object_set/get`.
 
 The adapter's element class, factory name, and rank are specified, including
 selection through `uridecodebin`/`decodebin` when downstream requests NVMM. Map
@@ -448,13 +576,21 @@ encode factories; availability is probed at runtime rather than assumed for all
 AMD GPUs. Acceptance includes actual decode/encode/decode round trips, not only a
 DMA-BUF sink.
 
-The AMD display adapter covers windowed and headless rendering, DRM/EGL
-negotiation, timestamps, and shutdown. Applications that require `memory:NVMM`
-receive an AMD allocator/caps implementation and are tested through decodebin
-and autoplug selection. JPEG decode uses rocJPEG where supported. JPEG encode
-uses an explicit RPP/HIP color conversion plus libjpeg-turbo host encode, with
-quality and 4:4:4/4:2:0 sampling tests; its host stage is reported and never
-counted as zero-copy hardware JPEG encode.
+PR0A adds a display spike for negotiated linear DMA-BUF import into the selected
+GstGL/window-system path, system-scope HIP-write completion, multi-plane formats,
+modifiers, headless surfaceless operation, and teardown. Generate the complete
+NVIDIA display property/caps baseline and define sync/QoS, aspect ratio,
+cropping, geometry, display selection, latency, EOS, and error behavior before
+adapter parity. Applications requiring `memory:NVMM` receive the AMD
+allocator/caps implementation and decodebin/autoplug tests.
+
+Create a JPEG coding-process/input-format disposition matrix. Use rocJPEG for
+supported baseline inputs and a validated libjpeg-turbo decode fallback for
+progressive/gray and other accepted inputs unsupported in hardware; unresolved
+formats remain open parity entries. JPEG encode uses explicit HIP color
+conversion plus libjpeg-turbo host encode. Cover grayscale, quality/distortion,
+4:4:4/4:2:0, restart markers, malformed streams, and dynamic resolution. Report
+the host stage and never count it as zero-copy hardware JPEG encode.
 
 ### 6.2 Image and stream operations
 
@@ -506,14 +642,17 @@ silently from the AMD build summary or is counted through a stub.
 - Build `pyservicemaker` against the selected backend and run its existing test
   suite plus AMD buffer/tensor interoperability tests in a backend-specific
   Python environment with a matching RPATH.
-- Implement DLPack `kDLROCM`/`kDLROCMHost`, accurate CPU device reporting,
-  strides/byte offsets, ownership, and producer/consumer HIP-stream
-  synchronization. Test bidirectional ROCm PyTorch exchange on nondefault
-  streams, noncontiguous tensors, and early producer destruction; reject CUDA
-  pointers and incompatible devices explicitly. DLPack is the portable AMD
-  contract. `__cuda_array_interface__` remains CUDA-only unless a separately
-  probed CuPy-ROCm compatibility adapter explicitly defines its HIP meaning;
-  test both torch-rocm and CuPy-ROCm through DLPack.
+- Pin supported DLPack versions and implement `kDLROCM`/`kDLROCMHost`, accurate
+  CPU reporting, negotiated `max_version`/`dl_device`/`copy`, and versioned
+  capsules. Require `used_dltensor` ownership transfer and exactly-once deleter
+  invocation with correct GIL/finalization handling; explicitly reject
+  unsupported copy/device requests. Validate lanes, bits, dimensions, strides,
+  byte offsets, and overflow, and reject negative strides unless explicitly
+  supported. Pass actual HIP stream handles and test nondefault streams,
+  noncontiguous tensors, early producer destruction, and nonidentity
+  `ROCR_VISIBLE_DEVICES` mappings with torch-rocm and CuPy-ROCm.
+  `__cuda_array_interface__` remains CUDA-only unless a separately probed
+  CuPy-ROCm adapter defines its HIP meaning.
 - Add an AMD execution path for `deepstream_libraries`: HIP-aware tensors, RPP
   image operations, rocJPEG/VA-API media, and MIGraphX or ROCm PyTorch inference.
   Preserve public batching, layout, synchronization, and pipeline behavior.
@@ -521,7 +660,12 @@ silently from the AMD build summary or is counted through a stub.
   CUDA PyTorch→ROCm PyTorch, NVTX→ROCtx, CVCUDA→HIP/RPP operations,
   NvImageCodec→rocJPEG/libjpeg, and PyNvVideoCodec→VA-API/rocDecode. `pycuda`
   code migrates to the selected HIP Python binding or native extension with
-  explicit stream and pointer tests.
+  explicit stream and pointer tests. Define compatibility shims for every
+  portable publicly exposed third-party tensor/stream/media interface. Add a
+  pinned AMD TensorFlow path or leave that entry unresolved, and replace Nsight
+  Systems/`nvidia-smi` paths with ROCprofiler/ROCtx and AMD SMI equivalents.
+  Run complete existing test/benchmark matrices with NVIDIA Python packages
+  absent.
 - Add ROCm backend templates and schema/docs/tests to Inference Builder when its
   generated pipelines select inference or GPU media operations. Make base-image,
   dependency, parser-build, device-exposure, and test-runner configuration
@@ -533,8 +677,8 @@ silently from the AMD build summary or is counted through a stub.
   checks, AMD package metadata, install/uninstall logic, and an AMD Docker build
   with `/dev/dri` and `/dev/kfd` device setup. Use a clean AMD staging manifest
   rather than copying an NVIDIA install tree or its prebuilt Sparse4D libraries.
-- Before PR1, record a license determination for the NVIDIA SDK agreement and
-  every sample/model/stream, including whether AMD use and redistribution are
+- Before PR0A uses an asset, record a license determination for the NVIDIA SDK
+  agreement and every sample/model/stream, including whether AMD use and redistribution are
   permitted. Record source provenance and license material per asset and ship an
   AMD package license plus third-party notices. Openly licensed replacement
   streams/models can test generic pipeline operation, but exact model parity
@@ -542,10 +686,18 @@ silently from the AMD build summary or is counted through a stub.
   package on a fresh host with no NVIDIA artifact bundle, installation tree, or
   `LicenseAgreement.pdf` dependency.
 - Produce separate CUDA and ROCm package identities, launch environments,
-  GStreamer registry files, and Python environments. Record backend, ROCm
-  version, GPU architecture, and dependency versions in package manifests and
-  diagnostics. Test both installation orders, concurrent backend processes,
-  upgrades, and removal of either backend while the other remains operational.
+  GStreamer registry files, and Python environments. AMD system integration does
+  not write global alternatives, `deepstream.conf`, system Python, or shared
+  caches; it installs only backend-named launchers and root-local files. NVIDIA
+  add/remove operations touch only their own alternative entries. Prerm
+  distinguishes upgrade from removal and never removes the other backend's
+  packages or caches. Add dpkg ownership, interrupted-upgrade, concurrent-use,
+  install-order, and removal tests.
+- Copy staged sources into `DS_ROOT`, reject or resolve symlinks escaping the
+  root, and include resolved files in the install manifest. Validate staged and
+  packaged installations after renaming the checkout with both roots installed.
+- Record backend, ROCm version, GPU architecture, and dependency versions in
+  package manifests and diagnostics.
 - Update `AGENTS.md`, build guides, component READMEs, skills, and example prompts
   whenever behavior or workflow changes.
 
@@ -558,25 +710,27 @@ unrelated major tasks. Each PR updates the parity ledger and relevant docs.
 | PR | Major task | Required exit evidence |
 |---|---|---|
 | 0 | This architecture and parity plan | Two independent Kimi max-effort design reviews reach no findings. |
-| 0A | VA/HIP, MIGraphX, RPP, and rocDecode feasibility spikes; capability manifest | Canonical-pool import and codec round trip; every ledger model compiled by shape/precision with graph/trace inspection; RPP operation-fit results; recorded go/no-go decisions and license determination. |
-| 1 | Full baseline/CUDA-symbol inventory, backend build rules, isolated staging, component ledger, test harness | Reconcile every baseline source; clean CUDA regression; backend-state isolation tests; enforced JUnit/artifact-digest runner; NVIDIA surface conformance vectors and numeric tolerances. |
+| 0A | Preliminary model inventory; VA/HIP/GL, MIGraphX, RPP, rocDecode, and Triton C-API spikes; capability manifest | Create model inventory before tests; canonical-pool import, codec and display round trips; every inventoried model compiled by shape/precision with static-graph/untraced-profiler inspection; RPP fit; Triton ABI proof; go/no-go and license decisions. |
+| 1 | Full baseline/CUDA-symbol inventory, backend build rules, isolated staging, component ledger, test harness | Reconcile every baseline source; assign `owner_pr`, `depends_on`, platform, assets, and validation status to every entry and reject unowned portable entries; clean CUDA regression; backend-state isolation; enforced JUnit/digest runner; NVIDIA conformance vectors. |
 | 2A | GPU runtime, device/stream/event/memory abstractions | CUDA/HIP unit tests, callbacks, textures/arrays/GL/IPC dispositions, managed-memory and peer probes, backend ELF tags, no NVIDIA dependencies. |
-| 2B | `NvBufSurface`, external descriptors, distinct pools, NVMM/GstMemory bridge | Entry-point/memType tables, synthetic/shallow-view and lifetime tests, caps tests with unmodified `dsexample`, canonical-pool and 10k import/release tests. |
+| 2B | `NvBufSurface`, external descriptors, distinct pools, NVMM/GstMemory bridge | Entry-point/memType tables, synthetic/shallow-view and lifetime tests, caps tests with an unmodified vendor-neutral fixture, canonical-pool and 10k import/release tests. |
 | 2C | `NvBufSurfTransform`, conversion, composite, session semantics | NVIDIA conformance comparison, every format×operation×filter disposition, async/sync and thread-local tests, numerical golden images. |
-| 3 | VA-API codecs, display, JPEG, NVMM/caps/autoplug adapters | Codec round trips, property/caps/timestamp/dynamic-source tests, windowed/headless display, JPEG quality/sampling, zero-copy decode-to-transform evidence. |
+| 2D | Shared audio/DS3D core prerequisites and neutral telemetry/profiling | AMD `libnvdsgst_audio`, `libnvds_audiotransform`, DS3D common/GL interfaces, AMD SMI/ROCtx implementations, and consumer-ready dependency closure before PR4/PR5/Service Maker. |
+| 3 | VA-API codecs, display, JPEG, NVMM/caps/autoplug adapters | Codec round trips, property/caps/timestamp/dynamic-source tests, windowed/headless display, JPEG quality/sampling, allocation-identity proof for zero-copy decode-to-transform. |
 | 4 | Core image/stream operations, both mux implementations, demux, convert, tiler, blender, IPC/UCX | Per-format golden-image tests, batching/caps/metadata tests, multi-stream stress, two-process FD/fence tests, supported two-host ROCm UCX tests. |
-| 5 | Engine-neutral inference/public-header refactor and MIGraphX backend | AMD-only header/parser builds; TensorRT regression; bounded-cache, dynamic-output, partial-batch, FP32/FP16/INT8, compiled-graph/trace, async, concurrency, and custom-parser tests. |
+| 5 | Engine-neutral inference/public-header refactor and MIGraphX backend | AMD-only header/parser builds; TensorRT regression; bounded-cache, dynamic-output, partial-batch, FP32/FP16/INT8, static-graph/untraced-profiler, async, concurrency, and custom-parser tests. |
 | 6 | HIP image kernels, pre/postprocess, OSD, segmentation, dewarp, templates | Kernel parity suites and end-to-end visual/tensor comparisons. |
 | 7 | Trackers, ReID, analytics, model mux, inference evaluation, AMD SMI telemetry | Tracker MOTA/IDF1/ID-switch and metadata tests, ROCm math coverage, REST/monitoring tests, multi-stream tracking pipeline. |
 | 8 | Triton server, gRPC, shared-memory transports, repositories, ensembles | Actual in-process/remote AMD server executions, model replacement, custom processors, transport-copy and dependency-closure tests. |
-| 9 | Source4 and primary sample/reference/TAO application parity | Four-stream decode/inference/tracker/secondary-inference/tiled-output sanity test with newly installed AMD binaries; workload prerequisites complete first. |
-| 10 | Service Maker and `pyservicemaker` | Existing C++/Python tests with enforced exit results, ROCm DLPack/stream/lifetime tests, YAML graph parity. |
-| 11 | Audio, specialized video, DS3D, optical-flow, vision, Sparse4D, external submodules, custom-model components | Component-specific prerequisites and AMD end-to-end tests; complete ledger disposition without stubs. |
+| 9 | Source4 and core sample/reference application parity | Four-stream decode/inference/tracker/secondary-inference/tiled-output sanity test with newly installed AMD binaries; all prerequisites complete first. |
+| 10 | Audio/specialized video, DS3D, optical-flow, vision, Sparse4D, `src/3rdparty`, config-only/vLLM/TAO applications, AutoMagicCalib, SAM2/YOLO tools, host provisioning, external submodules, custom models | Component-specific prerequisites and AMD end-to-end tests; every portable entry has an owner and complete disposition without stubs. |
+| 11 | Service Maker and `pyservicemaker` | Full existing C++/Python audio/DS3D/core tests with enforced exit results, ROCm DLPack/stream/lifetime tests, YAML graph parity after all prerequisites. |
 | 12 | `deepstream_libraries` and Inference Builder | Python unit/integration tests, representative media/inference runs, generated AMD containers without NVIDIA tooling. |
 | 13 | Packaging, Docker, install/uninstall, diagnostics, final documentation | Clean fresh-host AMD package/container tests, coexistence/install-order/removal tests, license/provenance audit, CUDA package regression, final parity audit. |
 
 Dependencies are sequential where a PR consumes earlier runtime interfaces.
-PR2A, PR2B, and PR2C are separate worktrees and PRs. Independent work may
+PR2A, PR2B, PR2C, and PR2D are separate worktrees and PRs. PR1's ledger
+`depends_on` graph must be acyclic and is checked by CI. Independent work may
 proceed in parallel worktrees, but each is rebased and revalidated immediately
 before merge. Every PR touching shared code requires a passing NVIDIA-host
 build/conformance job and an AMD-host job; an unverified required job blocks
@@ -624,15 +778,22 @@ Design review follows the same no-findings gate before PR1 implementation begins
 
 ### Baseline numerical tolerances
 
-PR1 records these defaults per operation and tightens them where the CUDA
-reference is more precise: integer color/copy operations exact or within 1 LSB
-per channel; bilinear resize PSNR at least 50 dB with no edge/ROI outliers;
-FP32 tensor outputs `rtol=1e-4, atol=1e-5`; FP16 outputs `rtol=1e-2, atol=1e-3`.
-Detector mAP differs by at most 0.5 percentage points, classifier top-1 by 0.1
-point, segmentation mIoU by 0.5 point, and tracker MOTA/IDF1 by 1 point with no
-more than 2% additional ID switches against the pinned CUDA baseline. Loosening
-a workload threshold requires both reviewers and recorded distributional
-evidence; averaging cannot hide per-frame or per-class regressions.
+PR1 pins evaluation datasets, annotations, sample sizes, IoU/confidence
+protocols, and NaN/Inf handling. Raw copies are bit-exact for active plane
+bytes, pitches, offsets, and metadata. Color conversion has separate rounding
+rules with at most 1 LSB per channel. Bilinear resize requires PSNR at least
+50 dB, and every pixel, including every edge/ROI pixel, must be within its
+documented maximum error rather than relying on an “outlier” exemption.
+
+FP32 tensor outputs use `rtol=1e-4, atol=1e-5`; FP16 uses `rtol=1e-2,
+atol=1e-3`. INT8/QDQ adds per-layer scale/zero-point, quantized-kernel, and
+dequantized-tensor comparisons against the selected reference. Detector mAP and
+recall differ by at most 0.5 percentage points overall and per class, classifier
+top-1 by 0.1 point overall and per class, segmentation mIoU by 0.5 point overall
+and per class, and tracker MOTA/IDF1/HOTA by 1 point with no more than 2%
+additional ID switches. Per-frame/class limits and NaN/Inf classification are
+reported. Threshold relaxation requires both reviewers and distributional
+evidence.
 
 ### Full AMD acceptance pass
 
@@ -646,10 +807,11 @@ GPU_VENDOR=amd ROCM_PATH=/path/to/rocm DS_ROOT=/path/to/amd-root \
 `--stage-only` is a new PR1 mode that installs only beneath `DS_ROOT` and the
 package staging directory. It does not run system alternatives, write linker
 configuration, clear user caches, or install into system Python. The AMD
-launcher sets backend-specific `LD_LIBRARY_PATH`, `GST_PLUGIN_PATH`,
-`GST_PLUGIN_SYSTEM_PATH_1_0`, `GST_REGISTRY`, `PYTHONPATH`/virtual-environment,
-and model-repository paths. Separate package validation explicitly tests the
-opt-in system-integration path and its uninstall behavior.
+launcher sanitizes loader hooks and sets backend-specific `LD_LIBRARY_PATH`,
+versioned and unversioned `GST_PLUGIN_PATH[_1_0]`,
+`GST_PLUGIN_SYSTEM_PATH[_1_0]`, `GST_REGISTRY[_1_0]`, isolated
+`PYTHONPATH`/virtual-environment, and model-repository paths. Separate package
+validation explicitly tests the opt-in system-integration path and uninstall.
 
 Then run the complete ledger, including:
 
@@ -662,8 +824,9 @@ Then run the complete ledger, including:
 - both legacy and new stream-mux implementations under their shared factory
   names, with independent backend-root fixtures and registries;
 - multi-GPU/P2P tests on a multi-GPU AMD host before that ledger entry passes;
-- compiled-graph and execution-trace inspection for every supported model shape
-  and precision, rejecting prohibited host tensor operations;
+- static compiled-graph inspection and independent untraced ROCm profiling for
+  every supported model shape and precision, rejecting prohibited host tensor
+  operations and excluding instrumentation-injected transfers;
 - pinned CUDA reference outputs, per-operation numerical tolerances, detector
   mAP/recall, classifier accuracy, segmentation IoU, and tracker identity/HOTA
   or MOTA thresholds recorded per workload rather than frame-visual checks only;
