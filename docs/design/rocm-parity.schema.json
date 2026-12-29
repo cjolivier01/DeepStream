@@ -4,116 +4,74 @@
   "title": "DeepStream AMD parity ledger",
   "$comment": "SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. SPDX-License-Identifier: Apache-2.0",
   "type": "object",
-  "required": ["schema_version", "components"],
+  "required": ["schema_version", "evaluation_commit", "baseline_items", "install_manifests", "components"],
   "properties": {
-    "schema_version": { "const": 1 },
+    "schema_version": { "const": 2 },
+    "evaluation_commit": { "$ref": "#/$defs/commit" },
+    "baseline_items": {
+      "type": "array", "minItems": 1,
+      "items": { "$ref": "#/$defs/baseline_item" }
+    },
+    "install_manifests": {
+      "type": "array", "minItems": 1,
+      "items": { "$ref": "#/$defs/install_manifest" }
+    },
     "components": {
-      "type": "array",
+      "type": "array", "minItems": 1,
       "items": { "$ref": "#/$defs/component" }
     }
   },
   "additionalProperties": false,
   "$defs": {
+    "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._/-]*$" },
     "status": {
       "type": "string",
       "enum": ["not-started", "in-progress", "implemented", "blocked-external"]
     },
     "validation": {
       "type": "string",
-      "enum": ["unverified", "passed", "failed", "skipped", "blocked-external"]
+      "enum": ["unverified", "passed", "failed", "blocked-external"]
     },
     "blocker": {
       "type": ["object", "null"],
-      "required": ["type", "evidence", "remedy"],
+      "required": ["type", "evidence", "remedy", "reviewer"],
       "properties": {
         "type": { "type": "string", "minLength": 1 },
         "evidence": { "type": "string", "minLength": 1 },
-        "remedy": { "type": "string", "minLength": 1 }
+        "remedy": { "type": "string", "minLength": 1 },
+        "reviewer": { "type": "string", "minLength": 1 }
       },
       "additionalProperties": false
     },
-    "behavior": {
+    "baseline_item": {
       "type": "object",
-      "required": [
-        "id", "kind", "baseline", "implementation_status", "validation_status",
-        "blocker"
-      ],
+      "required": ["id", "origin", "platform_scope", "digest", "component_id"],
       "properties": {
-        "id": { "type": "string", "minLength": 1 },
-        "kind": {
-          "type": "string",
-          "enum": [
-            "property", "event", "query", "signal", "action", "caps", "api",
-            "format", "datatype", "filter", "algorithm", "artifact", "workflow"
-          ]
-        },
-        "baseline": { "type": "string" },
-        "implementation_status": { "$ref": "#/$defs/status" },
-        "validation_status": { "$ref": "#/$defs/validation" },
-        "oracle": {
-          "type": "object",
-          "required": ["metric", "aggregation", "tolerance", "nan_inf_policy"],
-          "properties": {
-            "metric": { "type": "string", "minLength": 1 },
-            "aggregation": { "type": "string", "minLength": 1 },
-            "tolerance": { "type": "string", "minLength": 1 },
-            "nan_inf_policy": { "type": "string", "minLength": 1 }
-          },
-          "additionalProperties": false
-        },
-        "blocker": { "$ref": "#/$defs/blocker" },
-        "expected_test_ids": {
-          "type": "array",
-          "items": { "type": "string", "minLength": 1 },
-          "uniqueItems": true
-        }
+        "id": { "$ref": "#/$defs/id" },
+        "origin": { "type": "string", "minLength": 1 },
+        "platform_scope": { "type": "string", "minLength": 1 },
+        "digest": { "$ref": "#/$defs/digest" },
+        "component_id": { "$ref": "#/$defs/id" }
       },
       "additionalProperties": false
     },
-    "asset": {
+    "install_manifest": {
       "type": "object",
-      "required": ["uri", "digest", "license", "amd_use", "redistribution"],
+      "required": ["backend", "root", "artifacts"],
       "properties": {
-        "uri": { "type": "string", "minLength": 1 },
-        "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
-        "license": { "type": "string", "minLength": 1 },
-        "amd_use": { "type": "boolean" },
-        "redistribution": { "type": "boolean" }
-      },
-      "additionalProperties": false
-    },
-    "evidence": {
-      "type": "object",
-      "required": ["commit", "host", "gpu", "rocm", "test_results"],
-      "properties": {
-        "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
-        "host": { "type": "string", "minLength": 1 },
-        "gpu": { "type": "string", "minLength": 1 },
-        "rocm": { "type": "string", "minLength": 1 },
-        "cuda": { "type": "string" },
-        "artifact_digests": {
-          "type": "object",
-          "additionalProperties": {
-            "type": "string",
-            "pattern": "^sha256:[0-9a-f]{64}$"
-          }
-        },
-        "test_results": {
-          "type": "array",
+        "backend": { "type": "string", "enum": ["amd", "nvidia"] },
+        "root": { "type": "string", "minLength": 1 },
+        "artifacts": {
+          "type": "array", "minItems": 1,
           "items": {
             "type": "object",
-            "required": ["test_id", "expected", "passed", "failed", "skipped", "duration_seconds"],
+            "required": ["path", "digest", "component_id"],
             "properties": {
-              "test_id": { "type": "string", "minLength": 1 },
-              "expected": { "type": "integer", "minimum": 1 },
-              "passed": { "type": "integer", "minimum": 0 },
-              "failed": { "type": "integer", "minimum": 0 },
-              "skipped": { "type": "integer", "minimum": 0 },
-              "duration_seconds": { "type": "number", "exclusiveMinimum": 0 },
-              "junit_digest": {
-                "type": "string",
-                "pattern": "^sha256:[0-9a-f]{64}$"
-              }
+              "path": { "type": "string", "minLength": 1 },
+              "digest": { "$ref": "#/$defs/digest" },
+              "component_id": { "$ref": "#/$defs/id" }
             },
             "additionalProperties": false
           }
@@ -121,52 +79,433 @@
       },
       "additionalProperties": false
     },
-    "component": {
+    "applicability_evidence": {
+      "type": "object",
+      "required": ["rationale", "reviewer", "platform_scope", "negative_test_ids"],
+      "properties": {
+        "criterion": { "type": "string", "minLength": 1 },
+        "rationale": { "type": "string", "minLength": 1 },
+        "reviewer": { "type": "string", "minLength": 1 },
+        "platform_scope": { "type": "string", "minLength": 1 },
+        "negative_test_ids": {
+          "type": "array", "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "asset": {
       "type": "object",
       "required": [
-        "id", "owner_pr", "depends_on", "portability", "applicability",
-        "implementation_status", "validation_status", "blocker", "source_targets",
-        "installed_artifacts", "build_method", "behaviors", "assets", "children"
+        "id", "uri", "revision", "digest", "license", "license_evidence",
+        "amd_use", "redistribution"
       ],
       "properties": {
-        "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._/-]*$" },
-        "owner_pr": { "type": "string", "pattern": "^[0-9]+[A-Z]?$" },
-        "depends_on": {
-          "type": "array",
-          "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._/-]*$" },
-          "uniqueItems": true
+        "id": { "$ref": "#/$defs/id" },
+        "uri": { "type": "string", "minLength": 1 },
+        "revision": { "type": "string", "minLength": 1 },
+        "digest": { "$ref": "#/$defs/digest" },
+        "license": { "type": "string", "minLength": 1 },
+        "license_evidence": { "type": "string", "minLength": 1 },
+        "amd_use": { "$ref": "#/$defs/permission" },
+        "redistribution": { "$ref": "#/$defs/permission" }
+      },
+      "additionalProperties": false
+    },
+    "permission": {
+      "type": "object",
+      "required": ["allowed", "grant_evidence", "reviewer"],
+      "properties": {
+        "allowed": { "type": "boolean" },
+        "grant_evidence": { "type": "string", "minLength": 1 },
+        "reviewer": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "oracle": {
+      "type": "object",
+      "required": [
+        "metric", "aggregation", "units", "binding_datatype", "comparator_version",
+        "reference_digest", "sample_count", "threshold", "measured", "nan_inf_policy"
+      ],
+      "properties": {
+        "metric": { "type": "string", "minLength": 1 },
+        "aggregation": { "type": "string", "minLength": 1 },
+        "units": { "type": "string", "minLength": 1 },
+        "binding_datatype": { "type": "string", "minLength": 1 },
+        "comparator_version": { "type": "string", "minLength": 1 },
+        "reference_digest": { "$ref": "#/$defs/digest" },
+        "sample_count": { "type": "integer", "minimum": 1 },
+        "threshold": {
+          "type": "object",
+          "properties": {
+            "atol": { "type": "number", "minimum": 0 },
+            "rtol": { "type": "number", "minimum": 0 },
+            "max_error": { "type": "number", "minimum": 0 },
+            "min_value": { "type": "number" },
+            "max_value": { "type": "number" }
+          },
+          "anyOf": [
+            { "required": ["atol"] }, { "required": ["rtol"] },
+            { "required": ["max_error"] }, { "required": ["min_value"] },
+            { "required": ["max_value"] }
+          ],
+          "additionalProperties": false
         },
-        "portability": { "type": "string", "enum": ["portable", "nvidia-only"] },
-        "applicability": { "type": "string", "enum": ["applicable", "not-applicable"] },
+        "measured": {
+          "type": "object",
+          "required": ["value", "sample_count", "raw_digest", "result_digest"],
+          "properties": {
+            "value": { "type": "number" },
+            "sample_count": { "type": "integer", "minimum": 1 },
+            "raw_digest": { "$ref": "#/$defs/digest" },
+            "result_digest": { "$ref": "#/$defs/digest" }
+          },
+          "additionalProperties": false
+        },
+        "nan_inf_policy": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "behavior": {
+      "type": "object",
+      "required": [
+        "id", "kind", "baseline", "implementation_status", "validation_status",
+        "blocker", "required_asset_ids", "expected_test_ids"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "property", "event", "query", "signal", "action", "caps", "api",
+            "format", "datatype", "filter", "algorithm", "artifact", "workflow"
+          ]
+        },
+        "baseline": { "type": "string", "minLength": 1 },
         "implementation_status": { "$ref": "#/$defs/status" },
         "validation_status": { "$ref": "#/$defs/validation" },
         "blocker": { "$ref": "#/$defs/blocker" },
+        "required_asset_ids": {
+          "type": "array", "items": { "$ref": "#/$defs/id" }, "uniqueItems": true
+        },
+        "expected_test_ids": {
+          "type": "array", "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "oracle": { "$ref": "#/$defs/oracle" },
+        "performance_required": { "type": "boolean", "default": false },
+        "stress_required": { "type": "boolean", "default": false }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "validation_status": { "const": "passed" } } },
+          "then": {
+            "properties": {
+              "implementation_status": { "const": "implemented" },
+              "expected_test_ids": { "minItems": 1 }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": { "enum": ["algorithm", "format", "datatype", "workflow"] },
+              "validation_status": { "const": "passed" }
+            }
+          },
+          "then": { "required": ["oracle"] }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "test_result": {
+      "type": "object",
+      "required": [
+        "test_id", "outcome", "expected", "passed", "failed", "unverified",
+        "duration_seconds", "junit_digest"
+      ],
+      "properties": {
+        "test_id": { "type": "string", "minLength": 1 },
+        "outcome": { "type": "string", "enum": ["passed", "failed", "unverified"] },
+        "expected": { "type": "integer", "minimum": 1 },
+        "passed": { "type": "integer", "minimum": 0 },
+        "failed": { "type": "integer", "minimum": 0 },
+        "unverified": { "type": "integer", "minimum": 0 },
+        "unverified_reason": {
+          "type": "string",
+          "enum": ["skip", "xfail", "xpass", "codegen-only", "missing-assets", "missing-bindings"]
+        },
+        "duration_seconds": { "type": "number", "exclusiveMinimum": 0 },
+        "junit_digest": { "$ref": "#/$defs/digest" }
+      },
+      "additionalProperties": false
+    },
+    "performance": {
+      "type": "object",
+      "required": [
+        "warmup_seconds", "measured_seconds", "warmup_frames", "measured_frames",
+        "sample_digest", "percentile_algorithm", "latency_start", "latency_end",
+        "throughput_unit", "results", "budget"
+      ],
+      "properties": {
+        "warmup_seconds": { "type": "number", "exclusiveMinimum": 0 },
+        "measured_seconds": { "type": "number", "exclusiveMinimum": 0 },
+        "warmup_frames": { "type": "integer", "minimum": 1 },
+        "measured_frames": { "type": "integer", "minimum": 1 },
+        "sample_digest": { "$ref": "#/$defs/digest" },
+        "percentile_algorithm": { "type": "string", "minLength": 1 },
+        "latency_start": { "type": "string", "minLength": 1 },
+        "latency_end": { "type": "string", "minLength": 1 },
+        "throughput_unit": { "type": "string", "minLength": 1 },
+        "results": {
+          "type": "object",
+          "required": [
+            "p50_seconds", "p95_seconds", "p99_seconds", "throughput",
+            "peak_host_bytes", "peak_device_bytes", "retained_host_bytes",
+            "retained_device_bytes"
+          ],
+          "properties": {
+            "p50_seconds": { "type": "number", "exclusiveMinimum": 0 },
+            "p95_seconds": { "type": "number", "exclusiveMinimum": 0 },
+            "p99_seconds": { "type": "number", "exclusiveMinimum": 0 },
+            "throughput": { "type": "number", "exclusiveMinimum": 0 },
+            "peak_host_bytes": { "type": "integer", "minimum": 0 },
+            "peak_device_bytes": { "type": "integer", "minimum": 0 },
+            "retained_host_bytes": { "type": "integer", "minimum": 0 },
+            "retained_device_bytes": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "budget": {
+          "type": "object",
+          "required": ["max_regression_ratio", "max_host_bytes", "max_device_bytes"],
+          "properties": {
+            "max_regression_ratio": { "type": "number", "exclusiveMinimum": 0 },
+            "max_host_bytes": { "type": "integer", "minimum": 0 },
+            "max_device_bytes": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "stress": {
+      "type": "object",
+      "required": [
+        "duration_seconds", "dynamic_cycles", "restarts", "source_progress",
+        "checkpoints", "growth_slope_per_hour", "max_growth_slope_per_hour", "outcome"
+      ],
+      "properties": {
+        "duration_seconds": { "type": "number", "minimum": 7200 },
+        "dynamic_cycles": { "const": 100 },
+        "restarts": { "const": 100 },
+        "source_progress": {
+          "type": "object", "minProperties": 1,
+          "additionalProperties": { "type": "integer", "minimum": 1 }
+        },
+        "checkpoints": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "quiesced", "host_bytes", "device_bytes", "live_objects", "fd_count"
+            ],
+            "properties": {
+              "quiesced": { "const": true },
+              "host_bytes": { "type": "integer", "minimum": 0 },
+              "device_bytes": { "type": "integer", "minimum": 0 },
+              "live_objects": { "type": "integer", "minimum": 0 },
+              "fd_count": { "type": "integer", "minimum": 0 }
+            },
+            "additionalProperties": false
+          }
+        },
+        "growth_slope_per_hour": { "type": "number" },
+        "max_growth_slope_per_hour": { "type": "number", "exclusiveMinimum": 0 },
+        "outcome": { "type": "string", "enum": ["passed", "failed", "unverified"] }
+      },
+      "additionalProperties": false
+    },
+    "validation_run": {
+      "type": "object",
+      "required": [
+        "kind", "backend", "commit", "host", "gpu", "artifact_digests",
+        "input_digests", "test_results"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["unit", "integration", "end-to-end", "performance", "stress"]
+        },
+        "backend": { "type": "string", "enum": ["amd", "nvidia"] },
+        "commit": { "$ref": "#/$defs/commit" },
+        "host": { "type": "string", "minLength": 1 },
+        "gpu": { "type": "string", "minLength": 1 },
+        "rocm": { "type": "string", "minLength": 1 },
+        "cuda": { "type": "string", "minLength": 1 },
+        "artifact_digests": {
+          "type": "object", "minProperties": 1,
+          "additionalProperties": { "$ref": "#/$defs/digest" }
+        },
+        "input_digests": {
+          "type": "object", "minProperties": 1,
+          "additionalProperties": { "$ref": "#/$defs/digest" }
+        },
+        "test_results": {
+          "type": "array", "minItems": 1,
+          "items": { "$ref": "#/$defs/test_result" }
+        },
+        "performance": { "$ref": "#/$defs/performance" },
+        "stress": { "$ref": "#/$defs/stress" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "const": "performance" } } },
+          "then": { "required": ["performance"] }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "stress" } } },
+          "then": { "required": ["stress"] }
+        },
+        {
+          "if": { "properties": { "backend": { "const": "amd" } } },
+          "then": { "required": ["rocm"] },
+          "else": { "required": ["cuda"] }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "component_base": {
+      "type": "object",
+      "required": [
+        "id", "node_type", "owner_pr", "depends_on", "portability", "applicability",
+        "applicability_evidence", "source_targets", "installed_artifacts",
+        "build_method", "assets", "children"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "node_type": { "type": "string", "enum": ["group", "leaf"] },
+        "owner_pr": { "type": "string", "pattern": "^[0-9]+[A-Z]?$" },
+        "depends_on": {
+          "type": "array", "items": { "$ref": "#/$defs/id" }, "uniqueItems": true
+        },
+        "portability": { "type": "string", "enum": ["portable", "nvidia-only"] },
+        "applicability": { "type": "string", "enum": ["applicable", "not-applicable"] },
+        "applicability_evidence": { "$ref": "#/$defs/applicability_evidence" },
         "source_targets": {
-          "type": "array",
-          "items": { "type": "string", "minLength": 1 },
+          "type": "array", "items": { "type": "string", "minLength": 1 },
           "uniqueItems": true
         },
         "installed_artifacts": {
-          "type": "array",
-          "items": { "type": "string", "minLength": 1 },
+          "type": "array", "items": { "type": "string", "minLength": 1 },
           "uniqueItems": true
         },
         "build_method": { "type": "string", "minLength": 1 },
-        "behaviors": {
-          "type": "array",
-          "items": { "$ref": "#/$defs/behavior" }
-        },
         "assets": {
-          "type": "array",
-          "items": { "$ref": "#/$defs/asset" }
+          "type": "array", "items": { "$ref": "#/$defs/asset" }
         },
-        "evidence": { "$ref": "#/$defs/evidence" },
         "children": {
           "type": "array",
           "items": { "$ref": "#/$defs/component" }
         }
-      },
-      "additionalProperties": false
+      }
+    },
+    "group": {
+      "allOf": [
+        { "$ref": "#/$defs/component_base" },
+        {
+          "properties": {
+            "node_type": { "const": "group" },
+            "children": { "minItems": 1 },
+            "derived_summary": {
+              "type": "object",
+              "required": ["implementation_status", "validation_status"],
+              "properties": {
+                "implementation_status": { "$ref": "#/$defs/status" },
+                "validation_status": { "$ref": "#/$defs/validation" }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "leaf": {
+      "allOf": [
+        { "$ref": "#/$defs/component_base" },
+        {
+          "required": [
+            "implementation_status", "validation_status", "blocker", "behaviors",
+            "validation_runs"
+          ],
+          "properties": {
+            "node_type": { "const": "leaf" },
+            "implementation_status": { "$ref": "#/$defs/status" },
+            "validation_status": { "$ref": "#/$defs/validation" },
+            "blocker": { "$ref": "#/$defs/blocker" },
+            "behaviors": {
+              "type": "array", "minItems": 1,
+              "items": { "$ref": "#/$defs/behavior" }
+            },
+            "validation_runs": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/validation_run" }
+            },
+            "children": { "maxItems": 0 }
+          },
+          "allOf": [
+            {
+              "if": { "properties": { "validation_status": { "const": "passed" } } },
+              "then": {
+                "properties": {
+                  "implementation_status": { "const": "implemented" },
+                  "validation_runs": { "minItems": 1 }
+                }
+              }
+            },
+            {
+              "if": {
+                "anyOf": [
+                  { "properties": { "implementation_status": { "const": "blocked-external" } } },
+                  { "properties": { "validation_status": { "const": "blocked-external" } } }
+                ]
+              },
+              "then": { "properties": { "blocker": { "type": "object" } } }
+            },
+            {
+              "if": { "properties": { "validation_status": { "const": "passed" } } },
+              "then": { "properties": { "blocker": { "type": "null" } } }
+            },
+            {
+              "if": {
+                "properties": {
+                  "portability": { "const": "nvidia-only" },
+                  "applicability": { "const": "applicable" }
+                }
+              },
+              "then": {
+                "properties": {
+                  "applicability_evidence": {
+                    "required": ["criterion"],
+                    "properties": {
+                      "negative_test_ids": { "minItems": 1 }
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "component": {
+      "oneOf": [
+        { "$ref": "#/$defs/group" },
+        { "$ref": "#/$defs/leaf" }
+      ]
     }
   }
 }

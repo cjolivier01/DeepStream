@@ -98,14 +98,32 @@ evidence and required remedy. It also prevents full parity; an all-achievable
 completion report additionally requires every unblocked entry to pass.
 
 The machine-readable contract is [`rocm-parity.schema.json`](rocm-parity.schema.json).
-It assigns every leaf `portability`, `applicability`,
-`implementation_status`, `validation_status`, and `blocker`. Parent components
-aggregate their leaves rather than carrying one ambiguous status. Full parity
-rejects every applicable portable leaf that is open, failed, unverified, or
-`blocked-external`. Reviewer-approved NVIDIA-only leaves have a separate
-terminal disposition with an AMD negative test and do not enter the portable
-pass numerator. `depends_on` requires current passing prerequisite evidence at
-the dependent commit, not merely a merged owner PR.
+Version 2 requires a nonempty baseline, CUDA/AMD install manifests,
+`evaluation_commit`, and component mappings. A semantic validator proves
+bidirectional reconciliation: every baseline item has exactly one disposition,
+every installed artifact maps to a reviewed component, and every component maps
+to a baseline item or reviewed AMD addition. Globally unique IDs resolve to an
+acyclic dependency graph whose prerequisites have current passing evidence at
+the dependent commit.
+
+Components are groups or leaves. Groups have nonempty children and derived
+summaries only; leaves own behavior/build validation with nonempty behavior
+coverage. Behaviors inherit their leaf's `portability` and `applicability`, and
+leaf/group status is derived from all descendants. Full parity rejects every
+applicable portable leaf that is open, failed, unverified, or
+`blocked-external`. Reviewer-approved NVIDIA-only leaves require scoped
+rationale, criterion, reviewer, platform, and passing AMD negative-test IDs and
+do not enter the portable pass numerator. External blockers require evidence,
+remedy, and reviewer.
+
+Every pass requires current backend-qualified validation runs, unique test IDs,
+exact expected-ID coverage, JUnit/artifact/input digests, and counts summing to
+expected with all selected cases passed. Skips, xfails/xpasses, codegen-only,
+and missing assets/bindings map to `unverified`. Numerical behaviors require a
+typed oracle with units, datatype, comparator, reference/result digests, sample
+counts, thresholds, and measured values. Performance and stress passes require
+the typed records defined in section 10. `depends_on` requires current passing
+prerequisite evidence, not merely a merged owner PR.
 
 ## 2. Current constraints confirmed by inspection
 
@@ -244,13 +262,21 @@ overwrite each other's state. Tests cover synthetic, sliced, mixed-source, and
 concurrent-mapping views plus retention beyond upstream release.
 
 Async operations create shared reference-counted operation nodes with
-`reserved → submitted → completed|failed|cancelled` states and consumer leases
-against every input/output backing. Hazard-chain insertion remains serialized
-through command enqueue and event recording; successors retain predecessor
-nodes, so no successor can observe an unrecorded event. Pre-submission
-cancellation atomically relinks successors to the cancelled node's predecessor;
-post-submission failures retain a valid terminal completion object. Returned
-sync objects share those leases.
+`reserved → failed|cancelled` and `submitted → completed|failed|cancelled`
+states, exactly one terminal transition, and consumer leases against every
+input/output backing. Dependency edges record read/write access. Hazard-chain
+insertion, command submission, cancellation, and `sync_obj` publication are
+linearized under the submission lock; successors retain predecessor nodes.
+For a non-null out-parameter, initialize `*sync_obj = NULL`. Pre-publication
+failure/cancellation submits no work, returns an error with a null handle, and
+releases leases exactly once; post-publication outcomes retain a valid waitable
+handle or drain before error return.
+
+Cancellation/failure of a writer propagates terminal failure to every
+read-after-write dependent and prevents output publication. Relinking is
+allowed only for dependencies whose semantics remain valid without the
+cancelled operation; already-submitted descendants use drain-and-fail handling
+and return terminal status through every affected sync object.
 
 Per-backing reader/writer hazard state and atomic lease/generation transitions
 order GPU reads after the current writer and writes after all readers/writers.
@@ -277,9 +303,12 @@ and P2P use both contexts, ordered events on both devices, and leases on both
 allocations.
 
 A versioned `DsGpuExternalSurfaceDesc` carries structure size/version, backend,
-width/height, neutral color format, scan format, chroma subsampling and
-colorimetry, stable source-device identity, DRM format, object FDs/modifiers,
-per-plane object indices, pitches, offsets, sizes, and synchronization FDs. A
+width/height, neutral color format, scan format, per-plane second-field offsets,
+explicit field order/layout with extent validation for both fields, chroma
+subsampling and colorimetry, stable source-device identity, DRM format, object
+FDs/modifiers, per-plane object indices, pitches, offsets, sizes, and
+synchronization FDs. Interlaced descriptors and caps without complete field
+metadata are rejected and leave that parity entry open. A
 validated VA descriptor plus negotiated CAPS/colorimetry is an alternative
 mandatory input bundle; incomplete metadata rejects projection. Session
 negotiation maps stable source identity to the receiver's local HIP ordinal and
@@ -323,10 +352,12 @@ reads. Test alternating VA/HIP writers through VA readback and display.
 VA encode inputs remain leased until output retrieval or `vaSyncSurface()` on
 the input completes. GL leases use an EGL fence or baseline `glFinish()`, and
 presentation leases wait for the corresponding release fence. GL-to-HIP access
-uses `hipGraphicsMapResources`/`hipGraphicsUnmapResources` with registration
-retained through mapped work. EGL/DMA-BUF acquisition requires producing-context
-`glFinish`, or `glFenceSync` plus completed `glClientWaitSync`, before HIP
-reads, plus HIP completion before GL reuse.
+uses `hipGraphicsMapResources`/`hipGraphicsUnmapResources` only for validated
+GLX-capable interop, with registration retained through mapped work. Surfaceless
+EGL uses the DMA-BUF external-memory import route instead of `hipGraphics*`.
+EGL/DMA-BUF acquisition requires producing-context `glFinish`, or `glFenceSync`
+plus completed `glClientWaitSync`, before HIP reads, plus HIP completion before
+GL reuse. PR0A rejects unsupported interop rather than selecting it implicitly.
 
 PR2B and PR2C include an explicit table for every `NvBufSurfaceMemType`, all public
 surface/transform entry points, thread-local session behavior, and the format ×
@@ -375,10 +406,13 @@ order. The 10,000-iteration test checks mappings and FD counts throughout.
 A non-linear modifier requires VPP de-tiling; `num_objects != 1` requires GPU
 staging into the canonical pool. Renegotiation destroys import caches after all
 outstanding views complete. FD ownership is explicit at every boundary, and pool
-reuse waits for all consumers. PR0A also covers multi-stream operation, P010,
-resolution changes, pool exhaustion, writable-copy-on-write handling for
-in-place OSD, teardown under load, and a 10,000-iteration import/release leak
-loop.
+reuse waits for all consumers, including decoder-picture-buffer references held
+by the codec. If a decode API offers no way to retain a frame beyond its callback,
+zero-copy requires an in-flight copy and is classified zero-host-copy. EOS drains
+or preserves outstanding transfers until their acknowledgements complete before
+element teardown. PR0A also covers multi-stream operation, P010, resolution
+changes, pool exhaustion, writable-copy-on-write handling for in-place OSD,
+teardown under load, and a 10,000-iteration import/release leak loop.
 
 “Zero-copy” means the same backing allocation identity from producer through
 consumer. Every VPP/GPU transfer is **zero-host-copy**, with device-copy counts
@@ -391,7 +425,8 @@ element properties, statistics, and bus messages rather than pad caps.
 
 Replace native-structure serialization and single-FD caches with a versioned
 wire contract containing backend, allocation identity/generation, descriptor
-version, format/modifiers, plane layout, batch composition, memory count/type,
+version, format/modifiers, plane layout, second-field offsets and field order,
+batch composition, memory count/type,
 per-memory sizes/offsets, buffer offsets, timestamps/duration and timestamp-mode
 conversion, flags, chroma/colorimetry, SEI and ancillary metadata, object FDs,
 and fence records. Define ordered HELLO/CAPS/NEW_BUFFER/ACK/EOS messages and
@@ -411,10 +446,12 @@ teardown boundary, or uses bounded per-session quarantine with safe reclamation
 from ACKs, verified peer death, or DMA-BUF lifetime. Repeated reconnect tests
 prove bounded memory/FD retention.
 
-A fence record has kind, access mode, generation, timeline point where
-applicable, and close ownership; FDs use `SCM_RIGHTS`/`GUnixFDList`. Typed
-sync-file/DRM-syncobj fences are enabled only after a demonstrated
-implementation; `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` is not a HIP-event converter.
+A fence record has kind, explicit `acquire|release` role, allocation/object/
+batch scope and FD index, access mode, generation, timeline point where
+applicable, waiting side and ioctl/import mode, ACK gating, and close ownership;
+FDs use `SCM_RIGHTS`/`GUnixFDList`. Typed sync-file/DRM-syncobj fences are
+enabled only after two-process demonstrations of every transition;
+`DMA_BUF_IOCTL_EXPORT_SYNC_FILE` is not a HIP-event converter.
 
 Validate truncation, length/count overflow, FD count, metadata preservation,
 reordering, disconnect during frames, FD reuse, and peer rejection in two-process
@@ -431,15 +468,23 @@ no parallel buffer API. PR2B reimplements the binary `libnvdsbufferpool` allocat
 and pool, including `GstNvDsBufferPool`, the `nvds` allocator,
 `GstBufferPoolOptionNvDsMeta`, pool configuration keys, and the `NV_BUF` qdata
 magic. The separate source-built `libnvdsgst_bufferpool` remains a distinct API.
+The bridge and adapters forward/answer `nv-batch-size`, configure matching
+`NvBufSurface.batchSize`/`surfaceList`, and preserve exact `nvbuf-memory-type`
+and `gpu-id` caps fields through renegotiation. Test batched allocation and
+nonzero/mismatched GPUs with unmodified consumers.
 
 A VA/DMABuf-to-NVMM bridge holds a reference to the parent `GstBuffer` and its
 canonical VA/DRM pool allocation until every NVMM view and GPU consumer is
 released. It constrains `drm-format` to the negotiated linear single-object
 layout and invalidates imports on renegotiation. Mapping, timestamps, and GstMeta
 ownership follow the existing pool contract. Writability is decided from private
-backing identity and exclusive leases. A shared buffer uses a dedicated
-DeepStream copy-on-write helper in OSD `prepare_output_buffer`: start from the
-new canonical allocation's descriptors, copy logical image/layout metadata and
+backing identity and exclusive leases. OSD uses normal
+`transform`/`prepare_output_buffer` processing so privately shared but
+GStreamer-writable views cannot bypass the check. Return input only when both
+GStreamer metadata and private backing are exclusive; otherwise use the common
+deep-COW helper for every in-place pixel writer, explicitly including
+`dsexample` blur. The helper starts from the new canonical allocation's
+descriptors, copies logical image/layout metadata and
 every GPU plane, install destination `dataPtr`/DMA-BUF identity, initialize
 independent mapping state, retain/recreate secondary objects by ownership, and
 rebuild destination-owned `NV_BUF` qdata. Mark NVMM memory `NO_SHARE`; ordinary
@@ -484,11 +529,13 @@ Versioned queue-input descriptors carry producer stream/event, device,
 registered base/extent, and retain/release ownership for every raw and
 preprocessed tensor. The V1 adapter uses a verifiable session stream and return
 callback or synchronously copies into context-owned storage; inputs that can
-satisfy neither are rejected. Pre-acceptance errors leave ownership with the
-caller and issue no callback. FIFO/callback state is allocated before the first
-GPU command; accepted inputs receive exactly one callback after the final GPU
-read on success, failure, or destruction, with execution failures delivered
-through dequeue.
+satisfy neither are rejected. A successful queue return is the admission
+linearization point: the sequenced FIFO record exists, ownership transferred,
+and exactly one callback and one dequeue outcome will follow. Every error
+return means no admission, no callback, and unchanged caller ownership. Output
+slots, FIFO records, events, and callback state are allocated before the first
+GPU command; after submission begins, failures produce a terminal failed FIFO
+record rather than an error return.
 
 A pointer-sized `DsGpuStreamHandle` is introduced in PR2A with the neutral public
 session header. Versioned V2 callbacks/create structures carry it plus
@@ -497,11 +544,20 @@ postprocess, video-template, DS3D, and transform interfaces while retaining
 legacy CUDA layouts. V2 retains backing, parent `GstBuffer`, and stream control
 blocks until custom work completes. A V1 adapter executes synchronously on a
 specified default stream or rejects unsupported async behavior. Drain custom
-work and delete contexts before destroying native streams. Object encoding
+work and delete contexts before destroying native streams. Separate V2
+tensor-output metadata carries a backing token plus acquire/complete operations
+through new versioned entry points; legacy public structures and C++ virtual
+tables remain unchanged. Object encoding
 uses the same acquire/complete lease model, retaining parent buffers, backing,
 and frame/object metadata through `nvds_obj_enc_finish()`; V1 requires callers
 to retain them until finish, and destruction drains jobs before scratch,
 streams, or encoder context teardown. `finish()` makes crop metadata visible.
+Split pixel, metadata, and filename lifetimes: V1 either completes crop/scale
+synchronously before return or retains registered backing; snapshot arguments
+and never require surface/stack metadata when attachment is disabled. Track
+accepted jobs through `open/closing/closed`, wake bounded drains, settle errors
+exactly once, and use per-job libjpeg `setjmp/longjmp` recovery. Migrate or
+regression-test the OBB early-surface-release caller.
 `NvBufSurfTransformConfigParams.cuda_stream` keeps its CUDA type, size, and
 offset and is valid only for CUDA callers.
 
@@ -528,7 +584,8 @@ configuration selects and preflights the third-party driver closure, including
 `__EGL_VENDOR_LIBRARY_FILENAMES`, `__GLX_VENDOR_LIBRARY_NAME`,
 `LIBVA_DRIVER_NAME`, and `LIBVA_DRIVERS_PATH`. Service Maker derives module
 paths from `DS_ROOT`, replaces inherited plugin paths, validates or rejects
-`NVDS_MODULE_PATH`, and pins `GST_PLUGIN_SCANNER`. A single GStreamer load gate
+`NVDS_MODULE_PATH`, and pins both `GST_PLUGIN_SCANNER_1_0` and
+`GST_PLUGIN_SCANNER` to the validated scanner. A single GStreamer load gate
 covers Service Maker, automatic loading, and the scanner, restricting every
 closure to the preflight allowlist and validating `gst_plugin_get_filename()`
 immediately before explicit loads. Trusted payloads are immutable or receive
@@ -564,6 +621,13 @@ and `/proc/self/maps` audits proving the wrong constructor never runs.
   independent implementation of the same pinned algorithm/corpus with `atol`,
   minimum-scale, rounding, and saturation rules, then compare per-layer and
   end-to-end accuracy, including omitted multi-input rejection.
+- Define a versioned portable calibration manifest/key covering ordered samples
+  and digests, input signatures/layout/storage, capture sites, quantization
+  rules, and preprocessing, with explicit `int8-calib-file` precedence and cache
+  behavior. Pin a MIGraphX patch or use a DeepStream-owned implementation that
+  validates every input, reports every capture-site visit, rejects nonfinite
+  captured activations, and accounts capture/temporary allocations in the device
+  budget.
 - Use a checksummed versioned cache sidecar. Hash the ONNX graph and every
   external initializer/weights blob transitively, plus the ordered calibration
   corpus, quantization operator lists, full input shapes/profiles/batch,
@@ -575,7 +639,14 @@ and `/proc/self/maps` audits proving the wrong constructor never runs.
   HIP/compiler/MIOpen/rocBLAS/rocMLIR/hipBLASLt versions, GPU architecture, and
   ABI identity. Validate loaded shapes, outputs, graph, and target; reject every
   mismatch before deserialization or execution. Add negative cache-hit tests
-  changing only `output-io-formats` or the manifest.
+  changing only `output-io-formats` or the manifest. Hash and length-check the
+  exact serialized payload and deserialize only those verified bytes. Split
+  sidecar checks before deserialization from graph, binding, and target checks
+  afterward. Cache-only operation requires a self-contained versioned trust
+  format carrying every required identity; otherwise original ONNX and external
+  blobs are mandatory. Publish payload and sidecar as one content-addressed
+  generation, with payload-swap, truncation, cache-only, and interrupted-write
+  tests.
 - Parse the exact hashed ONNX buffer and supply exact hashed external blobs via
   `set_external_initializer`, retaining them through every lane's compilation;
   never hash and then parse a replaceable pathname. Independently test changed
@@ -620,6 +691,11 @@ and `/proc/self/maps` audits proving the wrong constructor never runs.
   Data-dependent outputs such as NMS require a fixed, bounded, packed legacy
   representation with compatible valid-count semantics; otherwise reject the
   affected raw/tensor path during initialization and leave its parity entry open.
+  For dynamic batch with invariant per-frame dimensions, actual outputs must
+  equal the published signature and storage uses maximum batch. All other dynamic
+  outputs require a V2 release-owned per-batch layer snapshot or rejection of V1
+  raw/parser/tensor-meta paths. Pool size is the checked maximum byte extent over
+  the admissible shape set.
 - Define per-execution output shapes, allocation bounds, logical lengths, and
   parser-visible metadata within that public dense ABI. Test models whose
   TensorRT and ONNX output orders differ and unchanged positional custom parsers.
@@ -636,7 +712,9 @@ and `/proc/self/maps` audits proving the wrong constructor never runs.
   MIGraphX generated outputs are caller-bound parameters. Use exactly one mode:
   **direct** binds DeepStream output-pool storage and retains it until
   `releaseBatchOutput()`; **bounce** binds per-lane storage and copies it to the
-  pool. Every exposed device alias uses direct mode. Returned argument wrappers
+  pool. MIGraphX-owned exposed aliases use direct mode; bounce may expose only
+  the pool-owned destination device pointer after `outputDone`, with its lease.
+  Returned argument wrappers
   do not own their pointers, so retain all inputs, arguments, programs,
   contexts, and streams for the applicable lifetime.
 - Require `hipStreamWaitEvent(copyStream, batch.inferDone, 0)` before dense
@@ -659,7 +737,16 @@ and `/proc/self/maps` audits proving the wrong constructor never runs.
   wake producers and dequeues with a shutdown status, drain GPU work/callbacks,
   wait for entered calls to leave, then free state. Only successfully delivered
   outputs require `releaseBatchOutput()`; failed, cancelled, parser-rejected,
-  and destruction-discarded records recycle internally after drain.
+  and destruction-discarded records recycle internally after drain. Teardown is
+  deferred for exported outputs: retain context state, output storage, required
+  streams/events, runtime state, and custom libraries until every exported lease
+  is released, with late lease release valid exactly once after element
+  destruction. The public C API requires external quiescence and release before
+  `Destroy`, or uses persistent handle/control-block indirection for concurrent
+  destruction and late releases.
+- Bind `batchOutput.priv` to context, sequence, and checkout generation and
+  atomically consume that delivery on release. Stale or duplicate releases leave
+  pool state unchanged.
 - Pin a MIGraphX patch that scope-guards queue restoration inside
   `program::eval` on every exit, validated by PR0A exception-after-partial-
   submission tests. Alternatively poison and destroy an affected lane after a
@@ -695,8 +782,11 @@ packing, per-layer precision/device controls, preprocessed input tensors,
 GPU-resident outputs and `disableOutputHostCopy`, automatic output-pool growth
 and its memory cap, tensor dump/overwrite, dynamic properties, and warmup.
 With host copies disabled, host entries are explicitly null/invalid and device
-entries are valid and synchronized; host-only parsing, dumping, and callbacks
-are rejected at initialization or adapted, with tests proving no D2H copies.
+entries are valid and synchronized. The direct/bounce × host/device exposure
+matrix defines every combination; no path performs pointer arithmetic on null
+host entries, including raw callbacks, dumps, and tensor metadata. Host-only
+parsing, dumping, and callbacks are rejected at initialization or adapted, with
+tests proving valid device values and no D2H copies.
 Compute precision is separate from binding I/O types; FLOAT, HALF, INT8, INT32,
 INT64, UINT8, and BOOL-to-UINT8 mapping receive metadata/copy/parser tests.
 Implement each behavior or reject it while leaving its portable parity entry
@@ -735,7 +825,14 @@ pools, synchronization, and copy reporting. HIP output/shared-memory transport
 requires paired client/server register/query/unregister, mapping,
 acknowledgement, and disconnect protocols; otherwise defer it as open and
 require host/system-shared transport with explicit rejection of GPU-output
-requests.
+requests. Extend the matrix across raw callbacks, tensor metadata, custom
+processors, and every postprocessor: populate correct host/device fields with
+readiness synchronization, use an accounted D2H representation where required,
+or reject unsupported combinations during initialization, including GPU output
+with no postprocessor. Separate direct C-API HIP buffers, local gRPC HIP IPC,
+and host/system-shared transport. HIP IPC uses client/boot nonces and unique
+request IDs, validates base/offset/size/device before registration, rolls back
+partial registrations, and unregisters only after confirmed consumption.
 
 Canonicalize every server-affecting option, including ordered backend configs,
 CUDA memory settings, and control mode. Key shared server instances by that
@@ -762,16 +859,34 @@ Use shared callback state independent of backend lifetime and track outstanding
 requests. Add a process-wide `(server, model)` registry with context and request
 leases across all versions; serialize load/unload with request admission,
 prohibit per-backend unloads, and wait for server-side quiescence before shared
-region or server teardown.
+region or server teardown. Resolve floating versions to a concrete version and
+configuration fingerprint and bind metadata, pools, preprocessors, requests,
+callbacks, and outputs to that generation. Route new requests atomically to a
+replacement while retaining old generations through drain, or reject floating
+versions when replacement is enabled.
+
+Transparent mutation/replacement is limited to owned in-process servers or
+servers with administrative exclusivity; shared remote endpoints reject it.
+Lease the complete nested ensemble dependency graph, including shared
+components. Add `(server identity, model generation, correlation ID)` sequence
+leases covering START through END/error/timeout/teardown and define collision
+and idle-sequence replacement behavior.
 
 Define one per-request state machine for admission, input readiness/consumption,
 submission, response parsing, cancellation, and destruction across C-API, gRPC,
 and simple contexts. Every path settles callbacks/futures exactly once and
 releases request/result/allocator ownership. Specify eventless-input ordering,
 decoupled-response aggregation or initialization-time rejection, and error
-paths that cannot invoke both error and success. Drain or cancel before
-backend/model/server destruction and wake blocked public `deinit()` calls.
-Return actual readiness booleans and pass configured versions consistently.
+paths that cannot invoke both error and success. Inspect `sequence_batching`
+before warmup: derive shapes without inference or run a bounded isolated
+START/END sequence with complete cleanup, and define `disable_warmup` per
+transport with client deadlines/cancellation. Deliver each non-final decoupled
+response in order with independent ownership, settle exactly once at FINAL with
+defined empty-final behavior, and allow aggregation only as an explicit bounded
+per-model policy; otherwise reject decoupled models during initialization.
+Drain or cancel before backend/model/server destruction and wake blocked public
+`deinit()` calls. Return actual readiness booleans and pass configured versions
+consistently.
 Replacement tests use two versions with distinguishable outputs and verify the
 actual response model/version through load, route, rollback, unload, and
 in-flight inference.
@@ -838,11 +953,20 @@ cropping, geometry, display selection, latency, EOS, and error behavior before
 adapter parity. Implement every `GstVideoOverlay` method, including window
 handle/expose calls cached before child creation and later forwarding, and
 assign `nvegltransform` an AMD implementation or unresolved entry. Test render
-rectangles across state transitions and renderer-bin integration. Applications
-requiring `memory:NVMM` receive the AMD allocator/caps implementation and
-decodebin/autoplug tests.
+rectangles across state transitions and renderer-bin integration. Select either
+a custom NVMM-accepting renderer or the stock GstGL metadata protocol, defining
+GL context/thread ownership, texture/EGL-image plane and orientation metadata,
+`GstGLSyncMeta`/equivalent callbacks, parent retention through
+`free_gl`/presentation, and allocation negotiation. A custom renderer supplies
+equivalent release/renegotiation behavior. Applications requiring `memory:NVMM`
+receive the AMD allocator/caps implementation and decodebin/autoplug tests.
 
-Create a JPEG coding-process/input-format disposition matrix. Use rocJPEG for
+Create separate `nvjpegdec`, `nvimagedec`, and `nvimageenc` coding-process and
+ownership contracts. Parse and validate SOF dimensions/sampling for every image
+before output-state equality decisions, retire old pools only after leases
+drain, and drop or error on header/decode failure without publishing stale or
+uninitialized pixels. Define pooled and downstream-allocation ownership,
+parser/autoplug behavior, and actual-length encode output. Use rocJPEG for
 supported baseline inputs and a validated libjpeg-turbo decode fallback for
 progressive/gray and other accepted inputs unsupported in hardware; unresolved
 formats remain open parity entries. JPEG encode uses explicit HIP color
@@ -908,10 +1032,19 @@ counted through a stub.
 - Build `pyservicemaker` against the selected backend and run its existing test
   suite plus AMD buffer/tensor interoperability tests in a backend-specific
   Python environment with a matching RPATH.
-- Every exported tensor holds a backing control block retaining its parent
-  `GstBuffer`, batch metadata, and inference output-pool lease as applicable
-  until capsule destruction and consumer-stream completion. Test consumption
-  after callback return and after destroying the original `Buffer` and pipeline.
+- Every tensor acquires an owning C++ control block at creation, before DLPack
+  export, retaining its parent `GstBuffer`, batch metadata, and inference
+  output-pool lease as applicable. Propagate an owning `Buffer` through metadata
+  probes, `Buffer.extract()`, inference-layer getters, and preprocess tensor
+  getters, snapshotting descriptor fields needed after metadata destruction.
+  The control block persists until capsule destruction and consumer-stream completion. Distinguish
+  unconsumed-capsule destruction, consumed-tensor deleter invocation, and
+  consumer-read completion: require verified consumer deleter semantics, a
+  deleter-time tail event/wait on every consumer stream with defined stream
+  lifetime, or an owning copy. Tensor metadata gains equivalent acquire/complete
+  operations. Test delayed consumer reads after final metadata/capsule
+  destruction before allowing pool reuse, plus consumption after callback return
+  and after destroying the original `Buffer` and pipeline.
 - Pin supported DLPack versions and implement `kDLROCM`/`kDLROCMHost`, accurate
   CPU reporting, negotiated `max_version`/`dl_device`/`copy`, and versioned
   capsules. Require `used_dltensor` ownership transfer and exactly-once deleter
@@ -921,9 +1054,14 @@ counted through a stub.
   supported. Preserve complete `DLDataType` code/bits/lanes, including boolean;
   define scalar product identity, zero-dimension size, null-data/rank guards,
   and RAII or matched `delete[]` capsule storage, with scalar, empty, overflow,
-  and finalization tests. Import passes the actual consumer HIP stream and orders DeepStream
-  reads after producer writes; export makes pending writes visible on the
-  caller's consumer stream before return. Test delayed-kernel races in both
+  and finalization tests. Add a backend-neutral `stream=` argument and propagate
+  it through `as_tensor`, clone/wrap, inference, and consumer operations. Define
+  legacy/versioned capsule names, flags/deleters, and checked `data + byte_offset`.
+  Inventory every DLPack exchange in `deepstream_libraries` and Inference Builder,
+  including decoupled Triton responses, and use explicit stream handoff or owning
+  copies where leases cannot be retained. Import passes the actual consumer HIP
+  stream and orders DeepStream reads after producer writes; export makes pending
+  writes visible on the caller's consumer stream before return. Test delayed-kernel races in both
   directions, nondefault streams, noncontiguous tensors, early producer
   destruction, and nonidentity
   `ROCR_VISIBLE_DEVICES` mappings with torch-rocm and CuPy-ROCm.
@@ -947,8 +1085,11 @@ counted through a stub.
   absent. Generate backend-specific README, license, and dependency metadata
   before wheel builds and audit wheel contents for NVIDIA EULA references;
   inseparable payloads are `blocked-external`. Backend-qualify wheel output
-  roots and PEP 440 local versions while retaining import namespace, and prove
-  successive CUDA/AMD builds preserve both artifacts.
+  roots and PEP 440 local versions for both `deepstream_libraries` and
+  `pyservicemaker` while retaining import namespace. Single-source each wheel's
+  version through package metadata and `__version__`, preserve Python ABI/platform
+  tags, and prove successive CUDA/AMD builds preserve distinct wheels with correct
+  backend-linked RPATHs.
 - Add ROCm backend templates and schema/docs/tests to Inference Builder when its
   generated pipelines select inference or GPU media operations. Make base-image,
   dependency, parser-build, device-exposure, and test-runner configuration
@@ -973,7 +1114,12 @@ counted through a stub.
   available under AMD-compatible terms. Do not publish benchmark or competitive
   analysis results restricted by Supplement §3I without written permission.
   Validate packages on a fresh host with no NVIDIA artifact bundle, installation
-  tree, or `LicenseAgreement.pdf` dependency.
+  tree, or `LicenseAgreement.pdf` dependency. Mark the existing EULA-bearing
+  `deepstream_libraries` wheel `blocked-external` in PR0A pending written
+  AMD-use/redistribution clearance. Docker contexts use a ledger-cleared file
+  allowlist with revision, digest, license, and redistribution status; external
+  DSOs are source-built or separately cleared, the entrypoint is AMD-specific,
+  and unclassified/NVIDIA-license payloads fail image-content tests.
 - Backend-qualify package names, payload roots, convenience symlinks, tarballs,
   Makefile globs, and conflict metadata. AMD packages cannot conflict with or
   replace NVIDIA-owned binary/sample assets; all-in-one and split-package tests
@@ -1007,17 +1153,17 @@ unrelated major tasks. Each PR updates the parity ledger and relevant docs.
 | 2A | GPU runtime, device/stream/event/memory abstractions | CUDA/HIP unit tests, callbacks, textures/arrays/GL/IPC dispositions, managed-memory and peer probes, backend ELF tags, no NVIDIA dependencies. |
 | 2B | `NvBufSurface`, external descriptors, distinct pools, NVMM/GstMemory bridge | Entry-point/memType tables, synthetic/shallow-view and lifetime tests, caps tests with an unmodified vendor-neutral fixture, canonical-pool and 10k import/release tests. |
 | 2C | `NvBufSurfTransform`, conversion, composite, session semantics | NVIDIA conformance comparison, every format×operation×filter disposition, async/sync and thread-local tests, numerical golden images. |
-| 2D | Shared audio/DS3D core prerequisites and neutral telemetry/profiling | AMD `libnvdsgst_audio`, `libnvds_audiotransform`, DS3D common/GL interfaces, AMD SMI/ROCtx implementations, and consumer-ready dependency closure before PR4/PR5/Service Maker. |
+| 2D | Shared audio and vendor-neutral DS3D base prerequisites plus neutral telemetry/profiling | AMD `libnvdsgst_audio`, `libnvds_audiotransform`, enumerated DS3D common/GL base artifacts without inference/Triton consumers, AMD SMI/ROCtx implementations, and dependency closure before PR4/PR5/Service Maker. |
 | 3 | VA-API codecs, display, JPEG, NVMM/caps/autoplug adapters | Codec round trips, property/caps/timestamp/dynamic-source tests, windowed/headless display, JPEG quality/sampling, allocation-identity proof for zero-copy decode-to-transform. |
 | 4 | Core image/stream operations, both mux implementations, demux, convert, tiler, blender, `src/3rdparty/gst-nvunixfd`, IPC/UCX | Per-format golden-image tests, batching/caps/metadata tests, multi-stream stress, two-process FD/fence tests, supported two-host ROCm UCX tests after PR2A–PR2D. |
-| 5 | Engine-neutral inference/public-header refactor and MIGraphX backend | AMD-only header/parser builds; TensorRT regression; bounded-cache, dynamic-output, partial-batch, FP32/FP16/INT8, static-graph/untraced-profiler, async, concurrency, and custom-parser tests. |
-| 6 | HIP image kernels, pre/postprocess, OSD, segmentation, dewarp, templates | Kernel parity suites and end-to-end visual/tensor comparisons. |
-| 7 | Trackers, ReID, analytics, inference evaluation, AMD SMI integration | Tracker MOTA/IDF1/ID-switch and metadata tests, ROCm math coverage, REST/monitoring integration over PR2D, multi-stream tracking pipeline. Triton-specific model mux waits for PR8. |
+| 5 | Engine-neutral inference/public-header refactor, inference-specific input conversion/preprocess runtime, and MIGraphX backend | AMD-only header/parser builds; TensorRT regression; bounded-cache, dynamic-output, partial-batch, FP32/FP16/INT8, static-graph/untraced-profiler, async, concurrency, and custom-parser tests. |
+| 6 | Shared/plugin HIP image kernels, pre/postprocess plugins, OSD, segmentation, dewarp, templates | Kernel parity suites and end-to-end visual/tensor comparisons, including the ported `dsexample` integration workload. |
+| 7 | Trackers, ReID, analytics, inference evaluation, AMD SMI integration | Tracker MOTA/IDF1/ID-switch and metadata tests, ROCm math coverage, REST/monitoring integration over PR2D, multi-stream tracking pipeline. Triton-specific model mux waits for PR8; Segmenter/MaskTracker waits for PR10 SAM2 preparation. |
 | 8 | Triton server/client, model mux, gRPC, shared-memory transports, portable repositories, ensembles | Actual in-process/remote/simple/stateful AMD executions, verified model/version replacement, custom processors, transport-copy, ordering, teardown, and full dependency-closure tests. Specialized repositories wait for PR10. |
 | 9 | Source4 and every assigned core sample/reference application | Source4 four-stream decode/inference/tracker/secondary-inference/tiled-output sanity plus every applicable core-app test with newly installed AMD binaries and AMD-compatible assets; exact NVIDIA source4/model entries stay externally blocked. |
 | 10 | Audio/specialized video, DS3D, optical-flow, native vision prerequisites, Sparse4D, remaining `src/3rdparty`, `gst-nvdsudp`, specialized Triton repositories, native vLLM/TAO prerequisites, AutoMagicCalib, SAM2/YOLO tools, host provisioning, external submodules, custom models | Component-specific prerequisites and AMD end-to-end tests; every portable entry has an owner and complete disposition without stubs. |
 | 11 | Service Maker, `pyservicemaker`, and dependent TAO/vLLM applications | Full existing C++/Python audio/DS3D/core and dependent application tests using `DS_ROOT`-resolved AMD fixtures, zero unexpected skips/xfails, ROCm DLPack/stream/lifetime tests, YAML graph parity after all prerequisites. |
-| 12 | PyDS bindings/samples and dependent vision workflows, `deepstream_libraries`, and Inference Builder | Complete applicable existing Python test/benchmark matrices with `passed == expected`, full-flow `--test-case '*'`, required skips/codegen-only cases marked unverified, NVIDIA packages absent, and generated AMD containers without NVIDIA tooling. |
+| 12 | PyDS bindings/samples and dependent vision workflows, `deepstream_libraries`, and Inference Builder | Complete applicable existing Python test/benchmark matrices with `passed == expected`, full-flow `--test-case '*'`, required skips/codegen-only cases marked unverified, NVIDIA packages absent, and generated AMD containers without NVIDIA tooling. Includes a digest-pinned minimal AMD base-image producer. |
 | 13 | Packaging, Docker, install/uninstall, diagnostics, final documentation | Clean fresh-host AMD package/container tests, coexistence/install-order/removal tests, license/provenance audit, CUDA package regression, final parity audit. |
 
 Dependencies are sequential where a PR consumes earlier runtime interfaces.
@@ -1045,8 +1191,10 @@ merge rather than being reported as success.
 5. Repeat the complete review with both agents after each change round. Merge
    only when both return no findings and the required validation passes on the
    final commit.
-6. Merge the PR into the integration branch, fast-forward subsequent worktrees
-   onto it, and remove the merged worktree. Keep review evidence in the PR.
+6. Merge the PR into the integration branch and remove its worktree. Rebase
+   each unmerged feature branch onto the updated integration branch, rerun
+   prerequisite validation and final-commit reviews, and fast-forward the
+   integration branch only when the reviewed PR branch contains its current tip.
 
 Design review follows the same no-findings gate before PR1 implementation begins.
 
@@ -1076,14 +1224,17 @@ Design review follows the same no-findings gate before PR1 implementation begins
 
 PR1 pins evaluation datasets, annotations, sample sizes, IoU/confidence
 protocols, and NaN/Inf handling. Raw copies are bit-exact for active plane
-bytes, pitches, offsets, and metadata. Color conversion has separate rounding
+bytes and metadata; AMD pitches/offsets are validated against negotiated
+alignment rather than required to equal NVIDIA's numeric layout. Color
+conversion has separate rounding
 rules with at most 1 LSB per channel. Bilinear resize requires PSNR at least
 50 dB and absolute error at most 2 on every 8-bit pixel, including every
 edge/ROI pixel. Other formats scale that bound by their bit depth.
 
 FP32 tensor outputs use `rtol=1e-4, atol=1e-5`; FP16 uses `rtol=1e-2,
 atol=1e-3`. Q/DQ scales and zero points match the manifest exactly; quantized
-integer codes differ by at most 1, and dequantized outputs use the FP16 bounds.
+integer codes differ by at most 1. Dequantized outputs use the tolerance for
+their actual output binding datatype, with FP32 outputs using the FP32 bounds.
 Built-in calibration scales use `rtol=1e-3`, with separate prequantized and
 calibrated reference outputs. Detector mAP and
 recall differ by at most 0.5 percentage points overall and per class, classifier
@@ -1124,12 +1275,22 @@ package staging directory. In the acceptance configuration it is probe-only for
 dependencies: `--skip-deps --skip-artifacts` is mandatory, and privileged,
 package-manager, system-Python, and finalize operations are prohibited. External
 dependencies come from the isolated `DEPS_ROOT` sysroot, including Triton,
-protobuf, DLPack, pybind11, and Python build environments. Test with all system
-destinations read-only. A later complete `DEPS_ROOT` installer requires the
+protobuf, DLPack, pybind11, and Python build environments. A per-dependency
+table records build-only/bundled-runtime/Debian/external-runtime disposition,
+version, destination, license, and consumer, and generates backend package
+dependencies. Propagate the sysroot through CMake, pkg-config, compiler paths,
+Python, Triton, and protoc with an explicit host allowlist and apt/pip/sudo
+failure shims. Test with all system destinations read-only and again on a fresh
+host with `DEPS_ROOT` absent using ELF, plugin-load, and Python-import checks. A later complete `DEPS_ROOT` installer requires the
 same confinement proof. The acceptance driver enumerates every ledger
 `build_method`, including separately built UDP, CUDA-example, text-embedder,
 PyDS, and `deepstream_libraries` wheel artifacts, builds/installs them into the
 isolated roots, then regenerates the manifest and fails every missing artifact.
+A ledger-driven source manifest covers every supported packaged build workflow,
+recursive submodules or immutable fetch instructions, and the shared Make
+fragment. Rebuild-from-packaged-sources runs after checkout renaming. Packages,
+wheels, and containers include actual-closure notices, per-tree licenses, and
+corresponding source or a compliant written offer.
 The AMD launcher sanitizes loader hooks and sets backend-specific `LD_LIBRARY_PATH`,
 versioned and unversioned `GST_PLUGIN_PATH[_1_0]`,
 `GST_PLUGIN_SYSTEM_PATH[_1_0]`, `GST_REGISTRY[_1_0]`, isolated
