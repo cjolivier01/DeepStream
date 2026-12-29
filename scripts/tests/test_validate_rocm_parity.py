@@ -2,13 +2,27 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import copy
+import hashlib
+import json
+import subprocess
+import tempfile
+from pathlib import Path
 
 import pytest
 
-from scripts.validate_rocm_parity import ParityError, numerical_policy, validate_ledger
+from scripts.validate_rocm_parity import (
+    CATALOG_RELPATH,
+    ParityError,
+    _digest,
+    _repository_entries,
+    _source_tree_digest,
+    numerical_policy,
+    validate_ledger,
+)
 
 DIGEST = "sha256:" + "0" * 64
 COMMIT = "1" * 40
+REPOSITORY_TEMPS = []
 
 
 def behavior():
@@ -42,7 +56,7 @@ def component():
         "required_backends": ["amd", "nvidia"],
         "validation_profile": {"required_run_kinds": ["unit"]},
         "source_targets": [],
-        "installed_artifacts": ["libprobe.so"],
+        "installed_artifacts": {"amd": ["libprobe.so"], "nvidia": ["libprobe.so"]},
         "build_method": "manual",
         "assets": [],
         "children": [],
@@ -54,54 +68,204 @@ def component():
     }
 
 
-def ledger():
+def baseline_performance(throughput=100):
     return {
-        "schema_version": 2,
+        "throughput": throughput,
+        "measured_frames": throughput,
+        "measured_seconds": 1,
+        "source_ids": [f"source{index}" for index in range(4)],
+        "throughput_unit": "frames/s",
+        "latency_start": "submit",
+        "latency_end": "output",
+        "percentile_algorithm": "nearest-rank",
+        "sample_digest": DIGEST,
+        "profiler_digest": DIGEST,
+    }
+
+
+def baseline_run(run_id, backend, throughput=100):
+    record = {
+        "run_id": run_id,
+        "backend": backend,
+        "platform_id": "amd-test" if backend == "amd" else "nvidia-test",
+        "source_commit": COMMIT,
+        "command": "run baseline",
+        "outcome": "passed",
+        "expected": 1,
+        "passed": 1,
+        "failed": 0,
+        "unverified": 0,
+        "hardware_config_digest": DIGEST,
+        "toolchain_digest": DIGEST,
+        "workload_digest": DIGEST,
+        "configuration_digest": DIGEST,
+        "input_digests": {"input": DIGEST, "test-fixture": DIGEST},
+        "junit_digest": DIGEST,
+        "output_digest": DIGEST,
+        "performance": baseline_performance(throughput),
+    }
+    record["performance_digest"] = _digest(record["performance"])
+    record["record_digest"] = _digest(record)
+    return record
+
+
+def refresh_baseline(record):
+    record["performance_digest"] = _digest(record["performance"])
+    record["record_digest"] = _digest({key: value for key, value in record.items() if key != "record_digest"})
+
+
+def catalog():
+    categories = ["target", "gitlink", "release", "symbol", "factory", "api", "sample", "workflow", "url", "container"]
+    result = {
+        "generator": "deepstream-independent-inventory-v1",
+        "generator_digest": DIGEST,
         "evaluation_commit": COMMIT,
-        "evaluation_platform": {
-            "id": "amd-test",
-            "architecture": "x86_64",
-            "gpu": "gfx1200",
-            "os": "linux",
-            "driver": "amdgpu",
-        },
-        "acceptance_stress": {"component_id": "probe", "behavior_id": "probe/artifact"},
-        "baseline_runs": [
-            {
-                "run_id": "baseline",
-                "backend": "amd",
-                "source_commit": COMMIT,
-                "command": "run baseline",
-                "hardware_config_digest": DIGEST,
-                "toolchain_digest": DIGEST,
-                "input_digests": {"input": DIGEST},
-                "junit_digest": DIGEST,
-                "performance_digest": DIGEST,
-                "record_digest": DIGEST,
-            },
-            {
-                "run_id": "cuda-reference",
-                "backend": "nvidia",
-                "source_commit": COMMIT,
-                "command": "run reference",
-                "hardware_config_digest": DIGEST,
-                "toolchain_digest": DIGEST,
-                "input_digests": {"input": DIGEST},
-                "junit_digest": DIGEST,
-                "performance_digest": DIGEST,
-                "record_digest": DIGEST,
-            },
+        "source_tree_digest": DIGEST,
+        "records": [
+            {"id": f"inventory/{category}", "category": category, "origin": f"generated/{category}", "digest": DIGEST}
+            for category in categories
         ],
+        "behaviors": [
+            {
+                "component_id": "probe",
+                "behavior_id": "probe/artifact",
+                "kind": "artifact",
+                "numerical_profile": "non-numerical",
+                "required_run_kinds": ["unit"],
+                "performance_required": False,
+                "stress_required": False,
+                "numerical_classes": [],
+                "required_asset_ids": [],
+                "portability": "portable",
+                "applicability": "applicable",
+            }
+        ],
+        "prs": [],
+        "canonical_acceptance": {
+            "component_id": "probe",
+            "behavior_id": "probe/artifact",
+            "workload_digest": DIGEST,
+            "source_ids": [f"source{index}" for index in range(4)],
+            "nvidia_sanity_test_id": "source4-nvidia-sanity",
+            "policy_id": "policy-probe",
+            "reviewers": ["reviewer-a", "reviewer-b"],
+        },
+        "workload_policies": [
+            {
+                "id": "policy-probe",
+                "component_id": "probe",
+                "behavior_id": "probe/artifact",
+                "performance": {
+                    "minimum_latency_samples": 30,
+                    "budget": {
+                        "max_regression_ratio": 1.5,
+                        "max_host_bytes": 100,
+                        "max_device_bytes": 100,
+                        "max_peak_host_bytes": 100,
+                        "max_peak_device_bytes": 100,
+                    },
+                },
+                "stress": {
+                    "restart_frame_deltas": {f"source{index}": 10 for index in range(4)},
+                    "max_quiescence_seconds": 5,
+                    "final_live_object_budget": 100,
+                    "final_fd_budget": 100,
+                    "plateau_start_restart": 50,
+                    "plateau_max_growth": {"host_bytes": 0, "device_bytes": 0, "live_pools": 0, "mappings": 0},
+                    "max_growth_slopes_per_hour": {"host_bytes": 1, "device_bytes": 1, "live_pools": 1, "mappings": 1},
+                    "max_progress_interval_seconds": 100,
+                },
+                "reviewers": ["reviewer-a", "reviewer-b"],
+            }
+        ],
+    }
+    pr_names = ["0", "0A", "1", "2A", "2B", "2C", "2D", "3", "4", "5", "6", "7", "8", "9", "9A", "10", "11", "12", "13"]
+    result["prs"] = [
+        {"id": name, "depends_on": [] if index == 0 else [pr_names[index - 1]]}
+        for index, name in enumerate(pr_names)
+    ]
+    result["catalog_digest"] = _digest(result)
+    return result
+
+
+def toolchain(backend):
+    if backend == "amd":
+        return {
+            "runtime_name": "rocm",
+            "runtime_version": "7.19",
+            "gpu_architecture": "gfx1200",
+            "toolchain": {
+                "runtime_version": "7.19",
+                "compiler": "amdclang",
+                "inference_engine_version": "2.21",
+                "driver_version": "amdgpu",
+            },
+        }
+    return {
+        "runtime_name": "cuda",
+        "runtime_version": "13.2",
+        "gpu_architecture": "sm_86",
+        "toolchain": {
+            "runtime_version": "13.2",
+            "compiler": "nvcc",
+            "inference_engine_version": "10.0",
+            "driver_version": "nvidia",
+        },
+    }
+
+
+def ledger():
+    catalog_record = catalog()
+    data = {
+        "schema_version": 3,
+        "evaluation_commit": COMMIT,
+        "evaluation_platforms": [
+            {"id": "amd-test", "backend": "amd", "architecture": "x86_64", "gpu": "gfx1200", "os": "linux", "driver": "amdgpu"},
+            {"id": "nvidia-test", "backend": "nvidia", "architecture": "x86_64", "gpu": "sm_86", "os": "linux", "driver": "nvidia"},
+        ],
+        "baseline_catalog": catalog_record,
+        "acceptance_run": {
+            "id": "acceptance",
+            "source_commit": COMMIT,
+            "command": "confined acceptance",
+            "driver_options": ["--stage-only", "--skip-deps", "--skip-artifacts", "--package"],
+            "repository_root": "/nonexistent",
+            "ds_root": "/tmp/amd",
+            "deps_root": "/tmp/deps",
+            "empty_roots": True,
+            "offline_cache_digest": DIGEST,
+            "host_allowlist_digest": DIGEST,
+            "failure_shims_digest": DIGEST,
+            "schedule_digest": DIGEST,
+            "package_closure_digest": DIGEST,
+            "runtime_closure_digest": DIGEST,
+            "network_disabled": True,
+            "package_managers_disabled": True,
+            "runtime_closure_without_deps": True,
+        },
+        "container_records": [
+            {
+                "image_id": "inventory/container",
+                "context_digest": DIGEST,
+                "base_image_digest": DIGEST,
+                "image_digest": DIGEST,
+                "validation_run_id": "amd-end-to-end",
+                "backend": "amd",
+            }
+        ],
+        "baseline_runs": [baseline_run("baseline", "amd"), baseline_run("cuda-reference", "nvidia")],
         "baseline_items": [
             {
-                "id": "baseline/probe",
-                "origin": "manual",
+                "id": f"baseline/{record['category']}",
+                "inventory_id": record["id"],
+                "origin": record["origin"],
                 "platform_scope": "linux-x86_64",
                 "evaluation_applicability": "in-scope",
                 "backend_scope": ["amd", "nvidia"],
-                "digest": DIGEST,
+                "digest": record["digest"],
                 "component_id": "probe",
             }
+            for record in catalog_record["records"]
         ],
         "install_manifests": [
             {
@@ -109,22 +273,20 @@ def ledger():
                 "backend": "amd",
                 "root": "/tmp/amd",
                 "digest": DIGEST,
-                "rocm_version": "7.19",
-                "gpu_architecture": "gfx1200",
-                "toolchain": {"hip_version": "7.19", "compiler": "amdclang", "migraphx_version": "2.21"},
+                **toolchain("amd"),
                 "artifacts": [],
+                "symlinks": [],
             },
             {
                 "id": "nvidia-manifest",
                 "backend": "nvidia",
                 "root": "/tmp/nvidia",
                 "digest": DIGEST,
-                "rocm_version": "7.19",
-                "gpu_architecture": "gfx1200",
-                "toolchain": {"hip_version": "7.19", "compiler": "amdclang", "migraphx_version": "2.21"},
+                **toolchain("nvidia"),
                 "artifacts": [
-                    {"path": "libprobe.so", "digest": DIGEST, "component_id": "probe"}
+                    {"path": "libprobe.so", "digest": DIGEST, "component_id": "probe", "file_type": "file"}
                 ],
+                "symlinks": [],
             },
         ],
         "build_records": [
@@ -135,9 +297,11 @@ def ledger():
                 "source_commit": COMMIT,
                 "root": "/tmp/amd",
                 "sysroot": "/tmp/deps",
+                "acceptance_run_id": "acceptance",
                 "source_digest": DIGEST,
                 "install_digest": DIGEST,
                 "artifact_digests": {},
+                "elf_dependencies": [],
                 "log_digest": DIGEST,
                 "dependency_replacements": [],
             }
@@ -159,13 +323,14 @@ def ledger():
                 "package_metadata": [],
                 "payload_entries": [],
                 "debian_dependencies": [],
-                "rocm_version": "7.19",
-                "gpu_architecture": "gfx1200",
-                "toolchain": {"hip_version": "7.19", "compiler": "amdclang", "migraphx_version": "2.21"},
+                **toolchain("amd"),
             }
         ],
         "components": [component()],
     }
+    data["acceptance_run"]["package_closure_digest"] = _digest(data["package_records"])
+    data["acceptance_run"]["runtime_closure_digest"] = _digest([record["elf_dependencies"] for record in data["build_records"]])
+    return data
 
 
 def make_test_result(outcome="passed"):
@@ -189,20 +354,30 @@ def make_test_result(outcome="passed"):
 
 def validation_run(kind="unit", outcome="passed"):
     run = {
+        "run_id": f"amd-{kind}",
         "kind": kind,
         "backend": "amd",
+        "platform_id": "amd-test",
+        "command": f"run {kind}",
         "commit": COMMIT,
         "host": "test",
-        "gpu": "amd-test",
+        "gpu": "gfx1200",
+        "install_manifest_id": "amd-manifest",
+        "manifest_digest": DIGEST,
+        "package_digest": DIGEST,
+        "configuration_digest": DIGEST,
+        "workload_digests": {"probe/artifact": DIGEST},
         "hardware_config_digest": DIGEST,
         "toolchain_digest": DIGEST,
         "rocm": "7.19",
         "artifact_digests": {"libprobe.so": DIGEST},
-        "input_digests": {"input": DIGEST},
+        "input_digests": {"input": DIGEST, "test-fixture": DIGEST},
+        "result_digests": {"test": DIGEST},
         "test_results": [make_test_result(outcome)],
     }
     if kind != "unit":
         run["test_results"][0]["test_id"] = f"test-{kind}"
+        run["result_digests"] = {f"test-{kind}": DIGEST}
     if kind == "stress":
         sources = {f"source{index}": 10 for index in range(4)}
         run["stress"] = {
@@ -216,6 +391,7 @@ def validation_run(kind="unit", outcome="passed"):
                     "elapsed_seconds": index * 72,
                     "cycle": index,
                     "restart": index,
+                    "source_progress": {source: index * 10 for source in sources},
                     "quiesced": True,
                     "quiescence_seconds": 1,
                     "host_bytes": 1,
@@ -228,11 +404,23 @@ def validation_run(kind="unit", outcome="passed"):
                 for index in range(101)
             ],
             "cycle_records": [
-                {"cycle": index, "source_progress": copy.deepcopy(sources), "fresh": True}
+                {
+                    "cycle": index,
+                    "elapsed_seconds": index * 72,
+                    "source_progress": copy.deepcopy(sources),
+                    "cumulative_progress": {source: index * 10 for source in sources},
+                    "fresh": True,
+                }
                 for index in range(1, 101)
             ],
             "restart_records": [
-                {"restart": index, "source_progress": copy.deepcopy(sources), "quiescence_seconds": 1}
+                {
+                    "restart": index,
+                    "elapsed_seconds": index * 72,
+                    "source_progress": copy.deepcopy(sources),
+                    "cumulative_progress": {source: index * 10 for source in sources},
+                    "quiescence_seconds": 1,
+                }
                 for index in range(1, 101)
             ],
             "max_quiescence_seconds": 5,
@@ -259,7 +447,7 @@ def validation_run(kind="unit", outcome="passed"):
                 "run_id": "baseline",
                 "backend": "amd",
                 "commit": COMMIT,
-                "digest": DIGEST,
+                "digest": _digest(baseline_performance(100)),
                 "hardware_config_digest": DIGEST,
                 "toolchain_digest": DIGEST,
                 "throughput": 100,
@@ -269,7 +457,14 @@ def validation_run(kind="unit", outcome="passed"):
             },
             "profiler_digest": DIGEST,
             "per_stream": {
-                "source0": {"frames": 30, "throughput": 30, "p50_seconds": 0.01, "p95_seconds": 0.02, "p99_seconds": 0.03}
+                f"source{index}": {
+                    "frames": 8 if index < 2 else 7,
+                    "throughput": 8 if index < 2 else 7,
+                    "p50_seconds": 0.01,
+                    "p95_seconds": 0.02,
+                    "p99_seconds": 0.03,
+                }
+                for index in range(4)
             },
             "results": {
                 "p50_seconds": 0.01,
@@ -282,6 +477,16 @@ def validation_run(kind="unit", outcome="passed"):
                 "retained_host_bytes": 100,
                 "retained_device_bytes": 100,
             },
+            "memory_records": [
+                {
+                    "process_id": "process0",
+                    "device_id": "device0",
+                    "peak_host_bytes": 100,
+                    "peak_device_bytes": 100,
+                    "retained_host_bytes": 100,
+                    "retained_device_bytes": 100,
+                }
+            ],
             "budget": {
                 "max_regression_ratio": 1.5,
                 "max_host_bytes": 100,
@@ -293,11 +498,18 @@ def validation_run(kind="unit", outcome="passed"):
     return run
 
 
+def refresh_acceptance(data):
+    data["acceptance_run"]["package_closure_digest"] = _digest(data["package_records"])
+    data["acceptance_run"]["runtime_closure_digest"] = _digest(
+        [record["elf_dependencies"] for record in data["build_records"]]
+    )
+
+
 def mark_passing(data, kind="unit", outcome="passed"):
     amd_manifest = next(manifest for manifest in data["install_manifests"] if manifest["backend"] == "amd")
     if not amd_manifest["artifacts"]:
         amd_manifest["artifacts"].append(
-            {"path": "libprobe.so", "digest": DIGEST, "component_id": "probe"}
+            {"path": "libprobe.so", "digest": DIGEST, "component_id": "probe", "file_type": "file"}
         )
     package = data["package_records"][0]
     package["artifacts"] = [{"path": "libprobe.so", "digest": DIGEST, "component_id": "probe"}]
@@ -313,6 +525,10 @@ def mark_passing(data, kind="unit", outcome="passed"):
     nvidia_runs = copy.deepcopy(amd_runs)
     for nvidia_run in nvidia_runs:
         nvidia_run["backend"] = "nvidia"
+        nvidia_run["run_id"] = nvidia_run["run_id"].replace("amd-", "nvidia-", 1)
+        nvidia_run["platform_id"] = "nvidia-test"
+        nvidia_run["gpu"] = "sm_86"
+        nvidia_run["install_manifest_id"] = "nvidia-manifest"
         del nvidia_run["rocm"]
         nvidia_run["cuda"] = "13.2"
     node["validation_runs"] = [*amd_runs, *nvidia_runs]
@@ -329,12 +545,14 @@ def add_nvidia_package(data):
         record = copy.deepcopy(data["package_records"][0])
         record["backend"] = "nvidia"
         record["install_manifest_id"] = "nvidia-manifest"
+        record.update(toolchain("nvidia"))
         data["package_records"].append(record)
     if not any(record["backend"] == "nvidia" for record in data["build_records"]):
         build = copy.deepcopy(data["build_records"][0])
         build["backend"] = "nvidia"
         build["root"] = "/tmp/nvidia"
         data["build_records"].append(build)
+    refresh_acceptance(data)
 
 
 def make_group(child):
@@ -377,6 +595,7 @@ def test_dependency_cycle_rejected():
     other["id"] = "other"
     other["depends_on"] = ["probe"]
     other["reviewed_addition"] = {"reviewer": "test", "rationale": "new"}
+    add_component_catalog(data, other)
     data["components"][0]["depends_on"] = ["other"]
     data["components"].append(other)
     with pytest.raises(ParityError, match="dependency cycle"):
@@ -393,12 +612,14 @@ def test_denied_asset_cannot_pass():
             "revision": "1",
             "digest": DIGEST,
             "license": "restricted",
-            "license_evidence": "test",
-            "amd_use": {"allowed": False, "grant_evidence": "none", "reviewer": "test"},
-            "redistribution": {"allowed": False, "grant_evidence": "none", "reviewer": "test"},
+            "license_evidence": DIGEST,
+            "amd_use": {"allowed": False, "grant_evidence": DIGEST, "reviewer": "test"},
+            "redistribution": {"allowed": False, "grant_evidence": DIGEST, "reviewer": "test"},
         }
     ]
     node["behaviors"][0]["required_asset_ids"] = ["restricted"]
+    data["baseline_catalog"]["behaviors"][0]["required_asset_ids"] = ["restricted"]
+    refresh_catalog(data)
     data["package_records"][0]["external_asset_ids"] = ["restricted"]
     data["package_records"][0]["external_asset_evidence"] = {
         "restricted": {"reason": "license", "reviewer": "test"}
@@ -410,14 +631,14 @@ def test_denied_asset_cannot_pass():
 
 def test_failed_stress_observation_is_valid():
     data = ledger()
-    data["components"][0]["behaviors"][0]["stress_required"] = True
+    set_stress_required(data)
     data["components"][0]["validation_runs"] = [validation_run("stress", "failed")]
     validate_ledger(data)
 
 
 def test_short_passing_stress_is_rejected():
     data = ledger()
-    data["components"][0]["behaviors"][0]["stress_required"] = True
+    set_stress_required(data)
     mark_passing(data, "stress")
     data["components"][0]["validation_runs"][0]["stress"]["duration_seconds"] = 10
     with pytest.raises(ParityError, match="short stress run"):
@@ -426,7 +647,7 @@ def test_short_passing_stress_is_rejected():
 
 def test_performance_regression_is_rejected():
     data = ledger()
-    data["components"][0]["behaviors"][0]["performance_required"] = True
+    set_performance_required(data)
     mark_passing(data, "performance")
     with pytest.raises(ParityError, match="performance regression"):
         validate_ledger(data)
@@ -446,7 +667,7 @@ def test_nested_group_and_group_dependency():
     leaf = data["components"][0]
     group = make_group(leaf)
     group["id"] = "group"
-    group["installed_artifacts"] = []
+    group["installed_artifacts"] = {"amd": [], "nvidia": []}
     group["source_targets"] = []
     group["required_backends"] = ["amd", "nvidia"]
     group["children"] = [leaf]
@@ -456,6 +677,7 @@ def test_nested_group_and_group_dependency():
     dependent["id"] = "dependent"
     dependent["depends_on"] = ["group"]
     dependent["reviewed_addition"] = {"reviewer": "test", "rationale": "new"}
+    add_component_catalog(data, dependent)
     data["components"].append(dependent)
     validate_ledger(data)
     dependent["depends_on"] = ["missing"]
@@ -465,7 +687,7 @@ def test_nested_group_and_group_dependency():
 
 def test_failed_stress_cannot_support_passing_behavior():
     data = ledger()
-    data["components"][0]["behaviors"][0]["stress_required"] = True
+    set_stress_required(data)
     mark_passing(data, "stress")
     data["components"][0]["validation_runs"][0]["stress"]["outcome"] = "failed"
     with pytest.raises(ParityError, match="unpassed stress evidence"):
@@ -493,7 +715,7 @@ def test_full_parity_requires_nvidia_package():
     data = ledger()
     mark_passing(data)
     data["package_records"] = [record for record in data["package_records"] if record["backend"] == "amd"]
-    with pytest.raises(ParityError, match="missing nvidia package"):
+    with pytest.raises(ParityError, match="run package mismatch"):
         validate_ledger(data, full_parity=True)
 
 
@@ -517,9 +739,9 @@ def test_redistribution_denied_asset_cannot_be_packaged():
             "revision": "1",
             "digest": DIGEST,
             "license": "restricted",
-            "license_evidence": "test",
-            "amd_use": {"allowed": True, "grant_evidence": "test", "reviewer": "test"},
-            "redistribution": {"allowed": False, "grant_evidence": "none", "reviewer": "test"},
+            "license_evidence": DIGEST,
+            "amd_use": {"allowed": True, "grant_evidence": DIGEST, "reviewer": "test"},
+            "redistribution": {"allowed": False, "grant_evidence": DIGEST, "reviewer": "test"},
         }
     ]
     data["package_records"][0]["asset_ids"] = ["restricted"]
@@ -545,8 +767,17 @@ def test_workflow_requires_end_to_end_evidence():
     data = ledger()
     mark_passing(data, "performance")
     add_nvidia_package(data)
-    data["components"][0]["behaviors"][0]["kind"] = "workflow"
-    data["components"][0]["validation_runs"][0]["performance"]["baseline"]["throughput"] = 30
+    set_workflow(data)
+    for reference in data["baseline_runs"]:
+        reference["performance"]["throughput"] = 30
+        reference["performance"]["measured_frames"] = 30
+        refresh_baseline(reference)
+    for run in data["components"][0]["validation_runs"]:
+        if run["kind"] == "performance":
+            reference = next(item for item in data["baseline_runs"] if item["run_id"] == run["performance"]["baseline"]["run_id"])
+            run["performance"]["baseline"]["throughput"] = 30
+            run["performance"]["baseline"]["digest"] = reference["performance_digest"]
+    refresh_acceptance(data)
     with pytest.raises(ParityError, match="missing .* evidence"):
         validate_ledger(data, full_parity=True)
 
@@ -560,16 +791,190 @@ def test_placeholder_baseline_fails_full_parity():
         validate_ledger(data, full_parity=True)
 
 
-def make_oracle(threshold, reference_value=None):
+def _refresh_catalog_digest(data):
+    data["baseline_catalog"]["catalog_digest"] = _digest(
+        {key: value for key, value in data["baseline_catalog"].items() if key != "catalog_digest"}
+    )
+
+
+def _test_git(root, *args):
+    return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _bind_commit(value, commit):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in {"evaluation_commit", "source_commit", "commit"}:
+                value[key] = commit
+            else:
+                _bind_commit(item, commit)
+    elif isinstance(value, list):
+        for item in value:
+            _bind_commit(item, commit)
+
+
+def _write_catalog_template(data, root):
+    template = {
+        key: value
+        for key, value in data["baseline_catalog"].items()
+        if key not in {"evaluation_commit", "source_tree_digest", "catalog_digest"}
+    }
+    path = root / CATALOG_RELPATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(template, sort_keys=True, indent=2) + "\n")
+
+
+def _refresh_repository_metadata(data):
+    root = Path(data["acceptance_run"]["repository_root"])
+    commit = _test_git(root, "rev-parse", "HEAD")
+    _bind_commit(data, commit)
+    entries = _repository_entries(root, commit)
+    data["baseline_catalog"]["source_tree_digest"] = _source_tree_digest(entries)
+    for record in data["build_records"]:
+        record["source_digest"] = data["baseline_catalog"]["source_tree_digest"]
+    for reference in data["baseline_runs"]:
+        refresh_baseline(reference)
+    refresh_acceptance(data)
+    _refresh_catalog_digest(data)
+
+
+def _new_repository(data):
+    temporary = tempfile.TemporaryDirectory(
+        prefix="parity-mini-",
+        dir="/home/colivier/src/DeepStream-amd-worktrees/reviews",
+    )
+    REPOSITORY_TEMPS.append(temporary)
+    root = Path(temporary.name)
+    _test_git(root, "init", "-q")
+    _test_git(root, "config", "user.name", "Parity Test")
+    _test_git(root, "config", "user.email", "parity@example.invalid")
+    (root / "include").mkdir()
+    (root / "probe.c").write_text("int probe(void) { return 0; }\n")
+    (root / "include/probe.h").write_text("int probe(void);\n")
+    _test_git(root, "add", "probe.c", "include/probe.h")
+    _test_git(root, "commit", "-q", "-m", "base")
+    gitlink_commit = _test_git(root, "rev-parse", "HEAD")
+    _test_git(root, "update-index", "--add", "--cacheinfo", f"160000,{gitlink_commit},vendor/probe")
+    records = []
+    for path in ("probe.c", "include/probe.h"):
+        digest = "sha256:" + hashlib.sha256((root / path).read_bytes()).hexdigest()
+        records.append({"id": f"target/{path}", "category": "target", "origin": f"git:{path}", "digest": digest})
+    records.append({
+        "id": "gitlink/vendor/probe",
+        "category": "gitlink",
+        "origin": "git:vendor/probe",
+        "digest": _digest({"object": gitlink_commit, "path": "vendor/probe"}),
+    })
+    records.extend(
+        record for record in data["baseline_catalog"]["records"]
+        if record["category"] not in {"target", "gitlink"}
+    )
+    data["baseline_catalog"]["records"] = records
+    data["baseline_items"] = [
+        {
+            "id": f"baseline/{record['id']}",
+            "inventory_id": record["id"],
+            "origin": record["origin"],
+            "platform_scope": "linux-x86_64",
+            "evaluation_applicability": "in-scope",
+            "backend_scope": ["amd", "nvidia"],
+            "digest": record["digest"],
+            "component_id": "probe",
+        }
+        for record in records
+    ]
+    _write_catalog_template(data, root)
+    _test_git(root, "add", CATALOG_RELPATH)
+    _test_git(root, "commit", "-q", "-m", "parity fixture")
+    (root / "vendor/probe").mkdir(parents=True, exist_ok=True)
+    data["acceptance_run"]["repository_root"] = str(root)
+    _refresh_repository_metadata(data)
+
+
+def refresh_catalog(data):
+    _refresh_catalog_digest(data)
+    root = Path(data["acceptance_run"]["repository_root"])
+    if not root.is_dir():
+        return
+    _write_catalog_template(data, root)
+    _test_git(root, "add", CATALOG_RELPATH)
+    changed = subprocess.run(["git", "-C", str(root), "diff", "--cached", "--quiet"], check=False).returncode
+    if changed:
+        _test_git(root, "commit", "-q", "-m", "update parity catalog")
+    _refresh_repository_metadata(data)
+
+
+def set_stress_required(data):
+    data["components"][0]["behaviors"][0]["stress_required"] = True
+    data["baseline_catalog"]["behaviors"][0]["stress_required"] = True
+    refresh_catalog(data)
+
+
+def set_performance_required(data):
+    data["components"][0]["behaviors"][0]["performance_required"] = True
+    data["baseline_catalog"]["behaviors"][0]["performance_required"] = True
+    refresh_catalog(data)
+
+
+def set_workflow(data):
+    data["components"][0]["behaviors"][0]["kind"] = "workflow"
+    data["baseline_catalog"]["behaviors"][0]["kind"] = "workflow"
+    refresh_catalog(data)
+
+
+def set_numerical_profile(data, profile, classes=None, **fields):
+    item = data["components"][0]["behaviors"][0]
+    record = data["baseline_catalog"]["behaviors"][0]
+    item["numerical_profile"] = profile
+    record["numerical_profile"] = profile
+    if classes is not None:
+        item["numerical_classes"] = classes
+        record["numerical_classes"] = classes
+    for key, value in fields.items():
+        item[key] = value
+        record[key] = value
+    refresh_catalog(data)
+
+
+def add_component_catalog(data, component):
+    for item in component["behaviors"]:
+        if any(
+            record["component_id"] == component["id"] and record["behavior_id"] == item["id"]
+            for record in data["baseline_catalog"]["behaviors"]
+        ):
+            continue
+        record = {
+            "component_id": component["id"],
+            "behavior_id": item["id"],
+            "kind": item["kind"],
+            "numerical_profile": item["numerical_profile"],
+            "required_run_kinds": component["validation_profile"]["required_run_kinds"],
+            "performance_required": item.get("performance_required", False),
+            "stress_required": item.get("stress_required", False),
+            "numerical_classes": item.get("numerical_classes", []),
+            "required_asset_ids": item["required_asset_ids"],
+            "portability": component["portability"],
+            "applicability": component["applicability"],
+        }
+        if "criterion" in component["applicability_evidence"]:
+            record["nvidia_only_criterion"] = component["applicability_evidence"]["criterion"]
+        data["baseline_catalog"]["behaviors"].append(record)
+    refresh_catalog(data)
+
+
+def make_oracle(threshold):
     policy = numerical_policy("tensor", "elementwise-error", "FP32")
+    threshold = copy.deepcopy(threshold)
+    if "atol" in threshold or "rtol" in threshold:
+        threshold["max_normalized_error"] = 1
     oracle = {
         "metric": "elementwise-error",
         "scope": "per-element",
-        "aggregation": "max",
-        "units": "error",
+        "aggregation": policy["aggregation"],
+        "units": policy["units"],
         "binding_datatype": "FP32",
-        "comparator": "max-abs-error",
-        "comparator_version": "1",
+        "comparator": policy["comparator"],
+        "comparator_version": policy["comparator_version"],
         "reference_run_id": "cuda-reference",
         "reference_digest": DIGEST,
         "sample_count": 1,
@@ -577,7 +982,9 @@ def make_oracle(threshold, reference_value=None):
         "policy": {key: policy[key] for key in ("name", "version", "digest")},
         "policy_threshold": copy.deepcopy(policy["threshold"]),
         "measured": {
-            "value": 0.005,
+            "validation_run_id": "amd-unit",
+            "test_id": "test",
+            "value": 0.5,
             "sample_count": 1,
             "raw_digest": DIGEST,
             "result_digest": DIGEST,
@@ -587,29 +994,28 @@ def make_oracle(threshold, reference_value=None):
     if threshold != policy["threshold"]:
         oracle["relaxation_approval"] = {
             "reviewers": ["reviewer-a", "reviewer-b"],
-            "distributional_evidence": "distribution digest",
+            "distributional_evidence": DIGEST,
         }
-    if reference_value is not None:
-        oracle["reference_value"] = reference_value
     return oracle
 
 
-def test_atol_only_oracle_does_not_require_reference_value():
+def test_normalized_tensor_oracle_passes():
     data = ledger()
     mark_passing(data)
+    set_numerical_profile(data, "tensor")
     behavior = data["components"][0]["behaviors"][0]
-    behavior["numerical_profile"] = "tensor"
     behavior["oracles"] = [make_oracle({"atol": 0.01})]
     validate_ledger(data)
 
 
-def test_rtol_requires_reference_value():
+def test_tensor_rejects_unrelated_scalar_reference():
     data = ledger()
     mark_passing(data)
+    set_numerical_profile(data, "tensor")
     behavior = data["components"][0]["behaviors"][0]
-    behavior["numerical_profile"] = "tensor"
     behavior["oracles"] = [make_oracle({"rtol": 0.01})]
-    with pytest.raises(ParityError, match="missing reference value"):
+    behavior["oracles"][0]["reference_value"] = 1e9
+    with pytest.raises(ParityError):
         validate_ledger(data)
 
 
@@ -619,26 +1025,40 @@ def make_full_acceptance(data):
     behavior = node["behaviors"][0]
     behavior["kind"] = "workflow"
     behavior["stress_required"] = True
-    if not any(run["run_id"] == "baseline-nvidia" for run in data["baseline_runs"]):
-        baseline = copy.deepcopy(data["baseline_runs"][0])
-        baseline["run_id"] = "baseline-nvidia"
-        baseline["backend"] = "nvidia"
-        data["baseline_runs"].append(baseline)
+    catalog_behavior = data["baseline_catalog"]["behaviors"][0]
+    catalog_behavior["kind"] = "workflow"
+    catalog_behavior["stress_required"] = True
+    refresh_catalog(data)
+    for reference in data["baseline_runs"]:
+        reference["performance"]["throughput"] = 30
+        reference["performance"]["measured_frames"] = 30
+        refresh_baseline(reference)
     runs = []
     for backend in ("amd", "nvidia"):
         for kind in ("unit", "integration", "end-to-end", "performance", "stress"):
             run = validation_run(kind)
             if backend == "nvidia":
                 run["backend"] = "nvidia"
+                run["run_id"] = run["run_id"].replace("amd-", "nvidia-", 1)
+                run["platform_id"] = "nvidia-test"
+                run["gpu"] = "sm_86"
+                run["install_manifest_id"] = "nvidia-manifest"
                 del run["rocm"]
                 run["cuda"] = "13.2"
             if kind == "performance":
                 baseline = run["performance"]["baseline"]
-                baseline["run_id"] = "baseline" if backend == "amd" else "baseline-nvidia"
+                baseline["run_id"] = "baseline" if backend == "amd" else "cuda-reference"
                 baseline["backend"] = backend
                 baseline["throughput"] = 30
+                reference = next(item for item in data["baseline_runs"] if item["run_id"] == baseline["run_id"])
+                baseline["digest"] = reference["performance_digest"]
+            if backend == "nvidia" and kind == "end-to-end":
+                run["test_results"][0]["test_id"] = "source4-nvidia-sanity"
+                run["result_digests"] = {"source4-nvidia-sanity": DIGEST}
             runs.append(run)
     node["validation_runs"] = runs
+    refresh_acceptance(data)
+    _new_repository(data)
 
 
 def test_valid_full_parity():
@@ -652,7 +1072,10 @@ def test_portable_exclusion_requires_typed_reviewed_evidence():
     make_full_acceptance(data)
     node = data["components"][0]
     node["applicability"] = "not-applicable"
-    data["baseline_items"][0]["evaluation_applicability"] = "out-of-scope"
+    for item in data["baseline_items"]:
+        item["evaluation_applicability"] = "out-of-scope"
+    data["baseline_catalog"]["behaviors"][0]["applicability"] = "not-applicable"
+    refresh_catalog(data)
     with pytest.raises(ParityError, match="unreviewed exclusion"):
         validate_ledger(data, full_parity=True)
 
@@ -662,6 +1085,8 @@ def test_required_kind_cannot_use_other_backend_without_full_parity():
     mark_passing(data)
     node = data["components"][0]
     node["validation_profile"]["required_run_kinds"] = ["unit", "integration"]
+    data["baseline_catalog"]["behaviors"][0]["required_run_kinds"] = ["unit", "integration"]
+    refresh_catalog(data)
     node["validation_runs"].append(validation_run("integration"))
     with pytest.raises(ParityError, match="missing nvidia integration evidence"):
         validate_ledger(data)
@@ -688,6 +1113,7 @@ def test_test_coverage_is_behavior_specific():
         expected_test_ids=["test"],
     )
     data["components"][0]["behaviors"].append(other)
+    add_component_catalog(data, data["components"][0])
     with pytest.raises(ParityError, match="missing expected .* passing evidence"):
         validate_ledger(data)
 
@@ -695,7 +1121,7 @@ def test_test_coverage_is_behavior_specific():
 def test_numerical_profile_requires_oracles():
     data = ledger()
     mark_passing(data)
-    data["components"][0]["behaviors"][0]["numerical_profile"] = "tensor"
+    set_numerical_profile(data, "tensor")
     with pytest.raises(ParityError):
         validate_ledger(data)
 
@@ -704,7 +1130,7 @@ def test_numerical_policy_cannot_be_self_certified():
     data = ledger()
     mark_passing(data)
     item = data["components"][0]["behaviors"][0]
-    item["numerical_profile"] = "tensor"
+    set_numerical_profile(data, "tensor")
     item["oracles"] = [make_oracle({"atol": 1.0, "rtol": 1.0})]
     item["oracles"][0]["policy_threshold"] = {"atol": 1.0, "rtol": 1.0}
     with pytest.raises(ParityError, match="policy threshold mismatch"):
@@ -715,7 +1141,7 @@ def test_numerical_relaxation_requires_distinct_reviewers():
     data = ledger()
     mark_passing(data)
     item = data["components"][0]["behaviors"][0]
-    item["numerical_profile"] = "tensor"
+    set_numerical_profile(data, "tensor")
     item["oracles"] = [make_oracle({"atol": 0.01})]
     item["oracles"][0]["relaxation_approval"]["reviewers"] = ["same", "same"]
     with pytest.raises(ParityError):
@@ -726,7 +1152,7 @@ def test_negative_numerical_error_is_rejected():
     data = ledger()
     mark_passing(data)
     item = data["components"][0]["behaviors"][0]
-    item["numerical_profile"] = "tensor"
+    set_numerical_profile(data, "tensor")
     item["oracles"] = [make_oracle({"atol": 0.01})]
     item["oracles"][0]["measured"]["value"] = -1
     with pytest.raises(ParityError, match="negative error measurement"):
@@ -737,8 +1163,7 @@ def test_detector_requires_per_class_map_and_recall():
     data = ledger()
     mark_passing(data)
     item = data["components"][0]["behaviors"][0]
-    item["numerical_profile"] = "detector"
-    item["numerical_classes"] = ["car", "person"]
+    set_numerical_profile(data, "detector", classes=["car", "person"])
     item["oracles"] = []
     with pytest.raises(ParityError):
         validate_ledger(data)
@@ -774,6 +1199,7 @@ def test_manifest_artifact_owner_is_enforced():
     other = component()
     other["id"] = "other"
     other["reviewed_addition"] = {"reviewer": "test", "rationale": "new"}
+    add_component_catalog(data, other)
     data["components"].append(other)
     data["install_manifests"][0]["artifacts"][0]["component_id"] = "other"
     with pytest.raises(ParityError, match="build output mismatch"):
@@ -785,7 +1211,7 @@ def test_group_cannot_own_artifact():
     mark_passing(data)
     group = make_group(data["components"][0])
     group["id"] = "group"
-    group["installed_artifacts"] = ["rogue.so"]
+    group["installed_artifacts"] = {"amd": ["rogue.so"], "nvidia": []}
     group["children"] = [data["components"][0]]
     data["components"] = [group]
     with pytest.raises(ParityError):
@@ -812,9 +1238,9 @@ def test_amd_use_denied_asset_cannot_be_packaged():
             "revision": "1",
             "digest": DIGEST,
             "license": "restricted",
-            "license_evidence": "test",
-            "amd_use": {"allowed": False, "grant_evidence": "none", "reviewer": "test"},
-            "redistribution": {"allowed": True, "grant_evidence": "test", "reviewer": "test"},
+            "license_evidence": DIGEST,
+            "amd_use": {"allowed": False, "grant_evidence": DIGEST, "reviewer": "test"},
+            "redistribution": {"allowed": True, "grant_evidence": DIGEST, "reviewer": "test"},
         }
     ]
     data["package_records"][0]["asset_ids"] = ["restricted"]
@@ -828,7 +1254,7 @@ def test_amd_use_denied_asset_cannot_be_packaged():
 
 def test_stress_cycle_identities_are_exact():
     data = ledger()
-    data["components"][0]["behaviors"][0]["stress_required"] = True
+    set_stress_required(data)
     mark_passing(data, "stress")
     stress = data["components"][0]["validation_runs"][0]["stress"]
     stress["cycle_records"][1]["cycle"] = 1
@@ -838,7 +1264,7 @@ def test_stress_cycle_identities_are_exact():
 
 def test_stress_sources_cannot_be_omitted():
     data = ledger()
-    data["components"][0]["behaviors"][0]["stress_required"] = True
+    set_stress_required(data)
     mark_passing(data, "stress")
     stress = data["components"][0]["validation_runs"][0]["stress"]
     del stress["cycle_records"][0]["source_progress"]["source3"]
@@ -848,7 +1274,7 @@ def test_stress_sources_cannot_be_omitted():
 
 def test_stress_restart_delta_is_fixed():
     data = ledger()
-    data["components"][0]["behaviors"][0]["stress_required"] = True
+    set_stress_required(data)
     mark_passing(data, "stress")
     stress = data["components"][0]["validation_runs"][0]["stress"]
     stress["restart_records"][0]["source_progress"]["source0"] = 11
@@ -858,7 +1284,7 @@ def test_stress_restart_delta_is_fixed():
 
 def test_stress_growth_is_derived_from_checkpoints():
     data = ledger()
-    data["components"][0]["behaviors"][0]["stress_required"] = True
+    set_stress_required(data)
     mark_passing(data, "stress")
     stress = data["components"][0]["validation_runs"][0]["stress"]
     stress["checkpoints"][-1]["host_bytes"] = 10000
@@ -868,7 +1294,7 @@ def test_stress_growth_is_derived_from_checkpoints():
 
 def test_performance_baseline_must_resolve():
     data = ledger()
-    data["components"][0]["behaviors"][0]["performance_required"] = True
+    set_performance_required(data)
     mark_passing(data, "performance")
     data["components"][0]["validation_runs"][0]["performance"]["baseline"]["run_id"] = "unknown"
     with pytest.raises(ParityError, match="unknown performance baseline"):
@@ -877,7 +1303,7 @@ def test_performance_baseline_must_resolve():
 
 def test_performance_throughput_is_cross_checked():
     data = ledger()
-    data["components"][0]["behaviors"][0]["performance_required"] = True
+    set_performance_required(data)
     mark_passing(data, "performance")
     data["components"][0]["validation_runs"][0]["performance"]["results"]["throughput"] = 10
     with pytest.raises(ParityError, match="aggregate throughput mismatch"):
@@ -886,7 +1312,7 @@ def test_performance_throughput_is_cross_checked():
 
 def test_performance_toolchain_must_match_baseline():
     data = ledger()
-    data["components"][0]["behaviors"][0]["performance_required"] = True
+    set_performance_required(data)
     mark_passing(data, "performance")
     data["components"][0]["validation_runs"][0]["toolchain_digest"] = "sha256:" + "1" * 64
     with pytest.raises(ParityError, match="performance toolchain mismatch"):
@@ -895,7 +1321,7 @@ def test_performance_toolchain_must_match_baseline():
 
 def test_performance_stream_percentiles_are_ordered():
     data = ledger()
-    data["components"][0]["behaviors"][0]["performance_required"] = True
+    set_performance_required(data)
     mark_passing(data, "performance")
     stream = data["components"][0]["validation_runs"][0]["performance"]["per_stream"]["source0"]
     stream["p95_seconds"] = 0.001
@@ -931,21 +1357,31 @@ def test_negative_nvidia_evidence_cannot_satisfy_amd_dependency():
     other["reviewed_addition"] = {"reviewer": "test", "rationale": "vendor ABI"}
     other["portability"] = "nvidia-only"
     other["required_backends"] = ["nvidia"]
-    other["installed_artifacts"] = []
+    other["installed_artifacts"] = {"amd": [], "nvidia": []}
     other["no_installed_artifact_disposition"] = {"reviewer": "test", "rationale": "header-only ABI test"}
     other["build_method"] = "no-build"
     other["applicability_evidence"].update(criterion="cuda-binary", negative_test_ids=["amd-negative"])
     other["behaviors"][0]["id"] = "other/artifact"
     other["behaviors"][0]["expected_test_ids"] = ["nv-positive"]
     for run in other["validation_runs"]:
+        run["run_id"] = f"other-{run['run_id']}"
+        run["workload_digests"] = {"other/artifact": DIGEST}
         run["test_results"][0]["behavior_ids"] = ["other/artifact"]
+        run["test_results"][0]["artifact_paths"] = []
         run["test_results"][0]["test_id"] = "amd-negative" if run["backend"] == "amd" else "nv-positive"
+        run["result_digests"] = {run["test_results"][0]["test_id"]: DIGEST}
         if run["backend"] == "amd":
             run["test_results"][0]["evidence_role"] = "negative"
+            run["test_results"][0]["rejection"] = {
+                "behavior_id": "other/artifact",
+                "configuration_digest": DIGEST,
+                "diagnostic": "CUDA binary rejected on AMD",
+            }
+    add_component_catalog(data, other)
     data["components"].append(other)
     data["components"][0]["depends_on"] = ["other"]
     data["components"][0]["dependency_kinds"] = {"other": {"kind": "runtime", "backend": "amd"}}
-    with pytest.raises(ParityError, match="dependency backend mismatch"):
+    with pytest.raises(ParityError, match="NVIDIA-only AMD runtime dependency"):
         validate_ledger(data)
 
 
@@ -955,8 +1391,12 @@ def test_positive_test_cannot_double_as_nvidia_only_rejection():
     node = data["components"][0]
     node["portability"] = "nvidia-only"
     node["required_backends"] = ["nvidia"]
-    data["baseline_items"][0]["evaluation_applicability"] = "nvidia-only"
-    data["baseline_items"][0]["backend_scope"] = ["nvidia"]
+    for item in data["baseline_items"]:
+        item["evaluation_applicability"] = "nvidia-only"
+        item["backend_scope"] = ["nvidia"]
+    data["baseline_catalog"]["behaviors"][0]["portability"] = "nvidia-only"
+    data["baseline_catalog"]["behaviors"][0]["nvidia_only_criterion"] = "cuda-binary"
+    refresh_catalog(data)
     node["applicability_evidence"].update(criterion="cuda-binary", negative_test_ids=["test"])
     node["validation_runs"] = [run for run in node["validation_runs"] if run["backend"] == "nvidia"]
     with pytest.raises(ParityError, match="missing NVIDIA-only negative evidence"):
@@ -972,9 +1412,9 @@ def test_packaged_asset_digest_must_match_reviewed_asset():
             "revision": "1",
             "digest": DIGEST,
             "license": "Apache-2.0",
-            "license_evidence": "test",
-            "amd_use": {"allowed": True, "grant_evidence": "test", "reviewer": "test"},
-            "redistribution": {"allowed": True, "grant_evidence": "test", "reviewer": "test"},
+            "license_evidence": DIGEST,
+            "amd_use": {"allowed": True, "grant_evidence": DIGEST, "reviewer": "test"},
+            "redistribution": {"allowed": True, "grant_evidence": DIGEST, "reviewer": "test"},
         }
     ]
     package = data["package_records"][0]
@@ -992,13 +1432,13 @@ def test_passed_component_can_depend_on_group_evidence():
     group = make_group(leaf)
     group["id"] = "group"
     group["source_targets"] = []
-    group["installed_artifacts"] = []
+    group["installed_artifacts"] = {"amd": [], "nvidia": []}
     group["required_backends"] = ["amd", "nvidia"]
     group["children"] = [leaf]
     dependent = copy.deepcopy(leaf)
     dependent["id"] = "dependent"
     dependent["reviewed_addition"] = {"reviewer": "test", "rationale": "header-only addition"}
-    dependent["installed_artifacts"] = []
+    dependent["installed_artifacts"] = {"amd": [], "nvidia": []}
     dependent["no_installed_artifact_disposition"] = {"reviewer": "test", "rationale": "header-only"}
     dependent["build_method"] = "no-build"
     dependent["depends_on"] = ["group"]
@@ -1006,7 +1446,447 @@ def test_passed_component_can_depend_on_group_evidence():
     dependent["behaviors"][0]["id"] = "dependent/artifact"
     dependent["behaviors"][0]["expected_test_ids"] = ["dependent-test"]
     for run in dependent["validation_runs"]:
+        run["run_id"] = f"dependent-{run['run_id']}"
+        run["workload_digests"] = {"dependent/artifact": DIGEST}
         run["test_results"][0]["behavior_ids"] = ["dependent/artifact"]
+        run["test_results"][0]["artifact_paths"] = []
         run["test_results"][0]["test_id"] = "dependent-test"
+        run["result_digests"] = {"dependent-test": DIGEST}
+    add_component_catalog(data, dependent)
     data["components"] = [group, dependent]
     validate_ledger(data)
+
+
+def rename_backend_artifact(data, backend, old_path, new_path):
+    node = data["components"][0]
+    node["installed_artifacts"][backend] = [new_path if path == old_path else path for path in node["installed_artifacts"][backend]]
+    manifest = next(item for item in data["install_manifests"] if item["backend"] == backend)
+    for artifact in manifest["artifacts"]:
+        if artifact["path"] == old_path:
+            artifact["path"] = new_path
+    for record in data["build_records"]:
+        if record["backend"] == backend and old_path in record["artifact_digests"]:
+            record["artifact_digests"][new_path] = record["artifact_digests"].pop(old_path)
+    for package in data["package_records"]:
+        if package["backend"] != backend:
+            continue
+        for collection in ("artifacts", "payload_entries"):
+            for item in package[collection]:
+                if item["path"] == old_path:
+                    item["path"] = new_path
+    for run in node["validation_runs"]:
+        if run["backend"] != backend:
+            continue
+        if old_path in run["artifact_digests"]:
+            run["artifact_digests"][new_path] = run["artifact_digests"].pop(old_path)
+        for test in run["test_results"]:
+            test["artifact_paths"] = [new_path if path == old_path else path for path in test["artifact_paths"]]
+    refresh_acceptance(data)
+
+
+def add_header_leaf(data, name):
+    leaf = copy.deepcopy(data["components"][0])
+    leaf["id"] = name
+    leaf["reviewed_addition"] = {"reviewer": "test", "rationale": "header-only addition"}
+    leaf["installed_artifacts"] = {"amd": [], "nvidia": []}
+    leaf["no_installed_artifact_disposition"] = {"reviewer": "test", "rationale": "header-only"}
+    leaf["build_method"] = "no-build"
+    leaf["behaviors"][0]["id"] = f"{name}/artifact"
+    leaf["behaviors"][0]["expected_test_ids"] = [f"{name}-test"]
+    for run in leaf["validation_runs"]:
+        run["run_id"] = f"{name}-{run['run_id']}"
+        run["workload_digests"] = {f"{name}/artifact": DIGEST}
+        run["test_results"][0]["behavior_ids"] = [f"{name}/artifact"]
+        run["test_results"][0]["artifact_paths"] = []
+        run["test_results"][0]["test_id"] = f"{name}-test"
+        run["result_digests"] = {f"{name}-test": DIGEST}
+    add_component_catalog(data, leaf)
+    data["components"].append(leaf)
+    return leaf
+
+
+def metric_oracle(profile, metric, scope, value, item):
+    policy = numerical_policy(profile, metric, "FP32", item)
+    oracle = make_oracle(policy["threshold"])
+    oracle.update(
+        metric=metric,
+        scope=scope,
+        aggregation=policy["aggregation"],
+        units=policy["units"],
+        comparator=policy["comparator"],
+        comparator_version=policy["comparator_version"],
+        policy={key: policy[key] for key in ("name", "version", "digest")},
+        policy_threshold=copy.deepcopy(policy["threshold"]),
+    )
+    oracle["measured"]["value"] = value
+    oracle.pop("relaxation_approval", None)
+    return oracle
+
+
+def test_backend_specific_wheel_filenames_pass_full_parity():
+    data = ledger()
+    make_full_acceptance(data)
+    rename_backend_artifact(data, "amd", "libprobe.so", "py-1+amd.whl")
+    rename_backend_artifact(data, "nvidia", "libprobe.so", "py-1+cuda.whl")
+    validate_ledger(data, full_parity=True)
+
+
+def test_repository_inventory_cannot_omit_component():
+    data = ledger()
+    make_full_acceptance(data)
+    removed = data["baseline_catalog"]["records"].pop(0)
+    data["baseline_items"] = [item for item in data["baseline_items"] if item["inventory_id"] != removed["id"]]
+    refresh_catalog(data)
+    with pytest.raises(ParityError, match="repository target coverage mismatch"):
+        validate_ledger(data, full_parity=True)
+
+
+def test_behavior_relabeling_requires_catalog_change():
+    data = ledger()
+    mark_passing(data)
+    data["components"][0]["behaviors"][0]["kind"] = "workflow"
+    with pytest.raises(ParityError, match="catalog kind mismatch"):
+        validate_ledger(data)
+
+
+def test_current_run_platform_is_checked():
+    data = ledger()
+    mark_passing(data)
+    data["components"][0]["validation_runs"][0]["gpu"] = "unrelated-gpu"
+    with pytest.raises(ParityError, match="validation platform mismatch"):
+        validate_ledger(data)
+
+
+def test_baseline_record_digest_is_checked():
+    data = ledger()
+    mark_passing(data)
+    data["baseline_runs"][0]["command"] = "false"
+    with pytest.raises(ParityError, match="baseline record digest mismatch"):
+        validate_ledger(data)
+
+
+def test_artifact_path_traversal_is_rejected():
+    data = ledger()
+    mark_passing(data)
+    rename_backend_artifact(data, "amd", "libprobe.so", "../../outside.so")
+    with pytest.raises(ParityError, match="escaping path"):
+        validate_ledger(data)
+
+
+def test_no_build_cannot_install_binary():
+    data = ledger()
+    mark_passing(data)
+    data["components"][0]["build_method"] = "no-build"
+    with pytest.raises(ParityError, match="no-build component installs binary"):
+        validate_ledger(data)
+
+
+def test_amd_elf_closure_rejects_cuda():
+    data = ledger()
+    mark_passing(data)
+    data["build_records"][0]["elf_dependencies"] = [
+        {"artifact_path": "libprobe.so", "needed": "libcuda.so.1", "resolved_path": "libcuda.so.1", "relationship": "direct"}
+    ]
+    with pytest.raises(ParityError, match="NVIDIA runtime dependency"):
+        validate_ledger(data)
+
+
+def test_bundled_runtime_requires_payload():
+    data = ledger()
+    mark_passing(data)
+    record = data["build_records"][0]
+    record["elf_dependencies"] = [
+        {"artifact_path": "libprobe.so", "needed": "libamdhip64.so", "resolved_path": "libamdhip64.so", "relationship": "direct"}
+    ]
+    record["dependency_replacements"] = [
+        {
+            "from": "libamdhip64.so",
+            "to": "libamdhip64.so",
+            "disposition": "bundled-runtime",
+            "version": "7.19",
+            "revision": "7.19.26503",
+            "digest": DIGEST,
+            "destination": "libamdhip64.so",
+            "license": "MIT",
+            "consumer": "probe",
+        }
+    ]
+    with pytest.raises(ParityError, match="missing bundled payload"):
+        validate_ledger(data)
+
+
+def test_positive_test_cannot_be_artifact_free():
+    data = ledger()
+    mark_passing(data)
+    data["components"][0]["validation_runs"][0]["test_results"][0]["artifact_paths"] = []
+    with pytest.raises(ParityError, match="artifact-free positive test"):
+        validate_ledger(data)
+
+
+def test_positive_test_cannot_use_other_component_artifact():
+    data = ledger()
+    mark_passing(data)
+    run = data["components"][0]["validation_runs"][0]
+    run["artifact_digests"]["other.so"] = DIGEST
+    run["test_results"][0]["artifact_paths"] = ["other.so"]
+    with pytest.raises(ParityError, match="cross-component test artifact"):
+        validate_ledger(data)
+
+
+def test_negative_dependency_requires_nonempty_tests():
+    data = ledger()
+    mark_passing(data)
+    add_header_leaf(data, "other")
+    data["components"][0]["depends_on"] = ["other"]
+    data["components"][0]["dependency_kinds"] = {"other": {"kind": "negative-evidence"}}
+    with pytest.raises(ParityError, match="empty negative dependency evidence"):
+        validate_ledger(data)
+
+
+def test_numerical_result_must_reference_current_run():
+    data = ledger()
+    mark_passing(data)
+    set_numerical_profile(data, "tensor")
+    item = data["components"][0]["behaviors"][0]
+    item["oracles"] = [make_oracle(numerical_policy("tensor", "elementwise-error", "FP32")["threshold"])]
+    item["oracles"][0]["measured"]["validation_run_id"] = "unknown"
+    with pytest.raises(ParityError, match="unbound numerical AMD run"):
+        validate_ledger(data)
+
+
+def test_performance_budget_must_match_policy():
+    data = ledger()
+    set_performance_required(data)
+    mark_passing(data, "performance")
+    data["components"][0]["validation_runs"][0]["performance"]["budget"]["max_regression_ratio"] = 1000
+    with pytest.raises(ParityError, match="performance budget policy mismatch"):
+        validate_ledger(data)
+
+
+def test_performance_workload_must_match_baseline():
+    data = ledger()
+    set_performance_required(data)
+    mark_passing(data, "performance")
+    data["baseline_runs"][0]["workload_digest"] = "sha256:" + "1" * 64
+    refresh_baseline(data["baseline_runs"][0])
+    with pytest.raises(ParityError, match="performance workload mismatch"):
+        validate_ledger(data)
+
+
+def test_stress_limits_must_match_policy():
+    data = ledger()
+    set_stress_required(data)
+    mark_passing(data, "stress")
+    data["components"][0]["validation_runs"][0]["stress"]["max_quiescence_seconds"] = 999
+    with pytest.raises(ParityError, match="stress policy mismatch"):
+        validate_ledger(data)
+
+
+def test_stress_total_progress_is_reconciled():
+    data = ledger()
+    set_stress_required(data)
+    mark_passing(data, "stress")
+    data["components"][0]["validation_runs"][0]["stress"]["source_progress"]["source0"] = 1
+    with pytest.raises(ParityError, match="stress total progress mismatch"):
+        validate_ledger(data)
+
+
+def test_stress_intermediate_stall_is_rejected():
+    data = ledger()
+    set_stress_required(data)
+    mark_passing(data, "stress")
+    stress = data["components"][0]["validation_runs"][0]["stress"]
+    stress["checkpoints"][50]["source_progress"]["source0"] = stress["checkpoints"][49]["source_progress"]["source0"]
+    with pytest.raises(ParityError, match="stalled source checkpoint"):
+        validate_ledger(data)
+
+
+def test_canonical_stress_sources_are_pinned():
+    data = ledger()
+    make_full_acceptance(data)
+    data["baseline_catalog"]["canonical_acceptance"]["source_ids"] = [f"wrong{index}" for index in range(4)]
+    refresh_catalog(data)
+    with pytest.raises(ParityError, match="canonical stress source mismatch"):
+        validate_ledger(data, full_parity=True)
+
+
+def test_canonical_nvidia_sanity_is_required():
+    data = ledger()
+    make_full_acceptance(data)
+    run = next(run for run in data["components"][0]["validation_runs"] if run["run_id"] == "nvidia-end-to-end")
+    run["test_results"][0]["test_id"] = "unrelated"
+    run["result_digests"] = {"unrelated": DIGEST}
+    with pytest.raises(ParityError, match="missing canonical NVIDIA source4 sanity"):
+        validate_ledger(data, full_parity=True)
+
+
+def test_passed_test_cannot_have_skip_reason():
+    data = ledger()
+    mark_passing(data)
+    data["components"][0]["validation_runs"][0]["test_results"][0]["unverified_reason"] = "skip"
+    with pytest.raises(ParityError):
+        validate_ledger(data)
+
+
+def test_performance_record_cannot_hide_on_unit_run():
+    data = ledger()
+    mark_passing(data)
+    data["components"][0]["validation_runs"][0]["performance"] = validation_run("performance")["performance"]
+    with pytest.raises(ParityError):
+        validate_ledger(data)
+
+
+def test_amd_run_cannot_claim_cuda_toolchain():
+    data = ledger()
+    mark_passing(data)
+    data["components"][0]["validation_runs"][0]["cuda"] = "13.2"
+    with pytest.raises(ParityError):
+        validate_ledger(data)
+
+
+def test_unknown_manifest_owner_is_parity_error():
+    data = ledger()
+    mark_passing(data)
+    data["install_manifests"][0]["artifacts"][0]["component_id"] = "missing"
+    with pytest.raises(ParityError, match="unknown/non-leaf"):
+        validate_ledger(data)
+
+
+def test_package_toolchain_must_match_manifest():
+    data = ledger()
+    mark_passing(data)
+    data["package_records"][0]["runtime_version"] = "0.0"
+    with pytest.raises(ParityError, match="package metadata mismatch"):
+        validate_ledger(data)
+
+
+def test_mutable_asset_revision_is_rejected():
+    data = ledger()
+    data["components"][0]["assets"] = [
+        {
+            "id": "asset",
+            "uri": "test",
+            "revision": "main",
+            "digest": DIGEST,
+            "license": "Apache-2.0",
+            "license_evidence": DIGEST,
+            "amd_use": {"allowed": True, "grant_evidence": DIGEST, "reviewer": "test"},
+            "redistribution": {"allowed": True, "grant_evidence": DIGEST, "reviewer": "test"},
+        }
+    ]
+    with pytest.raises(ParityError, match="mutable asset revision"):
+        validate_ledger(data)
+
+
+def test_external_asset_digest_must_be_run_input():
+    data = ledger()
+    node = data["components"][0]
+    node["assets"] = [
+        {
+            "id": "asset",
+            "uri": "test",
+            "revision": "v1.0",
+            "digest": DIGEST,
+            "license": "Apache-2.0",
+            "license_evidence": DIGEST,
+            "amd_use": {"allowed": True, "grant_evidence": DIGEST, "reviewer": "test"},
+            "redistribution": {"allowed": True, "grant_evidence": DIGEST, "reviewer": "test"},
+        }
+    ]
+    node["behaviors"][0]["required_asset_ids"] = ["asset"]
+    data["baseline_catalog"]["behaviors"][0]["required_asset_ids"] = ["asset"]
+    refresh_catalog(data)
+    data["package_records"][0]["external_asset_ids"] = ["asset"]
+    data["package_records"][0]["external_asset_evidence"] = {"asset": {"reason": "external", "reviewer": "test"}}
+    mark_passing(data)
+    with pytest.raises(ParityError, match="validation input asset mismatch"):
+        validate_ledger(data)
+
+
+def test_tracker_zero_baseline_rule_is_enforced():
+    data = ledger()
+    mark_passing(data)
+    set_numerical_profile(data, "tracker")
+    item = data["components"][0]["behaviors"][0]
+    item["oracles"] = [metric_oracle("tracker", metric, "overall", 0, item) for metric in ("MOTA", "IDF1", "HOTA")]
+    switches = metric_oracle("tracker", "ID-switches-relative-increase", "overall", 1, item)
+    switches["tracker_counts"] = {"cuda_switches": 0, "amd_switches": 1}
+    item["oracles"].append(switches)
+    with pytest.raises(ParityError, match="zero-baseline tracker switches"):
+        validate_ledger(data)
+
+
+def test_specialized_numerical_policy_passes():
+    data = ledger()
+    mark_passing(data)
+    set_numerical_profile(data, "codec")
+    spec = {
+        "metric": "psnr",
+        "scope": "overall",
+        "units": "dB",
+        "aggregation": "per-frame-minimum",
+        "comparator": "codec-psnr-v1",
+        "comparator_version": "1",
+        "binding_datatype": "UINT8",
+        "threshold": {"min_value": 50},
+        "minimum_samples": 1,
+        "reviewers": ["reviewer-a", "reviewer-b"],
+        "distribution_digest": DIGEST,
+    }
+    data["baseline_catalog"]["behaviors"][0]["specialized_oracles"] = [spec]
+    refresh_catalog(data)
+    oracle = make_oracle({"min_value": 50})
+    oracle.update(
+        metric="psnr",
+        scope="overall",
+        units="dB",
+        aggregation="per-frame-minimum",
+        comparator="codec-psnr-v1",
+        binding_datatype="UINT8",
+        policy={"name": "catalog-specialized-numerical-policy", "version": "1", "digest": _digest(spec)},
+        policy_threshold=copy.deepcopy(spec["threshold"]),
+    )
+    oracle["measured"]["value"] = 55
+    oracle.pop("relaxation_approval", None)
+    data["components"][0]["behaviors"][0]["oracles"] = [oracle]
+    validate_ledger(data)
+
+
+def test_lossless_image_rejects_nonzero_plane_error():
+    data = ledger()
+    mark_passing(data)
+    set_numerical_profile(data, "image", image_operation="lossless", pixel_format="NV12", significant_bits=8)
+    item = data["components"][0]["behaviors"][0]
+    item["oracles"] = [metric_oracle("image", "pixel-max-abs-error", "per-plane-per-pixel", 1, item)]
+    with pytest.raises(ParityError, match="numerical threshold missed"):
+        validate_ledger(data)
+
+
+def test_container_inventory_requires_validation_record():
+    data = ledger()
+    make_full_acceptance(data)
+    data["container_records"] = []
+    with pytest.raises(ParityError, match="container inventory coverage mismatch"):
+        validate_ledger(data, full_parity=True)
+
+
+def test_acceptance_package_closure_is_checked():
+    data = ledger()
+    make_full_acceptance(data)
+    data["acceptance_run"]["package_closure_digest"] = "sha256:" + "1" * 64
+    with pytest.raises(ParityError, match="acceptance package closure mismatch"):
+        validate_ledger(data, full_parity=True)
+
+
+def test_later_pr_dependency_is_rejected():
+    data = ledger()
+    mark_passing(data)
+    other = component()
+    other["id"] = "other"
+    other["owner_pr"] = "10"
+    other["reviewed_addition"] = {"reviewer": "test", "rationale": "new"}
+    add_component_catalog(data, other)
+    data["components"].append(other)
+    data["components"][0]["depends_on"] = ["other"]
+    with pytest.raises(ParityError, match="later-PR dependency"):
+        validate_ledger(data)
