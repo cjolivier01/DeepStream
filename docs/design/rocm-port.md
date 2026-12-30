@@ -131,10 +131,14 @@ changed bytes, privilege bits, and LFS size/digest mismatches. Recursive
 materialized gitlinks receive the same checks and exact root coverage; bare
 mirrors instead verify the pinned commit and tree at the Git object level. The
 populated ledger is detached from the checkout and compared byte-for-byte with
-its canonical JSON form. A
-detached generated-file manifest binds other generated evidence without a
-ledger/digest cycle; generated ledger files are not hidden by a directory-wide
-source exclusion. Driver logs, stage state, and packages use external paths
+its canonical JSON form. An absolute detached generated-file manifest binds
+other generated evidence without a ledger/digest cycle. It must be nonempty and
+exactly cover every generated file and symlink beneath declared detached roots,
+including executions, JUnit, configuration, raw evidence, packages, and OCI
+inputs/outputs. Every absolute file reference in the ledger must be covered;
+stale, missing, extra, or checkout-local evidence fails. Generated ledger files
+are not hidden by a directory-wide source exclusion. Driver logs, stage state,
+and packages use external paths
 from the recorded environment. Every PR record has a unique integration commit
 with strict prerequisite ancestry, and the normative prerequisite map is
 complete for every planned PR.

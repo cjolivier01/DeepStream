@@ -1009,7 +1009,32 @@ def _refresh_detached_ledger(data):
     ledger_path = root / "rocm-parity.json"
     manifest_path = root / "generated-files.json"
     acceptance["populated_ledger_path"] = str(ledger_path)
-    manifest = {"schema_version": 1, "populated_ledger_path": str(ledger_path), "entries": []}
+    generated_roots = {root}
+    generated_roots.update(Path(manifest["root"]) for manifest in data["install_manifests"] if Path(manifest["root"]).is_dir())
+    generated_roots.update(Path(environment["package_staging_root"]) for environment in acceptance["backend_environments"].values() if Path(environment["package_staging_root"]).is_dir())
+    for asset in acceptance.get("offline_assets", {}).values():
+        generated_roots.add(Path(asset["path"]).parent)
+    for record in data["build_records"]:
+        for evidence in record.get("dependency_objects", {}).values():
+            generated_roots.add(Path(evidence["path"]).parent)
+    acceptance["generated_roots"] = sorted(str(path) for path in generated_roots)
+    entries = []
+    excluded = {ledger_path.resolve(), manifest_path.resolve()}
+    for generated_root in generated_roots:
+        for entry in snapshot_tree(generated_root)["entries"]:
+            if entry["type"] not in {"file", "symlink"}:
+                continue
+            path = generated_root / entry["path"]
+            if path.resolve() in excluded:
+                continue
+            item = {"path": str(path), "type": entry["type"]}
+            if entry["type"] == "file":
+                item["digest"] = entry["digest"]
+            else:
+                item["target"] = entry["target"]
+            entries.append(item)
+    entries.sort(key=lambda entry: entry["path"])
+    manifest = {"schema_version": 1, "populated_ledger_path": str(ledger_path), "entries": entries}
     manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
     acceptance["generated_file_manifest_path"] = str(manifest_path)
     acceptance["generated_file_manifest_digest"] = "sha256:" + hashlib.sha256(manifest_path.read_bytes()).hexdigest()
@@ -3648,6 +3673,46 @@ def test_noop_driver_cannot_use_pre_materialized_artifacts():
     input_document = json.loads(Path(data["acceptance_run"]["production_manifest_path"]).read_text())
     Path(input_document["production_path"]).unlink()
     with pytest.raises(ParityError, match="missing evidence file"):
+        validate_ledger(data, full_parity=True)
+
+
+def test_generated_file_manifest_rejects_empty_missing_and_unlisted_evidence():
+    data = ledger()
+    make_full_acceptance(data)
+    acceptance = data["acceptance_run"]
+    manifest_path = Path(acceptance["generated_file_manifest_path"])
+    original = manifest_path.read_bytes()
+    def sync_ledger():
+        Path(acceptance["populated_ledger_path"]).write_bytes(json.dumps(data, sort_keys=True, separators=(",", ":")).encode())
+    document = json.loads(original)
+    document["entries"] = []
+    manifest_path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+    acceptance["generated_file_manifest_digest"] = "sha256:" + hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    sync_ledger()
+    with pytest.raises(ParityError, match="generated-file manifest must not be empty"):
+        validate_ledger(data, full_parity=True)
+
+    document = json.loads(original)
+    document["entries"].pop()
+    manifest_path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+    acceptance["generated_file_manifest_digest"] = "sha256:" + hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    sync_ledger()
+    with pytest.raises(ParityError, match="generated-file coverage mismatch"):
+        validate_ledger(data, full_parity=True)
+
+    manifest_path.write_bytes(original)
+    acceptance["generated_file_manifest_digest"] = "sha256:" + hashlib.sha256(original).hexdigest()
+    unlisted = _evidence_root(data).parent / "unlisted-evidence.json"
+    unlisted.write_text("{}")
+    acceptance["driver_image"]["unlisted_evidence_path"] = str(unlisted)
+    sync_ledger()
+    with pytest.raises(ParityError, match="unmanifested generated evidence reference"):
+        validate_ledger(data, full_parity=True)
+
+    acceptance["driver_image"].pop("unlisted_evidence_path")
+    acceptance["generated_file_manifest_path"] = str(Path(acceptance["repository_root"]) / "generated-files.json")
+    sync_ledger()
+    with pytest.raises(ParityError, match="generated-file manifest must be detached"):
         validate_ledger(data, full_parity=True)
 
 

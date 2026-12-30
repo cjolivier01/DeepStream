@@ -534,6 +534,10 @@
         "populated_ledger_path": { "type": "string", "minLength": 1 },
         "generated_file_manifest_path": { "type": "string", "minLength": 1 },
         "generated_file_manifest_digest": { "$ref": "#/$defs/digest" },
+        "generated_roots": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }, "uniqueItems": true
+        },
         "command": { "type": "string", "minLength": 1 },
         "driver_options": {
           "type": "array", "minItems": 3,

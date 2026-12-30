@@ -2559,17 +2559,57 @@ def _verify_detached_ledger(data: dict[str, Any]) -> None:
     canonical_ledger = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
     _fail(ledger_path.is_file() and ledger_path.read_bytes() == canonical_ledger, "detached populated ledger mismatch")
     manifest_path = Path(acceptance["generated_file_manifest_path"])
+    _fail(manifest_path.is_absolute() and not manifest_path.resolve().is_relative_to(resolved_repository), "generated-file manifest must be detached from the evaluation checkout")
     _fail(_file_digest(manifest_path) == acceptance["generated_file_manifest_digest"], "generated-file manifest digest mismatch")
     try:
         generated_manifest = json.loads(manifest_path.read_text())
     except json.JSONDecodeError as error:
         raise ParityError("invalid generated-file manifest") from error
     _fail(generated_manifest.get("schema_version") == 1 and generated_manifest.get("populated_ledger_path") == str(ledger_path), "generated-file ledger binding mismatch")
-    _fail(isinstance(generated_manifest.get("entries"), list), "invalid generated-file entries")
+    _fail(isinstance(generated_manifest.get("entries"), list) and bool(generated_manifest["entries"]), "generated-file manifest must not be empty")
+    actual_entries = {}
+    generated_roots = acceptance.get("generated_roots", [])
+    _fail(bool(generated_roots), "missing generated evidence roots")
+    excluded = {ledger_path, manifest_path.resolve()}
+    for root_value in generated_roots:
+        root = Path(root_value)
+        _fail(root.is_absolute() and root.is_dir() and not root.resolve().is_relative_to(resolved_repository), f"invalid generated evidence root {root}")
+        for entry in snapshot_tree(root)["entries"]:
+            if entry["type"] not in {"file", "symlink"}:
+                continue
+            path = root / entry["path"]
+            if path.resolve() in excluded:
+                continue
+            item = {"type": entry["type"]}
+            if entry["type"] == "file":
+                item["digest"] = entry["digest"]
+            else:
+                item["target"] = entry["target"]
+            actual_entries[str(path)] = item
+    declared_entries = {}
     for entry in generated_manifest["entries"]:
-        generated_path = Path(entry["path"]).resolve()
-        _fail(not generated_path.is_relative_to(resolved_repository), f"tracked generated evidence {generated_path}")
-        _fail(_file_digest(generated_path) == entry["digest"], f"generated evidence digest mismatch for {generated_path}")
+        path = Path(entry["path"])
+        _fail(path.is_absolute() and not path.resolve().is_relative_to(resolved_repository), f"tracked generated evidence {path}")
+        _fail(str(path) not in declared_entries, f"duplicate generated evidence entry {path}")
+        declared_entries[str(path)] = {key: value for key, value in entry.items() if key != "path"}
+    _fail(declared_entries == actual_entries, f"generated-file coverage mismatch: missing={sorted(set(actual_entries) - set(declared_entries))}, unexpected={sorted(set(declared_entries) - set(actual_entries))}")
+    source_roots = [resolved_repository, *[Path(path).resolve() for path in acceptance.get("gitlink_roots", {}).values()]]
+
+    def check_references(value: Any) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if isinstance(item, str) and (key == "path" or key.endswith("_path")):
+                    path = Path(item)
+                    if path.resolve() in excluded:
+                        continue
+                    if path.is_absolute() and path.is_file() and str(path).startswith("/tmp/") and not any(path.is_relative_to(root) for root in source_roots):
+                        _fail(str(path) in actual_entries, f"unmanifested generated evidence reference {path}")
+                check_references(item)
+        elif isinstance(value, list):
+            for item in value:
+                check_references(item)
+
+    check_references(data)
 
 
 def _verify_repository_catalog(data: dict[str, Any]) -> None:
