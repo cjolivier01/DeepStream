@@ -263,6 +263,10 @@
               },
               "performance_required": { "type": "boolean" },
               "two_host_required": { "type": "boolean", "default": false },
+              "two_host_test_ids": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }, "uniqueItems": true
+              },
               "stress_required": { "type": "boolean" },
               "numerical_classes": {
                 "type": "array", "items": { "type": "string", "minLength": 1 },
@@ -287,7 +291,30 @@
               },
               "pixel_format": { "type": "string", "minLength": 1 },
               "significant_bits": { "type": "integer", "minimum": 1, "maximum": 32 },
+              "container_bits": { "type": "integer", "minimum": 1, "maximum": 64 },
+              "significant_shift": { "type": "integer", "minimum": 0, "maximum": 63 },
+              "packed_format": { "type": "string", "minLength": 1 },
+              "planes": { "type": "object" },
+              "plane_roles": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true },
+              "field_datatypes": {
+                "type": "object",
+                "additionalProperties": { "type": "string", "minLength": 1 }
+              },
               "nan_inf_policy": { "type": "string", "enum": ["error", "classify"] },
+              "evaluation_manifests": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["metric", "scope", "document", "reviewers"],
+                  "properties": {
+                    "metric": { "type": "string", "minLength": 1 },
+                    "scope": { "type": "string", "minLength": 1 },
+                    "document": { "type": "object" },
+                    "reviewers": { "$ref": "#/$defs/reviewers" }
+                  },
+                  "additionalProperties": false
+                }
+              },
               "tensor_metrics": {
                 "type": "array", "minItems": 1,
                 "items": {
@@ -314,6 +341,15 @@
                     "comparator_version": { "type": "string", "minLength": 1 },
                     "binding_datatype": { "type": "string", "minLength": 1 },
                     "significant_bits": { "type": "integer", "minimum": 1, "maximum": 32 },
+                    "container_bits": { "type": "integer", "minimum": 1, "maximum": 64 },
+                    "significant_shift": { "type": "integer", "minimum": 0, "maximum": 63 },
+                    "packed_format": { "type": "string", "minLength": 1 },
+                    "planes": { "type": "object" },
+                    "plane_roles": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true },
+                    "field_datatypes": {
+                      "type": "object",
+                      "additionalProperties": { "type": "string", "minLength": 1 }
+                    },
                     "pixel_format": { "type": "string", "minLength": 1 },
                     "threshold": { "$ref": "#/$defs/threshold" },
                     "minimum_samples": { "type": "integer", "minimum": 1 },
@@ -351,7 +387,7 @@
             "configuration_bytes_digest", "source4_inventory_id", "amd_source4_inventory_id",
             "amd_configuration_bytes_digest", "configuration_canonicalizer_digest", "configuration_mappings_digest",
             "source4_asset_uri", "amd_asset_uri", "amd_config_artifact_path", "command",
-            "source_ids", "nvidia_sanity_test_id", "policy_id", "reviewers"
+            "source_ids", "nvidia_sanity_test_id", "policy_id", "required_stage_contract", "reviewers"
           ],
           "properties": {
             "component_id": { "$ref": "#/$defs/id" },
@@ -364,6 +400,10 @@
             "amd_configuration_bytes_digest": { "$ref": "#/$defs/digest" },
             "configuration_canonicalizer_digest": { "$ref": "#/$defs/digest" },
             "configuration_mappings_digest": { "$ref": "#/$defs/digest" },
+        "configuration_include_roots": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
             "source4_asset_uri": { "type": "string", "pattern": "^https?://" },
             "amd_asset_uri": { "type": "string", "pattern": "^https?://" },
             "amd_config_artifact_path": { "type": "string", "minLength": 1 },
@@ -374,6 +414,13 @@
             },
             "nvidia_sanity_test_id": { "type": "string", "minLength": 1 },
             "policy_id": { "$ref": "#/$defs/id" },
+            "required_stage_contract": {
+              "type": "object", "minProperties": 1,
+              "additionalProperties": {
+                "type": "array", "minItems": 1,
+                "items": { "type": "string", "minLength": 1 }, "uniqueItems": true
+              }
+            },
             "reviewers": { "$ref": "#/$defs/reviewers" }
           },
           "additionalProperties": false
@@ -465,7 +512,8 @@
       "required": [
         "id", "source_commit", "populated_ledger_path", "generated_file_manifest_path", "generated_file_manifest_digest",
         "command", "driver_options", "driver_execution", "driver_environment", "repository_root", "gitlink_roots",
-        "inventory_frontend", "dependency_locks", "resolved_urls", "runtime_inventory_path", "runtime_inventory_digest",
+        "inventory_frontend", "dependency_locks", "resolved_urls", "baseline_registry_path", "baseline_registry_digest",
+        "runtime_inventory_path", "runtime_inventory_digest",
         "runtime_inventory_command", "runtime_inventory_execution", "runtime_inventory_resolutions",
         "backend_environments", "ds_root", "deps_root", "empty_roots", "empty_root_proof_path",
         "empty_root_proof_digest", "network_probe_path", "network_probe_digest",
@@ -488,6 +536,8 @@
           "items": { "type": "string", "minLength": 1 }, "uniqueItems": true
         },
         "driver_execution": { "$ref": "#/$defs/execution_record" },
+        "driver_confinement": { "type": "object" },
+        "runtime_probe_result": { "type": "object" },
         "driver_environment": {
           "type": "object", "minProperties": 1,
           "additionalProperties": { "type": "string" }
@@ -527,6 +577,8 @@
           "type": "object",
           "additionalProperties": { "type": "string", "pattern": "^https?://" }
         },
+        "baseline_registry_path": { "type": "string", "minLength": 1 },
+        "baseline_registry_digest": { "$ref": "#/$defs/digest" },
         "runtime_inventory_path": { "type": "string", "minLength": 1 },
         "runtime_inventory_digest": { "$ref": "#/$defs/digest" },
         "runtime_inventory_command": { "type": "string", "minLength": 1 },
@@ -550,6 +602,8 @@
         "ds_root": { "type": "string", "minLength": 1 },
         "deps_root": { "type": "string", "minLength": 1 },
         "empty_roots": { "const": true },
+        "empty_root_observations": { "type": "array" },
+        "dependency_transition_before": { "type": "array" },
         "empty_root_proof_path": { "type": "string", "minLength": 1 },
         "empty_root_proof_digest": { "$ref": "#/$defs/digest" },
         "network_probe_path": { "type": "string", "minLength": 1 },
@@ -613,7 +667,7 @@
         "image_id", "context_digest", "definition_inventory_id", "definition_digest",
         "base_inventory_id", "base_image_digest", "image_digest", "package_digest",
         "context_path", "context_entries", "oci_layout_path", "oci_index_digest",
-        "config_digest", "layer_digests", "diff_ids", "base_payload_entries", "validation_run_id", "backend"
+        "config_digest", "layer_digests", "diff_ids", "base_payload_entries", "build_execution", "image_reference", "oci_archive_path", "validation_run_id", "backend"
       ],
       "properties": {
         "image_id": { "$ref": "#/$defs/id" },
@@ -647,6 +701,9 @@
         "config_digest": { "$ref": "#/$defs/digest" },
         "layer_digests": { "type": "array", "items": { "$ref": "#/$defs/digest" } },
         "diff_ids": { "type": "array", "items": { "$ref": "#/$defs/digest" } },
+        "build_execution": { "type": "object" },
+        "image_reference": { "type": "string", "minLength": 1 },
+        "oci_archive_path": { "type": "string", "minLength": 1 },
         "base_payload_entries": {
           "type": "array",
           "items": {
@@ -686,10 +743,19 @@
       "type": "array", "minItems": 2, "maxItems": 2,
       "items": { "type": "string", "minLength": 1 }, "uniqueItems": true
     },
+    "evidence_reference": {
+      "type": "object",
+      "required": ["path", "digest"],
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "digest": { "$ref": "#/$defs/digest" }
+      },
+      "additionalProperties": false
+    },
     "raw_collection": {
       "type": "object",
       "required": [
-        "collection_id", "dataset_digest", "annotation_digest", "evidence_path",
+        "collection_id", "dataset_digest", "annotation_digest", "evidence_path", "binding_datatype",
         "reference_result_digest", "amd_result_digest", "records"
       ],
       "properties": {
@@ -697,6 +763,7 @@
         "evidence_path": { "type": "string", "minLength": 1 },
         "dataset_digest": { "$ref": "#/$defs/digest" },
         "annotation_digest": { "$ref": "#/$defs/digest" },
+        "binding_datatype": { "type": "string", "minLength": 1 },
         "reference_result_digest": { "$ref": "#/$defs/digest" },
         "amd_result_digest": { "$ref": "#/$defs/digest" },
         "records": {
@@ -835,8 +902,8 @@
         "run_id", "backend", "platform_id", "source_commit", "command", "outcome",
         "expected", "passed", "failed", "unverified", "hardware_config_digest", "device_config_digest",
         "toolchain_digest", "workload_digest", "configuration_digest", "configuration_bytes_digest", "configuration_path", "configuration_files",
-        "configuration_canonicalizer_digest", "configuration_mappings_digest",
-        "input_digests", "backend_input_digests", "evidence_root", "junit_path", "junit_digest", "output_digest",
+        "configuration_canonicalizer_digest", "configuration_mappings_digest", "configuration_include_roots",
+        "input_digests", "backend_input_digests", "backend_input_evidence", "evidence_root", "junit_path", "junit_digest", "output_digest",
         "execution", "performance", "performance_digest", "record_digest"
       ],
       "properties": {
@@ -871,6 +938,10 @@
         },
         "configuration_canonicalizer_digest": { "$ref": "#/$defs/digest" },
         "configuration_mappings_digest": { "$ref": "#/$defs/digest" },
+        "configuration_include_roots": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
         "input_digests": {
           "type": "object", "minProperties": 1,
           "additionalProperties": { "$ref": "#/$defs/digest" }
@@ -878,6 +949,23 @@
         "backend_input_digests": {
           "type": "object",
           "additionalProperties": { "$ref": "#/$defs/digest" }
+        },
+        "backend_input_evidence": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["path", "digest", "configuration_value"],
+            "properties": {
+              "path": { "type": "string", "minLength": 1 },
+              "digest": { "$ref": "#/$defs/digest" },
+              "configuration_value": { "type": "string", "minLength": 1 }
+            },
+            "additionalProperties": false
+          }
+        },
+        "raw_result_manifests": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/evidence_reference" }
         },
         "evidence_root": { "type": "string", "minLength": 1 },
         "junit_path": { "type": "string", "minLength": 1 },
@@ -1428,8 +1516,8 @@
       "type": "object",
       "required": [
         "metric", "scope", "aggregation", "units", "binding_datatype", "comparator",
-        "comparator_version", "reference_run_id", "reference_digest", "sample_count", "threshold",
-        "policy", "policy_threshold", "measured", "nan_inf_policy"
+        "comparator_version", "reference_run_id", "reference_digest", "reference_raw_result_digest", "sample_count", "threshold",
+        "policy", "policy_threshold", "measured", "nan_inf_policy", "coverage"
       ],
       "properties": {
         "metric": { "type": "string", "minLength": 1 },
@@ -1441,6 +1529,8 @@
         "comparator_version": { "type": "string", "minLength": 1 },
         "reference_run_id": { "type": "string", "minLength": 1 },
         "reference_digest": { "$ref": "#/$defs/digest" },
+        "reference_raw_result_digest": { "$ref": "#/$defs/digest" },
+        "coverage": { "type": "object" },
         "sample_count": { "type": "integer", "minimum": 1 },
         "threshold": { "$ref": "#/$defs/threshold" },
         "policy": {
@@ -1458,7 +1548,7 @@
           "type": "object",
           "required": [
             "validation_run_id", "test_id", "value", "sample_count",
-            "scope_values", "classifications", "raw_digest", "result_digest"
+            "scope_values", "classifications", "raw_digest", "result_digest", "raw_result_digest"
           ],
           "properties": {
             "validation_run_id": { "type": "string", "minLength": 1 },
@@ -1479,7 +1569,8 @@
               "additionalProperties": false
             },
             "raw_digest": { "$ref": "#/$defs/digest" },
-            "result_digest": { "$ref": "#/$defs/digest" }
+            "result_digest": { "$ref": "#/$defs/digest" },
+            "raw_result_digest": { "$ref": "#/$defs/digest" }
           },
           "additionalProperties": false
         },
@@ -1567,8 +1658,21 @@
         },
         "pixel_format": { "type": "string", "minLength": 1 },
         "significant_bits": { "type": "integer", "minimum": 1, "maximum": 32 },
+        "container_bits": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "significant_shift": { "type": "integer", "minimum": 0, "maximum": 63 },
+        "packed_format": { "type": "string", "minLength": 1 },
+        "planes": { "type": "object" },
+        "plane_roles": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true },
+        "field_datatypes": {
+          "type": "object",
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        },
         "performance_required": { "type": "boolean", "default": false },
         "two_host_required": { "type": "boolean", "default": false },
+        "two_host_test_ids": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }, "uniqueItems": true
+        },
         "stress_required": { "type": "boolean", "default": false }
       },
       "allOf": [
@@ -1664,6 +1768,14 @@
         "duration_seconds": { "type": "number", "exclusiveMinimum": 0 },
         "command": { "type": "string", "minLength": 1 },
         "execution": { "$ref": "#/$defs/execution_record" },
+        "endpoint_platform_ids": {
+          "type": "array", "minItems": 2, "maxItems": 2,
+          "items": { "$ref": "#/$defs/id" }, "uniqueItems": true
+        },
+        "rdma_interfaces": {
+          "type": "object", "minProperties": 2, "maxProperties": 2,
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        },
         "junit_path": { "type": "string", "minLength": 1 },
         "junit_digest": { "$ref": "#/$defs/digest" }
       },
@@ -1928,8 +2040,8 @@
         "run_id", "kind", "backend", "platform_id", "command", "commit", "host", "gpu", "evidence_root",
         "acceptance_run_id", "source_ids", "install_manifest_id", "manifest_digest",
         "package_digest", "configuration_digest", "configuration_bytes_digest", "configuration_path", "configuration_files",
-        "configuration_canonicalizer_digest", "configuration_mappings_digest", "workload_digests", "hardware_config_digest", "device_config_digest", "toolchain_digest", "artifact_digests",
-        "input_digests", "backend_input_digests", "result_digests", "test_results", "execution"
+        "configuration_canonicalizer_digest", "configuration_mappings_digest", "configuration_include_roots", "workload_digests", "hardware_config_digest", "device_config_digest", "toolchain_digest", "artifact_digests",
+        "input_digests", "backend_input_digests", "backend_input_evidence", "result_digests", "test_results", "execution"
       ],
       "properties": {
         "run_id": { "type": "string", "minLength": 1 },
@@ -1964,6 +2076,10 @@
         },
         "configuration_canonicalizer_digest": { "$ref": "#/$defs/digest" },
         "configuration_mappings_digest": { "$ref": "#/$defs/digest" },
+        "configuration_include_roots": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
         "workload_digests": {
           "type": "object", "minProperties": 1,
           "additionalProperties": { "$ref": "#/$defs/digest" }
@@ -1987,6 +2103,23 @@
           "type": "object",
           "additionalProperties": { "$ref": "#/$defs/digest" }
         },
+        "backend_input_evidence": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["path", "digest", "configuration_value"],
+            "properties": {
+              "path": { "type": "string", "minLength": 1 },
+              "digest": { "$ref": "#/$defs/digest" },
+              "configuration_value": { "type": "string", "minLength": 1 }
+            },
+            "additionalProperties": false
+          }
+        },
+        "raw_result_manifests": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/evidence_reference" }
+        },
         "result_digests": {
           "type": "object", "minProperties": 1,
           "additionalProperties": { "$ref": "#/$defs/digest" }
@@ -2003,6 +2136,16 @@
         "rdma_interfaces": {
           "type": "object", "minProperties": 2, "maxProperties": 2,
           "additionalProperties": { "type": "string", "minLength": 1 }
+        },
+        "oci_runtime": { "type": "object" },
+        "stage_evidence": {
+          "type": "object",
+          "required": ["path", "digest"],
+          "properties": {
+            "path": { "type": "string", "minLength": 1 },
+            "digest": { "$ref": "#/$defs/digest" }
+          },
+          "additionalProperties": false
         },
         "performance": { "$ref": "#/$defs/performance" },
         "stress": { "$ref": "#/$defs/stress" }

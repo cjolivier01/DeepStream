@@ -7,6 +7,7 @@ import configparser
 import hashlib
 import json
 import math
+import posixpath
 import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -28,6 +29,9 @@ _MAPPING_FIELDS = {
     "nvidia_value",
     "execution_only",
     "reviewers",
+    "configuration_root",
+    "backend_input_key",
+    "backend_sidecar_key",
 }
 _INTEGER_RE = re.compile(r"[+-]?[0-9]+\Z")
 _FLOAT_RE = re.compile(
@@ -64,6 +68,7 @@ class _ParsedConfiguration:
     properties: dict[_Location, _Property]
     raw: dict[str, dict[str, str]]
     source_files: dict[str, str]
+    root_path: str
 
 
 @dataclass(frozen=True)
@@ -81,6 +86,9 @@ class _Mapping:
     semantic_value: _Scalar
     execution_only: bool
     bindings: tuple[tuple[str, _Binding], ...]
+    configuration_root: str
+    backend_input_key: str
+    backend_sidecar_key: str
 
     def binding(self, backend: str) -> _Binding | None:
         for candidate, binding in self.bindings:
@@ -174,6 +182,13 @@ def _compile_mappings(mappings: list[dict]) -> tuple[_Mapping, ...]:
         _fail(not unknown, f"{path} has unsupported fields: {sorted(unknown)!r}")
         execution_only = record.get("execution_only", False)
         _fail(isinstance(execution_only, bool), f"{path}.execution_only must be a boolean")
+        configuration_root = _relative_path(record.get("configuration_root", ""), f"{path}.configuration_root")
+        backend_input_key = record.get("backend_input_key", "")
+        _fail(isinstance(backend_input_key, str), f"{path}.backend_input_key must be a string")
+        backend_sidecar_key = record.get("backend_sidecar_key", "")
+        _fail(isinstance(backend_sidecar_key, str), f"{path}.backend_sidecar_key must be a string")
+        if execution_only:
+            _fail(bool(backend_input_key.strip()), f"{path}.backend_input_key is required for execution_only mappings")
         identifier = record.get("id", "")
         _fail(isinstance(identifier, str), f"{path}.id must be a string")
         if execution_only:
@@ -187,7 +202,7 @@ def _compile_mappings(mappings: list[dict]) -> tuple[_Mapping, ...]:
         semantic_group = _mapping_name(record["semantic_group"], f"{path}.semantic_group")
         semantic_key = _mapping_name(record["semantic_key"], f"{path}.semantic_key")
         semantic_value = _mapping_value(record["semantic_value"], f"{path}.semantic_value")
-        semantic_location = (semantic_group, semantic_key)
+        semantic_location = (configuration_root, semantic_group, semantic_key)
         _fail(
             semantic_location not in semantic_locations,
             f"duplicate/overlapping semantic mapping {semantic_group}/{semantic_key}: "
@@ -211,7 +226,7 @@ def _compile_mappings(mappings: list[dict]) -> tuple[_Mapping, ...]:
             key = _mapping_name(record.get(f"{backend}_key", semantic_key), f"{path}.{backend}_key")
             _fail(key != "config-file", f"{label} must not map the structural config-file directive")
             expected = _mapping_value(record.get(f"{backend}_value", semantic_value), f"{path}.{backend}_value")
-            location = (group, key)
+            location = (configuration_root, group, key)
             _fail(
                 location not in locations[backend],
                 f"duplicate/overlapping {backend} mapping {group}/{key}: "
@@ -219,7 +234,7 @@ def _compile_mappings(mappings: list[dict]) -> tuple[_Mapping, ...]:
             )
             locations[backend][location] = label
             bindings.append((backend, _Binding(group, key, expected)))
-        compiled.append(_Mapping(label, semantic_group, semantic_key, semantic_value, execution_only, tuple(bindings)))
+        compiled.append(_Mapping(label, semantic_group, semantic_key, semantic_value, execution_only, tuple(bindings), configuration_root, backend_input_key, backend_sidecar_key))
     return tuple(compiled)
 
 
@@ -233,8 +248,9 @@ def _decode_source(path: str, data: bytes) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _read_configuration(root_path: str, files: dict[str, bytes]) -> _ParsedConfiguration:
+def _read_configuration(root_path: str, files: dict[str, bytes], include_roots: dict[str, str] | None = None) -> _ParsedConfiguration:
     root_path = _relative_path(root_path, "root_path")
+    include_roots = include_roots or {}
     _fail(isinstance(files, dict), "files must be an object mapping paths to bytes")
     for path in files:
         _relative_path(path, "configuration path")
@@ -247,7 +263,7 @@ def _read_configuration(root_path: str, files: dict[str, bytes]) -> _ParsedConfi
     seen = set()
     active = []
 
-    def visit(path: str) -> None:
+    def visit(path: str, parent_group: str | None = None) -> None:
         _fail(path in files, f"unresolved include {path}")
         _fail(path not in seen, f"duplicate inclusion of {path}")
         seen.add(path)
@@ -274,13 +290,16 @@ def _read_configuration(root_path: str, files: dict[str, bytes]) -> _ParsedConfi
         includes = []
         for parsed_group in parser.sections():
             group = parsed_group.strip()
+            if parent_group:
+                group = parent_group if group == "property" else f"{parent_group}/{group}"
             _fail(bool(group), f"empty section name in {path}")
+            section_key = (path, group)
             _fail(
-                group not in sections,
-                f"duplicate section [{group}] in {path}; first defined in {sections.get(group)}",
+                section_key not in sections,
+                f"duplicate section [{group}] in {path}; first defined in {sections.get(section_key)}",
             )
-            sections[group] = path
-            raw[group] = {}
+            sections[section_key] = path
+            raw.setdefault(group, {})
             for parsed_key, parsed_value in parser.items(parsed_group, raw=True):
                 key = parsed_key.strip()
                 value = parsed_value.strip()
@@ -292,23 +311,34 @@ def _read_configuration(root_path: str, files: dict[str, bytes]) -> _ParsedConfi
                 if key == "config-file":
                     includes.append((group, value))
                     continue
+                _fail(location not in properties, f"duplicate effective property [{group}] {key} across the include graph")
                 properties[location] = _Property(value, _typed_value(value, f"{path} [{group}] {key}"), path)
         for group, include_value in includes:
-            parent = PurePosixPath(path).parent
-            include_text = _relative_path(include_value, f"include at {path} [{group}] config-file")
-            include_path = str(parent / include_text) if str(parent) != "." else include_text
+            if include_value.startswith("/"):
+                include_path = None
+                for prefix, target in sorted(include_roots.items(), key=lambda item: len(item[0]), reverse=True):
+                    normalized_prefix = prefix.rstrip("/") + "/"
+                    if include_value == prefix.rstrip("/") or include_value.startswith(normalized_prefix):
+                        suffix = include_value[len(prefix.rstrip("/")):].lstrip("/")
+                        include_path = posixpath.join(target, suffix) if target else suffix
+                        break
+                _fail(include_path is not None, f"unreviewed absolute include {include_value} referenced by {path} [{group}]")
+            else:
+                parent = PurePosixPath(path).parent
+                include_text = _relative_path(include_value, f"include at {path} [{group}] config-file")
+                include_path = str(parent / include_text) if str(parent) != "." else include_text
             include_path = _relative_path(include_path, f"resolved include at {path} [{group}] config-file")
             _fail(include_path in files, f"unresolved include {include_path} referenced by {path} [{group}]")
             if include_path in active:
                 cycle = active[active.index(include_path):] + [include_path]
                 raise ValueError("configuration include cycle: " + " -> ".join(cycle))
             _fail(include_path not in seen, f"duplicate inclusion of {include_path} referenced by {path} [{group}]")
-            visit(include_path)
+            visit(include_path, group)
         active.pop()
 
     visit(root_path)
     ordered_raw = {group: dict(sorted(raw[group].items())) for group in sorted(raw)}
-    return _ParsedConfiguration(properties, ordered_raw, dict(sorted(source_files.items())))
+    return _ParsedConfiguration(properties, ordered_raw, dict(sorted(source_files.items())), root_path)
 
 
 def _absolute_path(value: str) -> bool:
@@ -353,7 +383,10 @@ def _apply_mappings(
 ) -> tuple[dict[str, dict[str, _Scalar]], set[_Location]]:
     semantic = {}
     covered = set()
+    execution_bindings = []
     for mapping in mappings:
+        if mapping.configuration_root != configuration.root_path:
+            continue
         binding = mapping.binding(backend)
         if binding is None:
             continue
@@ -366,6 +399,15 @@ def _apply_mappings(
             f"expected {binding.expected!r}, found {prop.raw!r}",
         )
         covered.add(location)
+        if mapping.backend_input_key:
+            execution_bindings.append({
+                "group": binding.group,
+                "key": binding.key,
+                "value": prop.raw,
+                "source": prop.source,
+                "backend_input_key": mapping.backend_input_key,
+                "backend_sidecar_key": mapping.backend_sidecar_key,
+            })
         if not mapping.execution_only:
             _emit(semantic, mapping.semantic_group, mapping.semantic_key, mapping.semantic_value, mapping.label)
     for group, key in sorted(configuration.properties):
@@ -374,7 +416,7 @@ def _apply_mappings(
             continue
         prop = configuration.properties[location]
         _emit(semantic, group, key, prop.value, f"unmapped property in {prop.source}")
-    return {group: dict(sorted(values.items())) for group, values in sorted(semantic.items())}, covered
+    return {group: dict(sorted(values.items())) for group, values in sorted(semantic.items())}, covered, execution_bindings
 
 
 def _canonical_bytes(semantic: dict[str, dict[str, _Scalar]]) -> bytes:
@@ -387,22 +429,23 @@ def _canonical_bytes(semantic: dict[str, dict[str, _Scalar]]) -> bytes:
     ).encode("utf-8")
 
 
-def _result(configuration: _ParsedConfiguration, semantic: dict[str, dict[str, _Scalar]]) -> dict:
+def _result(configuration: _ParsedConfiguration, semantic: dict[str, dict[str, _Scalar]], execution_bindings: list[dict] | None = None) -> dict:
     canonical_bytes = _canonical_bytes(semantic)
     return {
         "semantic": semantic,
         "canonical_bytes": canonical_bytes,
         "digest": _sha256(canonical_bytes),
         "source_files": configuration.source_files,
+        "execution_bindings": execution_bindings or [],
     }
 
 
-def canonicalize_configuration(root_path: str, files: dict[str, bytes], backend: str, mappings: list[dict]) -> dict:
+def canonicalize_configuration(root_path: str, files: dict[str, bytes], backend: str, mappings: list[dict], include_roots: dict[str, str] | None = None) -> dict:
     _fail(backend in _BACKENDS, "backend must be exactly 'amd' or 'nvidia'")
     compiled = _compile_mappings(mappings)
-    configuration = _read_configuration(root_path, files)
-    semantic, _ = _apply_mappings(configuration, backend, compiled)
-    return _result(configuration, semantic)
+    configuration = _read_configuration(root_path, files, include_roots)
+    semantic, _, execution_bindings = _apply_mappings(configuration, backend, compiled)
+    return _result(configuration, semantic, execution_bindings)
 
 
 def _validate_pair_coverage(
@@ -411,10 +454,13 @@ def _validate_pair_coverage(
     mappings: tuple[_Mapping, ...],
 ) -> None:
     mapped = {backend: set() for backend in _BACKENDS}
-    for mapping in mappings:
-        for backend, binding in mapping.bindings:
-            mapped[backend].add((binding.group, binding.key))
     for backend, own, other in (("amd", amd, nvidia), ("nvidia", nvidia, amd)):
+        for mapping in mappings:
+            if mapping.configuration_root != own.root_path:
+                continue
+            for candidate, binding in mapping.bindings:
+                if candidate == backend:
+                    mapped[backend].add((binding.group, binding.key))
         for group, key in sorted(own.properties):
             location = (group, key)
             if location not in other.properties and location not in mapped[backend]:
@@ -449,15 +495,16 @@ def canonicalize_pair(
     nvidia_root: str,
     nvidia_files: dict[str, bytes],
     mappings: list[dict],
+    include_roots: dict[str, str] | None = None,
 ) -> dict:
     compiled = _compile_mappings(mappings)
-    amd_configuration = _read_configuration(amd_root, amd_files)
-    nvidia_configuration = _read_configuration(nvidia_root, nvidia_files)
+    amd_configuration = _read_configuration(amd_root, amd_files, include_roots)
+    nvidia_configuration = _read_configuration(nvidia_root, nvidia_files, include_roots)
     _validate_pair_coverage(amd_configuration, nvidia_configuration, compiled)
-    amd_semantic, _ = _apply_mappings(amd_configuration, "amd", compiled)
-    nvidia_semantic, _ = _apply_mappings(nvidia_configuration, "nvidia", compiled)
-    amd_result = _result(amd_configuration, amd_semantic)
-    nvidia_result = _result(nvidia_configuration, nvidia_semantic)
+    amd_semantic, _, amd_bindings = _apply_mappings(amd_configuration, "amd", compiled)
+    nvidia_semantic, _, nvidia_bindings = _apply_mappings(nvidia_configuration, "nvidia", compiled)
+    amd_result = _result(amd_configuration, amd_semantic, amd_bindings)
+    nvidia_result = _result(nvidia_configuration, nvidia_semantic, nvidia_bindings)
     if amd_result["canonical_bytes"] != nvidia_result["canonical_bytes"]:
         _raise_semantic_differences(amd_semantic, nvidia_semantic)
     amd_result["raw"] = amd_configuration.raw

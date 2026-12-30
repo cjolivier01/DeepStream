@@ -1,0 +1,1608 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Docker-backed OCI image builds and confined container execution evidence."""
+
+import bz2
+import gzip
+import hashlib
+import json
+import lzma
+import os
+import re
+import shlex
+import stat
+import tarfile
+import time
+import uuid
+from contextlib import nullcontext
+from functools import wraps
+from pathlib import Path, PurePosixPath
+from typing import Any, Iterable, Mapping
+
+from scripts.rocm_binary_evidence import snapshot_tree
+from scripts.rocm_execution import (
+    canonical_digest,
+    execute,
+    file_digest,
+    resolve_executable,
+    validate_execution_record,
+)
+from scripts.rocm_oci_evidence import inspect_oci_layout
+
+__all__ = ["build_image", "run_container", "run_host_driver_confinement"]
+
+_OCI_RUNTIME_SCHEMA_VERSION = 1
+_REFERENCE_ANNOTATION = "org.opencontainers.image.ref.name"
+_SAFE_ENVIRONMENT = (
+    "PATH", "HOME", "XDG_RUNTIME_DIR", "DOCKER_CONFIG", "DOCKER_CONTEXT",
+    "DOCKER_HOST", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "DOCKER_API_VERSION",
+    "BUILDX_CONFIG",
+)
+_OCI_LAYER_MEDIA_TYPES = {
+    prefix + suffix
+    for prefix in (
+        "application/vnd.oci.image.layer.v1.tar",
+        "application/vnd.oci.image.layer.nondistributable.v1.tar",
+    )
+    for suffix in ("", "+gzip", "+bzip2", "+xz", "+zstd")
+}
+
+
+def _slug(value: str) -> str:
+    result = re.sub(r"[^a-z0-9_.-]+", "-", value.lower()).strip("-.")
+    return (result or "execution")[:64]
+
+
+def _unique_execution_id(execution_id: str, suffix: str) -> str:
+    return f"{execution_id}-{suffix}"
+
+
+def _evidence_path(evidence_root: Path, execution_id: str, suffix: str) -> Path:
+    identity = hashlib.sha256(execution_id.encode()).hexdigest()[:24]
+    return evidence_root / f"{identity}.{suffix}.json"
+
+
+def _write_record(path: Path, value: dict[str, Any]) -> dict[str, Any]:
+    payload = dict(value)
+    payload.pop("record_digest", None)
+    payload["record_digest"] = canonical_digest(payload)
+    path.write_text(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n")
+    return payload
+
+
+def _docker_environment(environment: Mapping[str, str] | None) -> dict[str, str]:
+    if environment is not None:
+        return dict(environment)
+    result = {name: os.environ[name] for name in _SAFE_ENVIRONMENT if name in os.environ}
+    result.setdefault("PATH", os.defpath)
+    return result
+
+
+def _invoke(
+    argv: Iterable[str],
+    *,
+    cwd: Path,
+    evidence_root: Path,
+    execution_id: str,
+    acceptance_run_id: str,
+    parent_execution_id: str | None,
+    environment: dict[str, str],
+    source_commit: str | None,
+    source_tree_digest: str | None,
+    require_success: bool = False,
+    **execute_options: Any,
+) -> tuple[dict[str, Any], dict[str, Any], bytes, bytes]:
+    record = execute(
+        list(argv),
+        cwd=cwd,
+        evidence_root=evidence_root,
+        execution_id=execution_id,
+        acceptance_run_id=acceptance_run_id,
+        parent_execution_id=parent_execution_id,
+        environment=environment,
+        source_commit=source_commit,
+        source_tree_digest=source_tree_digest,
+        **execute_options,
+    )
+    evidence = validate_execution_record(
+        record,
+        acceptance_run_id=acceptance_run_id,
+        expected_execution_id=execution_id,
+        parent_execution_id=parent_execution_id,
+        require_success=require_success,
+    )
+    stdout = Path(evidence["terminal"]["stdout_path"]).read_bytes()
+    stderr = Path(evidence["terminal"]["stderr_path"]).read_bytes()
+    return record, evidence, stdout, stderr
+
+
+def _json_output(data: bytes, label: str) -> Any:
+    try:
+        return json.loads(data)
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"invalid JSON from {label}") from error
+
+
+def _runtime_identity(
+    docker: str,
+    *,
+    buildx: bool,
+    cwd: Path,
+    evidence_root: Path,
+    execution_id: str,
+    acceptance_run_id: str,
+    parent_execution_id: str | None,
+    environment: dict[str, str],
+    source_commit: str | None,
+    source_tree_digest: str | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    executions = {}
+    common = {
+        "cwd": cwd,
+        "evidence_root": evidence_root,
+        "acceptance_run_id": acceptance_run_id,
+        "parent_execution_id": parent_execution_id,
+        "environment": environment,
+        "source_commit": source_commit,
+        "source_tree_digest": source_tree_digest,
+        "require_success": True,
+    }
+    version_record, version_evidence, version_output, _ = _invoke(
+        [docker, "version", "--format", "{{json .}}"],
+        execution_id=_unique_execution_id(execution_id, "docker-version"),
+        **common,
+    )
+    executions["version"] = version_record
+    version = _json_output(version_output, "docker version")
+    if not isinstance(version, dict):
+        raise ValueError("docker version did not return an object")
+    info_record, _, info_output, _ = _invoke(
+        [docker, "info", "--format", "{{json .}}"],
+        execution_id=_unique_execution_id(execution_id, "docker-info"),
+        **common,
+    )
+    executions["info"] = info_record
+    info = _json_output(info_output, "docker info")
+    if not isinstance(info, dict):
+        raise ValueError("docker info did not return an object")
+    buildx_version = None
+    if buildx:
+        buildx_record, _, buildx_output, _ = _invoke(
+            [docker, "buildx", "version"],
+            execution_id=_unique_execution_id(execution_id, "buildx-version"),
+            **common,
+        )
+        executions["buildx"] = buildx_record
+        buildx_version = buildx_output.decode("utf-8").strip()
+
+    server = version.get("Server") if isinstance(version.get("Server"), dict) else {}
+    components = {
+        component.get("Name"): component.get("Version")
+        for component in server.get("Components", [])
+        if isinstance(component, dict) and isinstance(component.get("Name"), str)
+    }
+    default_runtime = info.get("DefaultRuntime")
+    runtimes = info.get("Runtimes") if isinstance(info.get("Runtimes"), dict) else {}
+    runtime_details = runtimes.get(default_runtime) if isinstance(runtimes.get(default_runtime), dict) else {}
+    low_level_path = runtime_details.get("path")
+    low_level_resolved = None
+    low_level_digest = None
+    low_level_resolution_error = None
+    if isinstance(low_level_path, str) and low_level_path:
+        try:
+            resolved = resolve_executable(low_level_path, cwd, environment)
+            low_level_resolved = str(resolved)
+            low_level_digest = file_digest(resolved)
+        except (OSError, ValueError) as error:
+            low_level_resolution_error = str(error)
+    invocation = version_evidence["invocation"]
+    client_info = info.get("ClientInfo") if isinstance(info.get("ClientInfo"), dict) else {}
+    plugins = client_info.get("Plugins") if isinstance(client_info.get("Plugins"), list) else []
+    buildx_plugin = next((plugin for plugin in plugins if isinstance(plugin, dict) and plugin.get("Name") == "buildx"), None)
+    buildx_path = buildx_plugin.get("Path") if buildx_plugin else None
+    buildx_digest = file_digest(Path(buildx_path)) if isinstance(buildx_path, str) and buildx_path else None
+    low_level_version = components.get(default_runtime) or components.get("runc")
+    identity = {
+        "runtime_path": invocation["executable_path"],
+        "runtime_digest": invocation["executable_digest"],
+        "runtime_version": version.get("Client", {}).get("Version") if isinstance(version.get("Client"), dict) else None,
+        "docker_cli_path": invocation["executable_path"],
+        "docker_cli_digest": invocation["executable_digest"],
+        "docker_cli_version": version.get("Client", {}).get("Version") if isinstance(version.get("Client"), dict) else None,
+        "docker_client": version.get("Client"),
+        "docker_server": version.get("Server"),
+        "docker_info": info,
+        "buildx_path": buildx_path,
+        "buildx_digest": buildx_digest,
+        "buildx_version": buildx_version or (buildx_plugin.get("Version") if buildx_plugin else None),
+        "container_runtime_path": low_level_resolved,
+        "container_runtime_digest": low_level_digest,
+        "container_runtime_version": low_level_version,
+        "low_level_runtime": {
+            "name": default_runtime,
+            "daemon_path": low_level_path,
+            "daemon_version": components.get(default_runtime) or components.get("runc"),
+            "host_resolved_path": low_level_resolved,
+            "host_resolved_digest": low_level_digest,
+            "host_resolution_error": low_level_resolution_error,
+            "daemon_features": runtime_details.get("status"),
+        },
+    }
+    return identity, executions
+
+
+def _tree_identity(root: Path) -> tuple[str, list[dict[str, Any]]]:
+    snapshot = snapshot_tree(root)
+
+    def metadata(path: Path) -> dict[str, Any]:
+        details = path.lstat()
+        return {
+            "mode": stat.S_IMODE(details.st_mode),
+            "uid": details.st_uid,
+            "gid": details.st_gid,
+            "size": details.st_size,
+            "mtime_ns": details.st_mtime_ns,
+        }
+
+    entries = []
+    for entry in snapshot["entries"]:
+        path = root.joinpath(*entry["path"].split("/"))
+        entries.append({**entry, **metadata(path)})
+    identity = {"root": metadata(root), "entries": entries}
+    return canonical_digest(identity), entries
+
+
+def _require_new_output(path: Path, label: str) -> Path:
+    path = path.resolve(strict=False)
+    if path.exists() or path.is_symlink():
+        raise ValueError(f"{label} must not already exist: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _archive_member_name(name: str) -> str | None:
+    if "\0" in name or "\\" in name:
+        raise ValueError(f"unsafe OCI archive member {name!r}")
+    parsed = PurePosixPath(name)
+    if parsed.is_absolute() or any(part == ".." for part in parsed.parts):
+        raise ValueError(f"escaping OCI archive member {name!r}")
+    parts = [part for part in parsed.parts if part not in {"", "."}]
+    return "/".join(parts) or None
+
+
+def _extract_oci_archive(archive_path: Path, layout_path: Path) -> None:
+    layout_path.mkdir()
+    files: set[str] = set()
+    directories: set[str] = set()
+    try:
+        with tarfile.open(archive_path, mode="r:*") as archive:
+            for member in archive:
+                name = _archive_member_name(member.name)
+                if name is None:
+                    if not member.isdir():
+                        raise ValueError("OCI archive has a non-directory root member")
+                    continue
+                if name in files or name in directories:
+                    raise ValueError(f"duplicate OCI archive member {name}")
+                parent = PurePosixPath(name).parent
+                ancestors = [parent, *list(parent.parents)]
+                for ancestor in ancestors:
+                    relative = ancestor.as_posix()
+                    if relative in {"", "."}:
+                        continue
+                    if relative in files:
+                        raise ValueError(f"file used as an OCI archive directory {relative}")
+                    destination = layout_path.joinpath(*PurePosixPath(relative).parts)
+                    destination.mkdir(exist_ok=True)
+                    directories.add(relative)
+                destination = layout_path.joinpath(*PurePosixPath(name).parts)
+                if member.isdir():
+                    destination.mkdir()
+                    directories.add(name)
+                    continue
+                if not member.isfile():
+                    raise ValueError(f"non-regular OCI archive member {name}")
+                source = archive.extractfile(member)
+                if source is None:
+                    raise ValueError(f"cannot read OCI archive member {name}")
+                with source, destination.open("xb") as output:
+                    remaining = member.size
+                    while remaining:
+                        chunk = source.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            raise ValueError(f"truncated OCI archive member {name}")
+                        output.write(chunk)
+                        remaining -= len(chunk)
+                    if source.read(1):
+                        raise ValueError(f"oversized OCI archive member {name}")
+                destination.chmod(member.mode & 0o777)
+                files.add(name)
+    except Exception:
+        for path in sorted(layout_path.rglob("*"), key=lambda item: len(item.parts), reverse=True):
+            if path.is_file():
+                path.unlink()
+            elif path.is_dir():
+                path.rmdir()
+        layout_path.rmdir()
+        raise
+
+
+def _image_reference_annotations(inspection: dict[str, Any]) -> list[str]:
+    references = []
+    index = inspection["index"]
+    if isinstance(index.get("annotations"), dict) and _REFERENCE_ANNOTATION in index["annotations"]:
+        references.append(index["annotations"][_REFERENCE_ANNOTATION])
+    for manifest in index["manifests"]:
+        annotations = manifest.get("annotations", {})
+        if _REFERENCE_ANNOTATION in annotations:
+            references.append(annotations[_REFERENCE_ANNOTATION])
+    return sorted(set(references))
+
+
+def build_image(
+    *,
+    context_path: Path,
+    definition_path: Path,
+    output_archive: Path,
+    output_layout: Path,
+    evidence_root: Path,
+    execution_id: str,
+    acceptance_run_id: str,
+    parent_execution_id: str | None = None,
+    environment: Mapping[str, str] | None = None,
+    docker: str = "docker",
+    builder: str | None = None,
+    image_reference: str | None = None,
+    build_args: Mapping[str, str] | None = None,
+    target: str | None = None,
+    platform: str | None = None,
+    cwd: Path | None = None,
+    source_commit: str | None = None,
+    source_tree_digest: str | None = None,
+) -> dict[str, Any]:
+    """Build a physical OCI archive/layout without pulls or build networking."""
+    context = Path(context_path).resolve(strict=True)
+    definition = Path(definition_path).resolve(strict=True)
+    if not context.is_dir() or not definition.is_file():
+        raise ValueError("context_path must be a directory and definition_path a regular file")
+    evidence_root = Path(evidence_root).resolve(strict=False)
+    evidence_root.mkdir(parents=True, exist_ok=True)
+    archive = _require_new_output(Path(output_archive), "output_archive")
+    layout = _require_new_output(Path(output_layout), "output_layout")
+    cwd = Path(cwd).resolve(strict=True) if cwd is not None else context
+    environment_map = _docker_environment(environment)
+    image_reference = image_reference or f"deepstream-rocm-evidence:{_slug(execution_id)}-{uuid.uuid4().hex}"
+    context_digest, context_entries = _tree_identity(context)
+    definition_digest = file_digest(definition)
+    runtime_identity, runtime_executions = _runtime_identity(
+        docker,
+        buildx=True,
+        cwd=cwd,
+        evidence_root=evidence_root,
+        execution_id=execution_id,
+        acceptance_run_id=acceptance_run_id,
+        parent_execution_id=parent_execution_id,
+        environment=environment_map,
+        source_commit=source_commit,
+        source_tree_digest=source_tree_digest,
+    )
+    argv = [
+        docker, "buildx", "build", "--network=none", "--pull=false",
+        "--output", f"type=oci,dest={archive}", "--tag", image_reference,
+        "--file", str(definition), "--provenance=false", "--progress=plain",
+    ]
+    if builder is not None:
+        argv.extend(["--builder", builder])
+    for key, value in sorted((build_args or {}).items()):
+        if not key or not isinstance(value, str):
+            raise ValueError("build args require nonempty names and string values")
+        argv.extend(["--build-arg", f"{key}={value}"])
+    if target is not None:
+        argv.extend(["--target", target])
+    if platform is not None:
+        argv.extend(["--platform", platform])
+    argv.append(str(context))
+    build_execution, _, _, build_stderr = _invoke(
+        argv,
+        cwd=cwd,
+        evidence_root=evidence_root,
+        execution_id=execution_id,
+        acceptance_run_id=acceptance_run_id,
+        parent_execution_id=parent_execution_id,
+        environment=environment_map,
+        source_commit=source_commit,
+        source_tree_digest=source_tree_digest,
+        runtime_identity=runtime_identity,
+        require_success=False,
+    )
+    if build_execution["exit_code"] != 0:
+        raise RuntimeError(
+            f"OCI build {execution_id} failed with exit {build_execution['exit_code']}; "
+            f"stderr is bound by {build_execution['terminal_path']}: {build_stderr.decode('utf-8', errors='replace')[-4000:]}"
+        )
+    if _tree_identity(context)[0] != context_digest or file_digest(definition) != definition_digest:
+        raise ValueError("OCI build context or definition changed during the build")
+    archive_digest = file_digest(archive)
+    _extract_oci_archive(archive, layout)
+    inspection = inspect_oci_layout(layout)
+    layout_digest, _ = _tree_identity(layout)
+    references = _image_reference_annotations(inspection)
+    if references and image_reference not in references:
+        raise ValueError(f"OCI output reference annotations do not include {image_reference}")
+
+    inspection_document = _write_record(
+        _evidence_path(evidence_root, execution_id, "oci-inspection"),
+        {
+            "schema_version": _OCI_RUNTIME_SCHEMA_VERSION,
+            "record_type": "oci_layout_inspection",
+            "execution_id": execution_id,
+            "acceptance_run_id": acceptance_run_id,
+            "image_reference": image_reference,
+            "inspection": inspection,
+        },
+    )
+    inspection_path = _evidence_path(evidence_root, execution_id, "oci-inspection")
+    result = {
+        "schema_version": _OCI_RUNTIME_SCHEMA_VERSION,
+        "record_type": "oci_image_build",
+        "execution_id": execution_id,
+        "acceptance_run_id": acceptance_run_id,
+        "parent_execution_id": parent_execution_id,
+        "source_commit": source_commit,
+        "source_tree_digest": source_tree_digest,
+        "execution": build_execution,
+        "runtime_executions": runtime_executions,
+        "runtime_identity": runtime_identity,
+        "builder": builder,
+        "image_reference": image_reference,
+        "image_reference_annotations": references,
+        "context_path": str(context),
+        "context_digest": context_digest,
+        "context_entries": context_entries,
+        "definition_path": str(definition),
+        "definition_digest": definition_digest,
+        "oci_archive_path": str(archive),
+        "oci_archive_digest": archive_digest,
+        "oci_layout_path": str(layout),
+        "oci_layout_digest": layout_digest,
+        "oci_index_digest": inspection["index_digest"],
+        "image_manifest_digest": inspection["manifest_digest"],
+        "image_config_digest": inspection["config_digest"],
+        "layer_digests": inspection["layer_digests"],
+        "diff_ids": inspection["diff_ids"],
+        "oci_inspection_path": str(inspection_path),
+        "oci_inspection_digest": file_digest(inspection_path),
+        "oci_inspection_record_digest": inspection_document["record_digest"],
+        "record_path": str(_evidence_path(evidence_root, execution_id, "oci-build")),
+    }
+    return _write_record(Path(result["record_path"]), result)
+
+
+def _container_path(value: str, label: str) -> str:
+    path = PurePosixPath(value)
+    if value.startswith("//") or not path.is_absolute() or value != path.as_posix() or any(part in {"", ".", ".."} for part in path.parts):
+        raise ValueError(f"{label} must be a canonical absolute container path: {value!r}")
+    if "," in value or "\0" in value:
+        raise ValueError(f"{label} contains an unsupported delimiter")
+    return value
+
+
+def _normalize_mounts(
+    mounts: Iterable[Mapping[str, Any]] | None,
+    *,
+    force_read_only: bool = False,
+) -> list[dict[str, Any]]:
+    result = []
+    targets = set()
+    for mount in mounts or []:
+        unknown = set(mount) - {"source", "target", "read_only"}
+        if unknown:
+            raise ValueError(f"unknown bind mount fields: {sorted(unknown)}")
+        source = Path(str(mount["source"])).resolve(strict=True)
+        target = _container_path(str(mount["target"]), "bind mount target")
+        read_only = mount.get("read_only", True)
+        if not isinstance(read_only, bool):
+            raise ValueError("bind mount read_only must be boolean")
+        if force_read_only and not read_only:
+            raise ValueError("host-driver bind mounts must be read-only")
+        if target == "/" or target in targets:
+            raise ValueError(f"duplicate or root bind mount target {target}")
+        if "," in str(source):
+            raise ValueError(f"bind mount source contains an unsupported delimiter: {source}")
+        targets.add(target)
+        if source.is_file():
+            source_type = "file"
+            source_digest = file_digest(source)
+        elif source.is_dir():
+            source_type = "directory"
+            source_digest = _tree_identity(source)[0]
+        else:
+            raise ValueError(f"bind mount source must be a regular file or directory: {source}")
+        result.append({
+            "source": str(source),
+            "target": target,
+            "read_only": read_only,
+            "source_type": source_type,
+            "source_digest": source_digest,
+        })
+    return result
+
+
+def _assert_mounts_unchanged(mounts: Iterable[Mapping[str, Any]]) -> None:
+    for mount in mounts:
+        source = Path(str(mount["source"]))
+        current = file_digest(source) if mount["source_type"] == "file" else _tree_identity(source)[0]
+        if current != mount["source_digest"]:
+            raise ValueError(f"bind mount source changed during container execution: {source}")
+
+
+def _rocm_devices(requested: bool) -> list[dict[str, Any]]:
+    if not requested:
+        return []
+    result = []
+    for name in ("/dev/kfd", "/dev/dri"):
+        path = Path(name)
+        metadata = path.stat()
+        source_type = "character-device" if stat.S_ISCHR(metadata.st_mode) else "directory" if stat.S_ISDIR(metadata.st_mode) else "other"
+        if source_type == "other":
+            raise ValueError(f"unsupported ROCm device path type: {name}")
+        entry = {"source": name, "target": name, "source_type": source_type}
+        if source_type == "character-device":
+            entry["major"] = os.major(metadata.st_rdev)
+            entry["minor"] = os.minor(metadata.st_rdev)
+        result.append(entry)
+    return result
+
+
+def _image_environment(config: Mapping[str, Any]) -> dict[str, str]:
+    result = {}
+    for item in config.get("Env") or []:
+        if not isinstance(item, str) or "=" not in item:
+            raise ValueError(f"invalid image environment entry {item!r}")
+        key, value = item.split("=", 1)
+        result[key] = value
+    return result
+
+
+def _string_list(value: Any, label: str) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise ValueError(f"{label} must be an array of strings")
+    return list(value)
+
+
+def _namespace_snapshot(inspection: dict[str, Any]) -> dict[str, Any]:
+    host = inspection.get("HostConfig") or {}
+    state = inspection.get("State") or {}
+    result = {
+        "network_mode": host.get("NetworkMode"),
+        "pid_mode": host.get("PidMode"),
+        "ipc_mode": host.get("IpcMode"),
+        "uts_mode": host.get("UTSMode"),
+        "userns_mode": host.get("UsernsMode"),
+        "cgroupns_mode": host.get("CgroupnsMode"),
+        "runtime": host.get("Runtime"),
+        "readonly_rootfs": host.get("ReadonlyRootfs"),
+        "cap_drop": host.get("CapDrop"),
+        "security_opt": host.get("SecurityOpt"),
+        "pid": state.get("Pid"),
+        "proc_namespaces": None,
+    }
+    pid = state.get("Pid")
+    if isinstance(pid, int) and pid > 0:
+        namespaces = {}
+        errors = {}
+        namespace_root = Path(f"/proc/{pid}/ns")
+        for name in ("cgroup", "ipc", "mnt", "net", "pid", "pid_for_children", "time", "time_for_children", "user", "uts"):
+            try:
+                namespaces[name] = os.readlink(namespace_root / name)
+            except OSError as error:
+                errors[name] = str(error)
+        result["proc_namespaces"] = namespaces or None
+        if errors:
+            result["proc_namespace_errors"] = errors
+    return result
+
+
+def _verify_inspected_confinement(inspection: dict[str, Any]) -> None:
+    host = inspection.get("HostConfig") or {}
+    if host.get("NetworkMode") != "none" or host.get("ReadonlyRootfs") is not True:
+        raise ValueError("inspected container does not have network=none and a read-only rootfs")
+    if "ALL" not in (host.get("CapDrop") or []):
+        raise ValueError("inspected container did not drop all capabilities")
+    security_options = host.get("SecurityOpt") or []
+    if not any(str(option).startswith("no-new-privileges") for option in security_options):
+        raise ValueError("inspected container lacks no-new-privileges")
+
+
+def _inspect_container_on_spawn(
+    process: Any,
+    *,
+    docker: str,
+    cidfile: Path,
+    evidence_root: Path,
+    execution_id: str,
+    acceptance_run_id: str,
+    environment: dict[str, str],
+    source_commit: str | None,
+    source_tree_digest: str | None,
+    timeout_seconds: float,
+    observed: dict[str, Any],
+) -> None:
+    deadline = time.monotonic() + timeout_seconds
+    container_id = None
+    while time.monotonic() <= deadline:
+        try:
+            container_id = cidfile.read_text().strip() or None
+        except FileNotFoundError:
+            container_id = None
+        if container_id:
+            break
+        if process is not None and process.poll() is not None and time.monotonic() + 0.05 >= deadline:
+            break
+        time.sleep(0.01)
+    if not container_id:
+        observed["discovery_error"] = "docker run did not publish a container ID before its inspection deadline"
+        return
+    observed["container_id"] = container_id
+    try:
+        record, _, output, _ = _invoke(
+            [docker, "container", "inspect", container_id],
+            cwd=evidence_root,
+            evidence_root=evidence_root,
+            execution_id=_unique_execution_id(execution_id, "container-inspect"),
+            acceptance_run_id=acceptance_run_id,
+            parent_execution_id=execution_id,
+            environment=environment,
+            source_commit=source_commit,
+            source_tree_digest=source_tree_digest,
+            require_success=False,
+        )
+        observed["execution"] = record
+        if record["exit_code"] != 0:
+            observed["inspect_error"] = f"docker container inspect exited {record['exit_code']}"
+            return
+        values = _json_output(output, "docker container inspect")
+        if not isinstance(values, list) or len(values) != 1 or not isinstance(values[0], dict):
+            raise ValueError("docker container inspect did not return exactly one object")
+        inspection = values[0]
+        observed["inspection"] = inspection
+        observed["namespaces"] = _namespace_snapshot(inspection)
+        _verify_inspected_confinement(inspection)
+        observed["confinement_verified"] = True
+    except Exception as error:
+        observed["inspect_error"] = f"{type(error).__name__}: {error}"
+
+
+def _manifest_from_image_inspection(inspection: Mapping[str, Any]) -> str | None:
+    descriptor = inspection.get("Descriptor")
+    manifest_media_types = {
+        "application/vnd.oci.image.manifest.v1+json",
+        "application/vnd.docker.distribution.manifest.v2+json",
+    }
+    if (
+        isinstance(descriptor, dict)
+        and descriptor.get("mediaType") in manifest_media_types
+        and isinstance(descriptor.get("digest"), str)
+    ):
+        return descriptor["digest"]
+    return None
+
+
+def _load_oci_descriptors(layout: Path, expected_manifest_digest: str | None) -> dict[str, Any]:
+    def read_json(path: Path, label: str) -> tuple[dict[str, Any], bytes]:
+        if not path.is_file() or path.stat().st_size > 64 * 1024 * 1024:
+            raise ValueError(f"missing or oversized {label}")
+        data = path.read_bytes()
+        value = _json_output(data, label)
+        if not isinstance(value, dict):
+            raise ValueError(f"{label} must be an object")
+        return value, data
+
+    def blob(descriptor: Any, label: str) -> tuple[Path, dict[str, Any]]:
+        if not isinstance(descriptor, dict):
+            raise ValueError(f"{label} must be a descriptor object")
+        digest = descriptor.get("digest")
+        size = descriptor.get("size")
+        if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise ValueError(f"{label} has an invalid sha256 digest")
+        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+            raise ValueError(f"{label} has an invalid size")
+        path = layout / "blobs" / "sha256" / digest.removeprefix("sha256:")
+        if not path.is_file() or path.stat().st_size != size or file_digest(path) != digest:
+            raise ValueError(f"{label} physical blob identity mismatch")
+        return path, descriptor
+
+    layout_document, _ = read_json(layout / "oci-layout", "oci-layout")
+    if layout_document.get("imageLayoutVersion") != "1.0.0":
+        raise ValueError("unsupported OCI layout version")
+    index, _ = read_json(layout / "index.json", "OCI index")
+    if index.get("schemaVersion") != 2 or index.get("mediaType") != "application/vnd.oci.image.index.v1+json":
+        raise ValueError("unsupported OCI index")
+    candidates = []
+    for value in index.get("manifests") or []:
+        if not isinstance(value, dict) or value.get("mediaType") != "application/vnd.oci.image.manifest.v1+json":
+            continue
+        platform = value.get("platform") or {}
+        if expected_manifest_digest is not None:
+            if value.get("digest") == expected_manifest_digest:
+                candidates.append(value)
+        elif platform.get("os") == "linux" and platform.get("architecture") == "amd64":
+            candidates.append(value)
+    if len(candidates) != 1:
+        raise ValueError(f"expected exactly one selected linux/amd64 OCI manifest, found {len(candidates)}")
+    manifest_path, manifest_descriptor = blob(candidates[0], "OCI manifest")
+    manifest, _ = read_json(manifest_path, "OCI manifest")
+    if manifest.get("schemaVersion") != 2 or manifest.get("mediaType") != "application/vnd.oci.image.manifest.v1+json":
+        raise ValueError("unsupported selected OCI manifest")
+    config_descriptor = manifest.get("config")
+    if not isinstance(config_descriptor, dict) or config_descriptor.get("mediaType") != "application/vnd.oci.image.config.v1+json":
+        raise ValueError("unsupported OCI config descriptor")
+    config_path, config_descriptor = blob(config_descriptor, "OCI config")
+    config, _ = read_json(config_path, "OCI config")
+    if config.get("os") != "linux" or config.get("architecture") != "amd64":
+        raise ValueError("selected OCI config is not linux/amd64")
+    rootfs = config.get("rootfs") or {}
+    diff_ids = rootfs.get("diff_ids")
+    layer_descriptors = []
+    for index_value, descriptor in enumerate(manifest.get("layers") or []):
+        if not isinstance(descriptor, dict) or descriptor.get("mediaType") not in _OCI_LAYER_MEDIA_TYPES:
+            raise ValueError(f"invalid OCI layer descriptor {index_value}")
+        _, descriptor = blob(descriptor, f"OCI layer {index_value}")
+        layer_descriptors.append(descriptor)
+    if not isinstance(diff_ids, list) or len(diff_ids) != len(layer_descriptors):
+        raise ValueError("OCI config diff IDs do not cover the selected layers")
+    for diff_id in diff_ids:
+        if not isinstance(diff_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", diff_id):
+            raise ValueError("invalid OCI diff ID")
+    return {
+        "index": index,
+        "index_digest": file_digest(layout / "index.json"),
+        "manifest_descriptor": manifest_descriptor,
+        "manifest": manifest,
+        "manifest_digest": manifest_descriptor["digest"],
+        "config_descriptor": config_descriptor,
+        "config": config,
+        "config_digest": config_descriptor["digest"],
+        "layer_descriptors": layer_descriptors,
+        "diff_ids": diff_ids,
+    }
+
+
+def _docker_archive_from_oci(
+    archive: Path,
+    image: str,
+    *,
+    evidence_root: Path,
+    execution_id: str,
+    acceptance_run_id: str,
+    expected_manifest_digest: str | None,
+    expected_config_digest: str | None,
+) -> dict[str, Any]:
+    identity = hashlib.sha256(execution_id.encode()).hexdigest()[:24]
+    layout = _require_new_output(evidence_root / f"{identity}.oci-load-layout", "OCI load layout")
+    _extract_oci_archive(archive, layout)
+    inspection = _load_oci_descriptors(layout, expected_manifest_digest)
+    if expected_config_digest is not None and inspection["config_digest"] != expected_config_digest:
+        raise ValueError("OCI load config digest does not match the selected run identity")
+    references = _image_reference_annotations(inspection)
+    if references and image not in references:
+        raise ValueError(f"OCI archive does not annotate the selected image reference {image}")
+    work = _require_new_output(evidence_root / f"{identity}.docker-load-input", "Docker load input directory")
+    work.mkdir()
+    config_hex = inspection["config_digest"].removeprefix("sha256:")
+    config_name = f"{config_hex}.json"
+    config_source = layout / "blobs" / "sha256" / config_hex
+    config_destination = work / config_name
+    config_destination.write_bytes(config_source.read_bytes())
+    if file_digest(config_destination) != inspection["config_digest"]:
+        raise ValueError("OCI config changed while creating the Docker load archive")
+    layer_names = []
+    layer_evidence = []
+    for index, descriptor in enumerate(inspection["layer_descriptors"]):
+        layer_hex = descriptor["digest"].removeprefix("sha256:")
+        source = layout / "blobs" / "sha256" / layer_hex
+        layer_name = f"{index}-{layer_hex}.tar"
+        destination = work / layer_name
+        media_type = descriptor["mediaType"]
+        compression = "gzip" if media_type.endswith("+gzip") else "bzip2" if media_type.endswith("+bzip2") else "xz" if media_type.endswith("+xz") else "zstd" if media_type.endswith("+zstd") else "none"
+        if compression == "zstd":
+            raise ValueError("zstd OCI layers cannot be adapted by the Python standard library")
+        uncompressed = hashlib.sha256()
+        with source.open("rb") as raw:
+            if compression == "none":
+                context = nullcontext(raw)
+            elif compression == "gzip":
+                context = gzip.GzipFile(fileobj=raw, mode="rb")
+            elif compression == "bzip2":
+                context = bz2.BZ2File(raw, mode="rb")
+            else:
+                context = lzma.LZMAFile(raw, mode="rb")
+            with context as stream, destination.open("xb") as output:
+                while True:
+                    chunk = stream.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    uncompressed.update(chunk)
+                    output.write(chunk)
+        diff_id = "sha256:" + uncompressed.hexdigest()
+        if diff_id != inspection["diff_ids"][index]:
+            raise ValueError(f"OCI layer {index} diff ID changed during Docker archive adaptation")
+        physical_diff_id = file_digest(destination)
+        if physical_diff_id != diff_id:
+            raise ValueError(f"Docker layer {index} differs from the verified OCI diff ID")
+        layer_names.append(layer_name)
+        layer_evidence.append({
+            "index": index,
+            "source_digest": descriptor["digest"],
+            "media_type": media_type,
+            "diff_id": diff_id,
+            "docker_layer_path": str(destination),
+            "docker_layer_digest": physical_diff_id,
+        })
+    manifest = [{
+        "Config": config_name,
+        "RepoTags": [image],
+        "Layers": layer_names,
+    }]
+    (work / "manifest.json").write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+    docker_archive = _require_new_output(evidence_root / f"{identity}.docker-load.tar", "Docker load archive")
+    with tarfile.open(docker_archive, "w") as output:
+        for path in sorted(work.iterdir(), key=lambda item: item.name):
+            output.add(path, arcname=path.name, recursive=False)
+    inspection_path = evidence_root / f"{identity}.oci-load-inspection.json"
+    _write_record(inspection_path, {
+        "schema_version": _OCI_RUNTIME_SCHEMA_VERSION,
+        "record_type": "oci_load_inspection",
+        "execution_id": execution_id,
+        "acceptance_run_id": acceptance_run_id,
+        "inspection": inspection,
+    })
+    return {
+        "oci_layout_path": str(layout),
+        "oci_inspection_path": str(inspection_path),
+        "oci_inspection_digest": file_digest(inspection_path),
+        "docker_archive_path": str(docker_archive),
+        "docker_archive_digest": file_digest(docker_archive),
+        "image_manifest_digest": inspection["manifest_digest"],
+        "image_config_digest": inspection["config_digest"],
+        "layers": layer_evidence,
+    }
+
+
+def _run_container(
+    *,
+    image: str,
+    evidence_root: Path,
+    execution_id: str,
+    acceptance_run_id: str,
+    command: Iterable[str] | None = None,
+    entrypoint: str | None = None,
+    container_environment: Mapping[str, str] | None = None,
+    working_dir: str | None = None,
+    user: str | None = None,
+    mounts: Iterable[Mapping[str, Any]] | None = None,
+    rocm_devices: bool = False,
+    image_manifest_digest: str | None = None,
+    image_config_digest: str | None = None,
+    image_archive: Path | None = None,
+    parent_execution_id: str | None = None,
+    environment: Mapping[str, str] | None = None,
+    docker: str = "docker",
+    cwd: Path | None = None,
+    source_commit: str | None = None,
+    source_tree_digest: str | None = None,
+    inspect_timeout_seconds: float = 10.0,
+    require_success: bool = False,
+) -> dict[str, Any]:
+    """Run one confined container and retain host and in-container evidence separately."""
+    evidence_root = Path(evidence_root).resolve(strict=False)
+    evidence_root.mkdir(parents=True, exist_ok=True)
+    cwd = Path(cwd).resolve(strict=True) if cwd is not None else evidence_root
+    environment_map = _docker_environment(environment)
+    normalized_mounts = _normalize_mounts(mounts)
+    devices = _rocm_devices(rocm_devices)
+    command_arguments = None if command is None else [str(argument) for argument in command]
+    if command_arguments is not None and any("\0" in argument for argument in command_arguments):
+        raise ValueError("container command arguments must contain no NUL")
+    runtime_identity, runtime_executions = _runtime_identity(
+        docker,
+        buildx=False,
+        cwd=cwd,
+        evidence_root=evidence_root,
+        execution_id=execution_id,
+        acceptance_run_id=acceptance_run_id,
+        parent_execution_id=parent_execution_id,
+        environment=environment_map,
+        source_commit=source_commit,
+        source_tree_digest=source_tree_digest,
+    )
+    load_execution = None
+    native_oci_load_execution = None
+    load_conversion = None
+    archive_identity = None
+    if image_archive is not None:
+        resolved_archive = Path(image_archive).resolve(strict=True)
+        archive_identity = {"path": str(resolved_archive), "digest": file_digest(resolved_archive)}
+        load_execution, _, _, load_stderr = _invoke(
+            [docker, "load", "--input", str(resolved_archive)],
+            cwd=cwd,
+            evidence_root=evidence_root,
+            execution_id=_unique_execution_id(execution_id, "image-load"),
+            acceptance_run_id=acceptance_run_id,
+            parent_execution_id=parent_execution_id,
+            environment=environment_map,
+            source_commit=source_commit,
+            source_tree_digest=source_tree_digest,
+            require_success=False,
+        )
+        if load_execution["exit_code"] != 0 and b"does not contain a manifest.json" in load_stderr:
+            native_oci_load_execution = load_execution
+            load_conversion = _docker_archive_from_oci(
+                resolved_archive,
+                image,
+                evidence_root=evidence_root,
+                execution_id=execution_id,
+                acceptance_run_id=acceptance_run_id,
+                expected_manifest_digest=image_manifest_digest,
+                expected_config_digest=image_config_digest,
+            )
+            image_manifest_digest = image_manifest_digest or load_conversion["image_manifest_digest"]
+            image_config_digest = image_config_digest or load_conversion["image_config_digest"]
+            load_execution, _, _, load_stderr = _invoke(
+                [docker, "load", "--input", load_conversion["docker_archive_path"]],
+                cwd=cwd,
+                evidence_root=evidence_root,
+                execution_id=_unique_execution_id(execution_id, "docker-image-load"),
+                acceptance_run_id=acceptance_run_id,
+                parent_execution_id=parent_execution_id,
+                environment=environment_map,
+                source_commit=source_commit,
+                source_tree_digest=source_tree_digest,
+                require_success=False,
+            )
+        if load_execution["exit_code"] != 0:
+            raise RuntimeError(f"docker image load failed: {load_stderr.decode('utf-8', errors='replace')[-4000:]}")
+        if file_digest(resolved_archive) != archive_identity["digest"]:
+            raise ValueError("OCI image archive changed during docker image load")
+    image_execution, _, image_output, image_stderr = _invoke(
+        [docker, "image", "inspect", image],
+        cwd=cwd,
+        evidence_root=evidence_root,
+        execution_id=_unique_execution_id(execution_id, "image-inspect"),
+        acceptance_run_id=acceptance_run_id,
+        parent_execution_id=parent_execution_id,
+        environment=environment_map,
+        source_commit=source_commit,
+        source_tree_digest=source_tree_digest,
+        require_success=False,
+    )
+    if image_execution["exit_code"] != 0:
+        raise RuntimeError(f"selected image cannot be inspected: {image_stderr.decode('utf-8', errors='replace')[-4000:]}")
+    image_values = _json_output(image_output, "docker image inspect")
+    if not isinstance(image_values, list) or len(image_values) != 1 or not isinstance(image_values[0], dict):
+        raise ValueError("docker image inspect did not select exactly one image")
+    image_inspection = image_values[0]
+    local_config_digest = image_inspection.get("Id")
+    if not isinstance(local_config_digest, str) or not local_config_digest.startswith("sha256:"):
+        raise ValueError("selected image lacks a local config digest")
+    if image_config_digest is not None and image_config_digest != local_config_digest:
+        raise ValueError(f"selected image config digest mismatch: {image_config_digest} != {local_config_digest}")
+    image_config_digest = image_config_digest or local_config_digest
+    local_manifest_digest = _manifest_from_image_inspection(image_inspection)
+    if image_manifest_digest is None:
+        image_manifest_digest = local_manifest_digest
+    if image_manifest_digest is None:
+        raise ValueError("image_manifest_digest is required when docker image inspect has no manifest-typed descriptor")
+    if local_manifest_digest is not None and local_manifest_digest != image_manifest_digest:
+        raise ValueError(f"selected image manifest digest mismatch: {image_manifest_digest} != {local_manifest_digest}")
+
+    image_config = image_inspection.get("Config") or {}
+    effective_environment = _image_environment(image_config)
+    for key, value in (container_environment or {}).items():
+        if not isinstance(key, str) or not key or "=" in key or "\0" in key or not isinstance(value, str) or "\0" in value:
+            raise ValueError("invalid container environment entry")
+        effective_environment[key] = value
+    image_entrypoint = _string_list(image_config.get("Entrypoint"), "image Entrypoint")
+    image_cmd = _string_list(image_config.get("Cmd"), "image Cmd")
+    if entrypoint is not None and (not isinstance(entrypoint, str) or "\0" in entrypoint):
+        raise ValueError("container entrypoint override must be a string without NUL")
+    effective_entrypoint = image_entrypoint if entrypoint is None else ([entrypoint] if entrypoint else [])
+    effective_command = [*effective_entrypoint, *(image_cmd if command_arguments is None else command_arguments)]
+    if not effective_command:
+        raise ValueError("selected image and command provide no in-container executable")
+    effective_working_dir = working_dir or image_config.get("WorkingDir") or "/"
+    effective_working_dir = _container_path(effective_working_dir, "container working directory")
+    effective_user = user if user is not None else image_config.get("User") or ""
+    if not isinstance(effective_user, str) or "\0" in effective_user:
+        raise ValueError("invalid container user")
+
+    container_name = f"rocm-evidence-{_slug(execution_id)}-{uuid.uuid4().hex[:16]}"
+    cidfile = evidence_root / f"{hashlib.sha256(execution_id.encode()).hexdigest()[:24]}.cid"
+    if cidfile.exists():
+        cidfile.unlink()
+    argv = [
+        docker, "run", "--network=none", "--read-only",
+        "--cap-drop=ALL", "--security-opt=no-new-privileges",
+        "--name", container_name, "--cidfile", str(cidfile),
+    ]
+    if entrypoint is not None:
+        argv.extend(["--entrypoint", entrypoint])
+    for mount in normalized_mounts:
+        option = f"type=bind,source={mount['source']},target={mount['target']}"
+        if mount["read_only"]:
+            option += ",readonly"
+        argv.extend(["--mount", option])
+    for device in devices:
+        argv.extend(["--device", f"{device['source']}:{device['target']}"])
+    for key, value in sorted(effective_environment.items()):
+        argv.extend(["--env", f"{key}={value}"])
+    if working_dir is not None or image_config.get("WorkingDir"):
+        argv.extend(["--workdir", effective_working_dir])
+    if user is not None or image_config.get("User"):
+        argv.extend(["--user", effective_user])
+    argv.append(local_config_digest)
+    if command_arguments is not None:
+        argv.extend(command_arguments)
+
+    observed: dict[str, Any] = {"confinement_verified": False}
+
+    def observe(process: Any) -> None:
+        _inspect_container_on_spawn(
+            process,
+            docker=docker,
+            cidfile=cidfile,
+            evidence_root=evidence_root,
+            execution_id=execution_id,
+            acceptance_run_id=acceptance_run_id,
+            environment=environment_map,
+            source_commit=source_commit,
+            source_tree_digest=source_tree_digest,
+            timeout_seconds=inspect_timeout_seconds,
+            observed=observed,
+        )
+
+    launch_execution, launch_evidence, stdout, stderr = _invoke(
+        argv,
+        cwd=cwd,
+        evidence_root=evidence_root,
+        execution_id=execution_id,
+        acceptance_run_id=acceptance_run_id,
+        parent_execution_id=parent_execution_id,
+        environment=environment_map,
+        source_commit=source_commit,
+        source_tree_digest=source_tree_digest,
+        execution_backend="oci",
+        image_manifest_digest=image_manifest_digest,
+        image_config_digest=image_config_digest,
+        container_command=effective_command,
+        container_environment=effective_environment,
+        container_working_dir=effective_working_dir,
+        container_user=effective_user,
+        runtime_identity=runtime_identity,
+        mounts=normalized_mounts,
+        devices=devices,
+        on_spawn=observe,
+        require_success=False,
+    )
+    if not observed.get("container_id"):
+        try:
+            completed_container_id = cidfile.read_text().strip() or None
+        except FileNotFoundError:
+            completed_container_id = None
+        if completed_container_id:
+            observed.pop("discovery_error", None)
+            _inspect_container_on_spawn(
+                None,
+                docker=docker,
+                cidfile=cidfile,
+                evidence_root=evidence_root,
+                execution_id=execution_id,
+                acceptance_run_id=acceptance_run_id,
+                environment=environment_map,
+                source_commit=source_commit,
+                source_tree_digest=source_tree_digest,
+                timeout_seconds=inspect_timeout_seconds,
+                observed=observed,
+            )
+    _assert_mounts_unchanged(normalized_mounts)
+    inspection = observed.get("inspection")
+    if inspection is not None and not observed["confinement_verified"]:
+        raise ValueError(f"inspected container failed confinement verification: {observed.get('inspect_error')}")
+    actual_command = effective_command
+    actual_environment = effective_environment
+    actual_working_dir = effective_working_dir
+    actual_user = effective_user
+    actual_mounts: Any = normalized_mounts
+    actual_devices: Any = devices
+    if inspection is not None:
+        inspected_config = inspection.get("Config") or {}
+        inspected_path = inspection.get("Path")
+        inspected_args = inspection.get("Args") or []
+        if isinstance(inspected_path, str) and isinstance(inspected_args, list):
+            actual_command = [inspected_path, *inspected_args]
+            if actual_command != effective_command:
+                raise ValueError(f"inspected container command differs from the selected image/command: {actual_command} != {effective_command}")
+        actual_environment = _image_environment(inspected_config)
+        actual_working_dir = inspected_config.get("WorkingDir") or "/"
+        actual_user = inspected_config.get("User") or ""
+        actual_mounts = inspection.get("Mounts") or []
+        actual_devices = (inspection.get("HostConfig") or {}).get("Devices") or []
+        actual_by_target = {
+            mount.get("Destination"): mount
+            for mount in actual_mounts
+            if isinstance(mount, dict) and isinstance(mount.get("Destination"), str)
+        }
+        for requested in normalized_mounts:
+            actual = actual_by_target.get(requested["target"])
+            if actual is None or actual.get("RW") != (not requested["read_only"]):
+                raise ValueError(f"inspected bind mount does not preserve requested read-only state: {requested['target']}")
+
+    inspection_path = None
+    inspection_digest = None
+    if inspection is not None:
+        inspection_path = _evidence_path(evidence_root, execution_id, "container-inspection")
+        _write_record(inspection_path, {
+            "schema_version": _OCI_RUNTIME_SCHEMA_VERSION,
+            "record_type": "oci_container_inspection",
+            "execution_id": execution_id,
+            "acceptance_run_id": acceptance_run_id,
+            "container_id": observed.get("container_id"),
+            "inspection": inspection,
+            "namespace_evidence": observed.get("namespaces"),
+        })
+        inspection_digest = file_digest(inspection_path)
+    terminal = launch_evidence["terminal"]
+    container_id = observed.get("container_id")
+    if not container_id:
+        try:
+            container_id = cidfile.read_text().strip() or None
+        except FileNotFoundError:
+            container_id = None
+    container_exit = launch_execution["exit_code"] if container_id else None
+    result = {
+        "schema_version": _OCI_RUNTIME_SCHEMA_VERSION,
+        "record_type": "oci_container_run",
+        "execution_id": execution_id,
+        "acceptance_run_id": acceptance_run_id,
+        "parent_execution_id": parent_execution_id,
+        "source_commit": source_commit,
+        "source_tree_digest": source_tree_digest,
+        "execution": launch_execution,
+        "runtime_executions": runtime_executions,
+        "image_load_execution": load_execution,
+        "native_oci_load_execution": native_oci_load_execution,
+        "docker_load_conversion": load_conversion,
+        "image_archive": archive_identity,
+        "image_inspect_execution": image_execution,
+        "container_inspect_execution": observed.get("execution"),
+        "runtime_identity": runtime_identity,
+        "image_reference": image,
+        "image_repository_digests": image_inspection.get("RepoDigests") or [],
+        "resolved_image_id": local_config_digest,
+        "image_manifest_digest": image_manifest_digest,
+        "image_config_digest": image_config_digest,
+        "image_inspection": image_inspection,
+        "container_name": container_name,
+        "container_id": container_id,
+        "cidfile_path": str(cidfile),
+        "host_argv": terminal["argv"],
+        "host_command": terminal["command"],
+        "container_command": shlex.join(actual_command),
+        "container_argv": actual_command,
+        "entrypoint_override": entrypoint,
+        "container_environment": dict(sorted(actual_environment.items())),
+        "container_working_dir": actual_working_dir,
+        "container_user": actual_user,
+        "requested_mounts": normalized_mounts,
+        "actual_mounts": actual_mounts,
+        "devices": devices,
+        "actual_devices": actual_devices,
+        "namespace_evidence": observed.get("namespaces"),
+        "confinement_verified": observed["confinement_verified"],
+        "observation_error": observed.get("discovery_error") or observed.get("inspect_error") or terminal.get("observer_error"),
+        "container_inspection_path": str(inspection_path) if inspection_path else None,
+        "container_inspection_digest": inspection_digest,
+        "docker_run_exit_code": launch_execution["exit_code"],
+        "container_exit_code": container_exit,
+        "exit_code": container_exit if container_exit is not None else launch_execution["exit_code"],
+        "in_container_output": {
+            "stdout_path": terminal["stdout_path"],
+            "stdout_digest": terminal["stdout_digest"],
+            "stdout_bytes": len(stdout),
+            "stderr_path": terminal["stderr_path"],
+            "stderr_digest": terminal["stderr_digest"],
+            "stderr_bytes": len(stderr),
+        },
+        "measured_interval": {
+            "started_wall_ns": terminal["started_wall_ns"],
+            "ended_wall_ns": terminal["ended_wall_ns"],
+            "wall_duration_ns": terminal["wall_duration_ns"],
+            "started_monotonic_ns": terminal["started_monotonic_ns"],
+            "ended_monotonic_ns": terminal["ended_monotonic_ns"],
+            "monotonic_duration_ns": terminal["monotonic_duration_ns"],
+        },
+        "record_path": str(_evidence_path(evidence_root, execution_id, "oci-run")),
+    }
+    result = _write_record(Path(result["record_path"]), result)
+    if require_success and result["exit_code"] != 0:
+        raise RuntimeError(f"container {execution_id} exited {result['exit_code']}; evidence is {result['record_path']}")
+    return result
+
+
+@wraps(_run_container)
+def run_container(**kwargs: Any) -> dict[str, Any]:
+    result = None
+    execution_id = kwargs["execution_id"]
+    evidence_root = Path(kwargs["evidence_root"])
+    identity = hashlib.sha256(execution_id.encode()).hexdigest()[:24]
+    cidfile = evidence_root / f"{identity}.cid"
+    try:
+        result = _run_container(**kwargs)
+    finally:
+        container_id = None
+        try:
+            container_id = cidfile.read_text().strip() or None
+        except FileNotFoundError:
+            pass
+        if container_id:
+            try:
+                cleanup, _, _, _ = _invoke(
+                    [kwargs.get("docker", "docker"), "rm", "--force", container_id],
+                    cwd=Path(kwargs["cwd"]).resolve(strict=True) if kwargs.get("cwd") is not None else evidence_root,
+                    evidence_root=evidence_root,
+                    execution_id=_unique_execution_id(execution_id, "container-remove"),
+                    acceptance_run_id=kwargs["acceptance_run_id"],
+                    parent_execution_id=execution_id,
+                    environment=_docker_environment(kwargs.get("environment")),
+                    source_commit=kwargs.get("source_commit"),
+                    source_tree_digest=kwargs.get("source_tree_digest"),
+                    require_success=result is not None,
+                )
+                if result is not None:
+                    result["cleanup_execution"] = cleanup
+                    _write_record(Path(result["record_path"]), result)
+            except Exception:
+                if result is not None:
+                    raise
+    return result
+
+
+def _probe_events(run: dict[str, Any], expected_kind: str) -> list[dict[str, Any]]:
+    events = []
+    for stream_name in ("stdout", "stderr"):
+        output = run["in_container_output"]
+        path = Path(output[f"{stream_name}_path"])
+        for line_number, line in enumerate(path.read_bytes().splitlines(), 1):
+            if b'"rocm_confinement_event"' not in line:
+                continue
+            try:
+                event = json.loads(line)
+            except (UnicodeError, json.JSONDecodeError) as error:
+                raise ValueError(f"malformed JSON event in {path}:{line_number}") from error
+            if not isinstance(event, dict):
+                raise ValueError(f"non-object confinement event in {path}:{line_number}")
+            if event.get("rocm_confinement_event") != 1 or event.get("kind") != expected_kind:
+                raise ValueError(f"unexpected confinement event in {path}:{line_number}")
+            events.append({
+                "event": event,
+                "source_path": str(path),
+                "source_digest": output[f"{stream_name}_digest"],
+                "stream": stream_name,
+                "line": line_number,
+            })
+    return events
+
+
+def _denial_observed(run: dict[str, Any], events: list[dict[str, Any]], *, manager: str | None = None) -> bool:
+    if run["container_exit_code"] is None or run["container_exit_code"] == 0 or not events:
+        return False
+    for bound in events:
+        event = bound["event"]
+        if event.get("result") != "denied" or not isinstance(event.get("operation"), str) or not event["operation"]:
+            return False
+        if event.get("observed_exit") != run["container_exit_code"] or isinstance(event.get("observed_exit"), bool):
+            return False
+        if manager is not None and event.get("manager") != manager:
+            return False
+    return True
+
+
+def run_host_driver_confinement(
+    *,
+    image: str,
+    driver_command: Iterable[str],
+    network_probe_command: Iterable[str],
+    package_manager_probes: Mapping[str, Iterable[str]],
+    sealed_dependencies: Iterable[Mapping[str, Any]],
+    allowlisted_tools: Iterable[Mapping[str, Any]],
+    evidence_root: Path,
+    execution_id: str,
+    acceptance_run_id: str,
+    image_manifest_digest: str | None = None,
+    image_config_digest: str | None = None,
+    image_archive: Path | None = None,
+    container_environment: Mapping[str, str] | None = None,
+    working_dir: str | None = None,
+    user: str | None = None,
+    entrypoint: str | None = "",
+    rocm_devices: bool = False,
+    parent_execution_id: str | None = None,
+    environment: Mapping[str, str] | None = None,
+    docker: str = "docker",
+    cwd: Path | None = None,
+    source_commit: str | None = None,
+    source_tree_digest: str | None = None,
+) -> dict[str, Any]:
+    """Run a host driver and derive denial only from observed in-container probe events."""
+    sealed_dependencies = list(sealed_dependencies)
+    allowlisted_tools = list(allowlisted_tools)
+    sealed_mounts = _normalize_mounts(sealed_dependencies, force_read_only=True)
+    tool_mounts = _normalize_mounts(allowlisted_tools, force_read_only=True)
+    mounts = [*sealed_dependencies, *allowlisted_tools]
+    common = {
+        "image": image,
+        "evidence_root": Path(evidence_root),
+        "acceptance_run_id": acceptance_run_id,
+        "image_manifest_digest": image_manifest_digest,
+        "image_config_digest": image_config_digest,
+        "container_environment": container_environment,
+        "working_dir": working_dir,
+        "user": user,
+        "entrypoint": entrypoint,
+        "rocm_devices": rocm_devices,
+        "environment": environment,
+        "docker": docker,
+        "cwd": cwd,
+        "source_commit": source_commit,
+        "source_tree_digest": source_tree_digest,
+    }
+    driver = run_container(
+        **common,
+        execution_id=execution_id,
+        command=driver_command,
+        mounts=mounts,
+        image_archive=image_archive,
+        parent_execution_id=parent_execution_id,
+    )
+    network_probe = run_container(
+        **common,
+        execution_id=_unique_execution_id(execution_id, "network-probe"),
+        command=network_probe_command,
+        mounts=mounts,
+        parent_execution_id=execution_id,
+    )
+    network_events = _probe_events(network_probe, "network")
+    network_denied = _denial_observed(network_probe, network_events)
+    package_results = []
+    for manager, probe_command in sorted(package_manager_probes.items()):
+        if not isinstance(manager, str) or not manager:
+            raise ValueError("package manager probe names must be nonempty strings")
+        manager_identity = hashlib.sha256(manager.encode()).hexdigest()[:8]
+        probe = run_container(
+            **common,
+            execution_id=_unique_execution_id(execution_id, f"package-{_slug(manager)}-{manager_identity}"),
+            command=probe_command,
+            mounts=mounts,
+            parent_execution_id=execution_id,
+        )
+        events = _probe_events(probe, "package_manager")
+        package_results.append({
+            "manager": manager,
+            "run": probe,
+            "events": events,
+            "denied": _denial_observed(probe, events, manager=manager),
+        })
+    result = {
+        "schema_version": _OCI_RUNTIME_SCHEMA_VERSION,
+        "record_type": "host_driver_confinement",
+        "execution_id": execution_id,
+        "acceptance_run_id": acceptance_run_id,
+        "parent_execution_id": parent_execution_id,
+        "driver": driver,
+        "sealed_dependency_mounts": sealed_mounts,
+        "allowlisted_tool_mounts": tool_mounts,
+        "network_probe": network_probe,
+        "network_events": network_events,
+        "network_denied": network_denied,
+        "network_disabled": network_denied,
+        "package_manager_probes": package_results,
+        "package_managers_denied": bool(package_results) and all(probe["denied"] for probe in package_results),
+        "package_managers_disabled": bool(package_results) and all(probe["denied"] for probe in package_results),
+        "record_path": str(_evidence_path(Path(evidence_root), execution_id, "host-driver-confinement")),
+    }
+    _assert_mounts_unchanged([*sealed_mounts, *tool_mounts])
+    return _write_record(Path(result["record_path"]), result)
+
+
+def build_image_classic(
+    *,
+    context_path: Path,
+    definition_path: Path,
+    output_archive: Path,
+    output_layout: Path,
+    evidence_root: Path,
+    execution_id: str,
+    acceptance_run_id: str,
+    parent_execution_id: str | None = None,
+    environment: Mapping[str, str] | None = None,
+    docker: str = "docker",
+    image_reference: str | None = None,
+    image_id: str | None = None,
+    platform: str | None = None,
+    cwd: Path | None = None,
+    source_commit: str | None = None,
+    source_tree_digest: str | None = None,
+) -> dict[str, Any]:
+    context = Path(context_path).resolve(strict=True)
+    definition = Path(definition_path).resolve(strict=True)
+    if not context.is_dir() or not definition.is_file():
+        raise ValueError("context_path must be a directory and definition_path a regular file")
+    evidence_root = Path(evidence_root).resolve(strict=False)
+    evidence_root.mkdir(parents=True, exist_ok=True)
+    archive = _require_new_output(Path(output_archive), "output_archive")
+    layout = _require_new_output(Path(output_layout), "output_layout")
+    layout.mkdir()
+    cwd = Path(cwd).resolve(strict=True) if cwd is not None else context
+    environment_map = _docker_environment(environment)
+    image_reference = image_reference or f"deepstream-rocm-evidence:{_slug(execution_id)}-{uuid.uuid4().hex}"
+    image_id = image_id or image_reference
+    context_digest, context_entries = _tree_identity(context)
+    definition_digest = file_digest(definition)
+    runtime_identity, runtime_executions = _runtime_identity(
+        docker,
+        buildx=False,
+        cwd=cwd,
+        evidence_root=evidence_root,
+        execution_id=execution_id,
+        acceptance_run_id=acceptance_run_id,
+        parent_execution_id=parent_execution_id,
+        environment=environment_map,
+        source_commit=source_commit,
+        source_tree_digest=source_tree_digest,
+    )
+    argv = [docker, "build", "--network=none", "--pull=false", "--file", str(definition), "--tag", image_reference]
+    if platform is not None:
+        argv.extend(["--platform", platform])
+    argv.append(str(context))
+    build_execution, _, _, build_stderr = _invoke(
+        argv,
+        cwd=cwd,
+        evidence_root=evidence_root,
+        execution_id=execution_id,
+        acceptance_run_id=acceptance_run_id,
+        parent_execution_id=parent_execution_id,
+        environment=environment_map,
+        source_commit=source_commit,
+        source_tree_digest=source_tree_digest,
+        runtime_identity=runtime_identity,
+        require_success=False,
+    )
+    if build_execution["exit_code"] != 0:
+        raise RuntimeError(f"classic Docker build failed: {build_stderr.decode('utf-8', errors='replace')[-4000:]}")
+    if _tree_identity(context)[0] != context_digest or file_digest(definition) != definition_digest:
+        raise ValueError("OCI build context or definition changed during the build")
+    save_execution, _, _, save_stderr = _invoke(
+        [docker, "save", "--output", str(archive), image_reference],
+        cwd=cwd,
+        evidence_root=evidence_root,
+        execution_id=f"{execution_id}-save",
+        acceptance_run_id=acceptance_run_id,
+        parent_execution_id=execution_id,
+        environment=environment_map,
+        source_commit=source_commit,
+        source_tree_digest=source_tree_digest,
+        runtime_identity=runtime_identity,
+        require_success=False,
+    )
+    if save_execution["exit_code"] != 0:
+        raise RuntimeError(f"classic Docker save failed: {save_stderr.decode('utf-8', errors='replace')[-4000:]}")
+    with tarfile.open(archive, "r:*") as docker_archive:
+        manifest_document = json.loads(docker_archive.extractfile("manifest.json").read())
+        if not isinstance(manifest_document, list) or len(manifest_document) != 1:
+            raise ValueError("classic Docker archive must contain one image")
+        entry = manifest_document[0]
+        config_name = entry["Config"]
+        config_bytes = docker_archive.extractfile(config_name).read()
+        config = json.loads(config_bytes)
+        if config.get("architecture") != "amd64" or config.get("os") != "linux":
+            raise ValueError("classic Docker image is not linux/amd64")
+        layer_descriptors = []
+        layer_digests = []
+        blobs = layout / "blobs" / "sha256"
+        blobs.mkdir(parents=True)
+        for layer_name in entry["Layers"]:
+            layer_bytes = docker_archive.extractfile(layer_name).read()
+            layer_digest = "sha256:" + hashlib.sha256(layer_bytes).hexdigest()
+            (blobs / layer_digest.removeprefix("sha256:")).write_bytes(layer_bytes)
+            layer_descriptors.append({
+                "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                "digest": layer_digest,
+                "size": len(layer_bytes),
+            })
+            layer_digests.append(layer_digest)
+        config_digest = "sha256:" + hashlib.sha256(config_bytes).hexdigest()
+        (blobs / config_digest.removeprefix("sha256:")).write_bytes(config_bytes)
+        diff_ids = config.get("rootfs", {}).get("diff_ids")
+        if diff_ids != layer_digests:
+            raise ValueError("classic Docker config diff IDs do not match physical layers")
+        manifest = {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": config_digest,
+                "size": len(config_bytes),
+            },
+            "layers": layer_descriptors,
+        }
+        manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+        manifest_digest = "sha256:" + hashlib.sha256(manifest_bytes).hexdigest()
+        (blobs / manifest_digest.removeprefix("sha256:")).write_bytes(manifest_bytes)
+        index = {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [{
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": manifest_digest,
+                "size": len(manifest_bytes),
+                "platform": {"os": "linux", "architecture": "amd64"},
+                "annotations": {"org.deepstream.image.id": image_id},
+            }],
+        }
+        index_bytes = json.dumps(index, sort_keys=True, separators=(",", ":")).encode()
+        (layout / "index.json").write_bytes(index_bytes)
+        (layout / "oci-layout").write_text('{"imageLayoutVersion":"1.0.0"}')
+    archive_digest = file_digest(archive)
+    inspection = inspect_oci_layout(layout, image_id, manifest_digest)
+    layout_digest, _ = _tree_identity(layout)
+    inspection_path = _evidence_path(evidence_root, execution_id, "oci-inspection")
+    inspection_document = _write_record(
+        inspection_path,
+        {
+            "schema_version": _OCI_RUNTIME_SCHEMA_VERSION,
+            "record_type": "oci_layout_inspection",
+            "execution_id": execution_id,
+            "acceptance_run_id": acceptance_run_id,
+            "image_reference": image_reference,
+            "inspection": inspection,
+        },
+    )
+    runtime_executions["save"] = save_execution
+    result = {
+        "schema_version": _OCI_RUNTIME_SCHEMA_VERSION,
+        "record_type": "oci_image_build",
+        "execution_id": execution_id,
+        "acceptance_run_id": acceptance_run_id,
+        "parent_execution_id": parent_execution_id,
+        "source_commit": source_commit,
+        "source_tree_digest": source_tree_digest,
+        "execution": build_execution,
+        "runtime_executions": runtime_executions,
+        "runtime_identity": runtime_identity,
+        "builder": "docker",
+        "image_reference": image_reference,
+        "image_reference_annotations": [image_reference],
+        "context_path": str(context),
+        "context_digest": context_digest,
+        "context_entries": context_entries,
+        "definition_path": str(definition),
+        "definition_digest": definition_digest,
+        "oci_archive_path": str(archive),
+        "oci_archive_digest": archive_digest,
+        "oci_layout_path": str(layout),
+        "oci_layout_digest": layout_digest,
+        "oci_index_digest": inspection["index_digest"],
+        "image_manifest_digest": manifest_digest,
+        "image_config_digest": config_digest,
+        "layer_digests": layer_digests,
+        "diff_ids": inspection["diff_ids"],
+        "oci_inspection_path": str(inspection_path),
+        "oci_inspection_digest": file_digest(inspection_path),
+        "oci_inspection_record_digest": inspection_document["record_digest"],
+        "record_path": str(_evidence_path(evidence_root, execution_id, "oci-build")),
+    }
+    return _write_record(Path(result["record_path"]), result)

@@ -28,6 +28,58 @@ _THIN_AR_MAGIC = b"!<thin>\n"
 _MAINTAINER_SCRIPTS = {"preinst", "postinst", "prerm", "postrm"}
 _FIELD_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*\Z")
 _SHA256_B64 = re.compile(r"[A-Za-z0-9_-]{43}\Z")
+_OBJECT_TYPES = {0: "ET_NONE", 1: "ET_REL", 2: "ET_EXEC", 3: "ET_DYN", 4: "ET_CORE"}
+_DYNAMIC_TAG_NAMES = {
+    1: "DT_NEEDED",
+    2: "DT_PLTRELSZ",
+    3: "DT_PLTGOT",
+    4: "DT_HASH",
+    5: "DT_STRTAB",
+    6: "DT_SYMTAB",
+    7: "DT_RELA",
+    8: "DT_RELASZ",
+    9: "DT_RELAENT",
+    10: "DT_STRSZ",
+    11: "DT_SYMENT",
+    12: "DT_INIT",
+    13: "DT_FINI",
+    14: "DT_SONAME",
+    15: "DT_RPATH",
+    16: "DT_SYMBOLIC",
+    17: "DT_REL",
+    18: "DT_RELSZ",
+    19: "DT_RELENT",
+    20: "DT_PLTREL",
+    21: "DT_DEBUG",
+    22: "DT_TEXTREL",
+    23: "DT_JMPREL",
+    24: "DT_BIND_NOW",
+    25: "DT_INIT_ARRAY",
+    26: "DT_FINI_ARRAY",
+    27: "DT_INIT_ARRAYSZ",
+    28: "DT_FINI_ARRAYSZ",
+    29: "DT_RUNPATH",
+    30: "DT_FLAGS",
+    32: "DT_PREINIT_ARRAY",
+    33: "DT_PREINIT_ARRAYSZ",
+    34: "DT_RELRSZ",
+    35: "DT_RELR",
+    36: "DT_RELRENT",
+    0x6FFFFEF5: "DT_GNU_HASH",
+    0x6FFFFEFB: "DT_DEPAUDIT",
+    0x6FFFFEFC: "DT_AUDIT",
+    0x6FFFFFF0: "DT_VERSYM",
+    0x6FFFFFF9: "DT_RELACOUNT",
+    0x6FFFFFFA: "DT_RELCOUNT",
+    0x6FFFFFFB: "DT_FLAGS_1",
+    0x6FFFFFFC: "DT_VERDEF",
+    0x6FFFFFFD: "DT_VERDEFNUM",
+    0x6FFFFFFE: "DT_VERNEED",
+    0x6FFFFFFF: "DT_VERNEEDNUM",
+    0x7FFFFFFD: "DT_AUXILIARY",
+    0x7FFFFFFF: "DT_FILTER",
+}
+_DYNAMIC_STRING_TAGS = {1, 14, 15, 29, 0x6FFFFEFB, 0x6FFFFEFC, 0x7FFFFFFD, 0x7FFFFFFF}
 
 
 def _fail(condition: bool, message: str) -> None:
@@ -100,8 +152,16 @@ def _canonical_path(path: str, label: str) -> str:
 
 
 def _archive_member_path(path: str, directory: bool, label: str) -> str:
+    _fail(isinstance(path, str), f"nonstring archive path for {label}")
+    while path.startswith("./"):
+        path = path[2:]
     if directory and path.endswith("/") and not path.endswith("//"):
         path = path[:-1]
+    if path == "." and directory:
+        return ""
+    if not path:
+        _fail(directory, f"non-directory archive root in {label}")
+        return ""
     return _canonical_path(path, label)
 
 
@@ -170,24 +230,97 @@ def _validate_entries(entries: list[dict[str, Any]], label: str) -> dict[str, di
                 continue
             break
         _fail(entry["type"] != "hardlink" or terminal == "file", f"hardlink does not end in a file in {label}: {entry['path']}")
+        if entry["type"] == "hardlink":
+            target_entry = by_path.get(pending)
+            _fail(target_entry is not None and target_entry["type"] == "file", f"hardlink content target is not a physical file in {label}: {entry['path']}")
+            entry["digest"] = target_entry["digest"]
+            entry["size"] = target_entry["size"]
     return by_path
 
 
-def _read_path_bounded(path: Path, limit: int, label: str) -> bytes:
-    try:
-        size = path.stat().st_size
-        _fail(0 <= size <= limit, f"{label} is too large for bounded in-memory inspection: {size} bytes")
+def _stat_signature(metadata: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    return (
+        metadata.st_dev,
+        metadata.st_ino,
+        metadata.st_mode,
+        metadata.st_size,
+        metadata.st_mtime_ns,
+        metadata.st_ctime_ns,
+    )
+
+
+class _StableFile:
+    def __init__(self, path: Path, label: str) -> None:
+        self.path = Path(path)
+        self.label = label
+        self.stream: BinaryIO
+        self.signature: tuple[int, int, int, int, int, int]
+        self.digest: str
+        self.size: int
+
+    def __enter__(self) -> "_StableFile":
+        descriptor = None
+        try:
+            path_metadata = os.lstat(self.path)
+            _fail(stat.S_ISREG(path_metadata.st_mode), f"{self.label} is not a physical regular file: {self.path}")
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            descriptor = os.open(self.path, flags)
+            opened = os.fstat(descriptor)
+            _fail(stat.S_ISREG(opened.st_mode), f"{self.label} changed type while opening: {self.path}")
+            _fail(_stat_signature(opened) == _stat_signature(path_metadata), f"{self.label} changed identity or metadata while opening: {self.path}")
+            self.stream = os.fdopen(descriptor, "rb", closefd=True)
+            descriptor = None
+            self.signature = _stat_signature(opened)
+            self.size = opened.st_size
+            self.digest = _hash_stream(self.stream, self.label, self.size)
+            self.stream.seek(0)
+            return self
+        except OSError as error:
+            if descriptor is None and hasattr(self, "stream"):
+                self.stream.close()
+            raise ValueError(f"cannot open {self.label} {self.path}: {error}") from error
+        except BaseException:
+            if descriptor is None and hasattr(self, "stream"):
+                self.stream.close()
+            raise
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+
+    def read_bytes(self, limit: int) -> bytes:
+        _fail(0 <= self.size <= limit, f"{self.label} is too large for bounded in-memory inspection: {self.size} bytes")
         result = bytearray()
-        with path.open("rb") as stream:
+        try:
+            self.stream.seek(0)
             while True:
-                chunk = stream.read(min(_READ_CHUNK, limit + 1 - len(result)))
+                chunk = self.stream.read(min(_READ_CHUNK, limit + 1 - len(result)))
                 if not chunk:
                     break
                 result.extend(chunk)
-                _fail(len(result) <= limit, f"{label} exceeds the {limit}-byte inspection limit")
-        return bytes(result)
-    except OSError as error:
-        raise ValueError(f"cannot read {label}: {error}") from error
+                _fail(len(result) <= limit, f"{self.label} exceeds the {limit}-byte inspection limit")
+        except OSError as error:
+            raise ValueError(f"cannot read {self.label}: {error}") from error
+        data = bytes(result)
+        _fail(len(data) == self.size and _digest_bytes(data) == self.digest, f"{self.label} changed while taking its immutable snapshot: {self.path}")
+        return data
+
+    def verify(self) -> None:
+        try:
+            opened = os.fstat(self.stream.fileno())
+            current_path = os.lstat(self.path)
+            _fail(stat.S_ISREG(current_path.st_mode), f"{self.label} changed type during inspection: {self.path}")
+            _fail(_stat_signature(opened) == self.signature, f"{self.label} opened-file identity or metadata changed during inspection: {self.path}")
+            _fail(_stat_signature(current_path) == self.signature, f"{self.label} path identity or metadata changed during inspection: {self.path}")
+            self.stream.seek(0)
+            digest = _hash_stream(self.stream, self.label, self.size)
+            _fail(digest == self.digest, f"{self.label} digest changed during inspection: {self.path}")
+            _fail(_stat_signature(os.fstat(self.stream.fileno())) == self.signature, f"{self.label} opened-file identity or metadata changed during final recheck: {self.path}")
+            _fail(_stat_signature(os.lstat(self.path)) == self.signature, f"{self.label} path identity or metadata changed during final recheck: {self.path}")
+        except OSError as error:
+            raise ValueError(f"cannot recheck {self.label} {self.path}: {error}") from error
+
+    def __exit__(self, exception_type: Any, exception: Any, traceback: Any) -> None:
+        self.stream.close()
 
 
 def _read_zip_bytes(archive: zipfile.ZipFile, info: zipfile.ZipInfo, limit: int, label: str) -> bytes:
@@ -363,8 +496,6 @@ class _ELFImage:
             tag, value = self.dynamic_struct.unpack_from(data, offset)
             if tag == 0:
                 terminated = True
-                trailing = data[offset + size:]
-                _fail(all(byte == 0 for byte in trailing), f"nonzero data after DT_NULL in {self.label}:{origin}")
                 break
             tags.append((tag, value))
         _fail(terminated, f"unterminated dynamic table in {self.label}:{origin}")
@@ -378,7 +509,7 @@ class _ELFImage:
 
     def consume_dynamic(self, tags: list[tuple[int, int]], strings: bytes, result: dict[str, Any]) -> None:
         for tag, value in tags:
-            if tag not in {1, 14, 15, 29}:
+            if tag not in _DYNAMIC_STRING_TAGS:
                 continue
             text = _cstring(strings, value, f"dynamic string table in {self.label}")
             if tag == 1:
@@ -386,10 +517,17 @@ class _ELFImage:
             elif tag == 14:
                 _fail(result["soname"] in {None, text}, f"conflicting SONAME values in {self.label}")
                 result["soname"] = text
-            else:
+            elif tag in {15, 29}:
                 key = "rpath" if tag == 15 else "runpath"
                 if text:
                     result[key].extend(text.split(":"))
+            elif tag in {0x6FFFFEFB, 0x6FFFFEFC}:
+                key = "dt_depaudit" if tag == 0x6FFFFEFB else "dt_audit"
+                if text:
+                    result[key].extend(text.split(":"))
+            else:
+                key = "dt_auxiliary" if tag == 0x7FFFFFFD else "dt_filter"
+                result[key].append(text)
 
     def extended_symbol_indexes(self, section_index: int, count: int) -> bytes | None:
         matches = [section for section in self.sections if section["type"] == 18 and section["link"] == section_index]
@@ -414,7 +552,7 @@ class _ELFImage:
         name = _cstring(strings, name_offset, f"dynamic symbol string table in {self.label}")
         if self.sections and 0 < section_index < 0xFF00:
             _fail(section_index < len(self.sections), f"symbol {symbol_index} has an out-of-range section index in {self.label}")
-        if section_index == 0 or info >> 4 not in {1, 2}:
+        if section_index == 0 or info >> 4 not in {1, 2} or other & 0x3 not in {0, 3}:
             return None
         return name or None
 
@@ -433,12 +571,20 @@ class _ELFImage:
                 exports.append(name)
         return exports
 
-    def gnu_symbol_count(self, address: int) -> int:
+    def elf_hash_symbols(self, address: int) -> tuple[int, bytes]:
+        header = self.va_read(address, 8, "ELF hash header")
+        buckets, count = struct.unpack(self.endian + "II", header)
+        size = 8 + (buckets + count) * 4
+        return count, self.va_read(address, size, "ELF hash table")
+
+    def gnu_hash_symbols(self, address: int) -> tuple[int, bytes]:
         header = self.va_read(address, 16, "GNU hash header")
         buckets, symbol_offset, bloom_size, bloom_shift = struct.unpack(self.endian + "IIII", header)
+        _fail(bloom_size > 0 and bloom_size & (bloom_size - 1) == 0, f"invalid GNU hash bloom size in {self.label}")
         word_size = 8 if self.is64 else 4
         buckets_address = address + 16 + bloom_size * word_size
-        _checked_range(0, 16 + bloom_size * word_size + buckets * 4, self.va_available(address, "GNU hash table"), f"GNU hash table in {self.label}")
+        prefix_size = 16 + bloom_size * word_size + buckets * 4
+        _checked_range(0, prefix_size, self.va_available(address, "GNU hash table"), f"GNU hash table in {self.label}")
         maximum = None
         chain_cache: dict[int, int] = {}
         for bucket_index in range(buckets):
@@ -468,36 +614,111 @@ class _ELFImage:
                     break
                 index += 1
                 _fail(index - symbol_offset <= len(self.data) // 4, f"GNU hash chain exceeds physical file in {self.label}")
-        return max(symbol_offset, (maximum + 1) if maximum is not None else symbol_offset)
+        count = max(symbol_offset, (maximum + 1) if maximum is not None else symbol_offset)
+        size = prefix_size + (count - symbol_offset) * 4
+        return count, self.va_read(address, size, "GNU hash table")
 
-    def segment_exports(self, tags: list[tuple[int, int]], strings: bytes) -> list[str]:
+    def segment_symbols(self, tags: list[tuple[int, int]], strings: bytes) -> dict[str, Any]:
         symbol_address = self.one_tag(tags, 6)
-        if symbol_address is None:
-            return []
-        entry_size = self.one_tag(tags, 11)
-        _fail(entry_size is not None and entry_size >= self.symbol_struct.size, f"invalid DT_SYMENT in {self.label}")
         hash_address = self.one_tag(tags, 4)
         gnu_address = self.one_tag(tags, 0x6FFFFEF5)
-        string_address = self.one_tag(tags, 5)
+        if symbol_address is None:
+            _fail(hash_address is None and gnu_address is None, f"dynamic hash table without DT_SYMTAB in {self.label}")
+            return {"address": None, "entry_size": None, "count": 0, "data": None, "hash": None, "gnu_hash": None, "exports": []}
+        entry_size = self.one_tag(tags, 11)
+        _fail(entry_size is not None and entry_size >= self.symbol_struct.size, f"invalid DT_SYMENT in {self.label}")
+        count = None
+        hash_data = None
+        gnu_hash_data = None
         if hash_address is not None:
-            header = self.va_read(hash_address, 8, "ELF hash header")
-            _, count = struct.unpack(self.endian + "II", header)
-        elif gnu_address is not None:
-            count = self.gnu_symbol_count(gnu_address)
-        else:
+            count, hash_data = self.elf_hash_symbols(hash_address)
+        if gnu_address is not None:
+            gnu_count, gnu_hash_data = self.gnu_hash_symbols(gnu_address)
+            _fail(count is None or gnu_count <= count, f"GNU hash symbol count exceeds the ELF hash count in {self.label}")
+            if count is None:
+                count = gnu_count
+        if count is None:
+            string_address = self.one_tag(tags, 5)
             _fail(string_address is not None and string_address > symbol_address, f"cannot bound sectionless dynamic symbol table in {self.label}")
             distance = string_address - symbol_address
             _fail(distance % entry_size == 0, f"unaligned sectionless dynamic symbol table in {self.label}")
             count = distance // entry_size
         available = self.va_available(symbol_address, "dynamic symbol table")
         _fail(count <= available // entry_size, f"dynamic symbol count exceeds physical segment in {self.label}")
+        data = self.va_read(symbol_address, count * entry_size, "dynamic symbol table")
         exports = []
         for index in range(count):
-            data = self.va_read(symbol_address + index * entry_size, self.symbol_struct.size, "dynamic symbol")
-            name = self.symbol_name_and_export(data, 0, strings, None, index)
+            name = self.symbol_name_and_export(data, index * entry_size, strings, None, index)
             if name is not None:
                 exports.append(name)
-        return exports
+        return {
+            "address": symbol_address,
+            "entry_size": entry_size,
+            "count": count,
+            "data": data,
+            "hash": hash_data,
+            "gnu_hash": gnu_hash_data,
+            "hash_address": hash_address,
+            "gnu_hash_address": gnu_address,
+            "exports": exports,
+        }
+
+    def dynamic_strings(self, tags: list[tuple[int, int]]) -> bytes:
+        string_address = self.one_tag(tags, 5)
+        string_size = self.one_tag(tags, 10)
+        _fail((string_address is None) == (string_size is None), f"unpaired DT_STRTAB/DT_STRSZ in {self.label}")
+        required = self.one_tag(tags, 6) is not None or any(tag in _DYNAMIC_STRING_TAGS for tag, _ in tags)
+        if string_address is None or string_size is None:
+            _fail(not required, f"missing DT_STRTAB/DT_STRSZ in {self.label}")
+            return b""
+        return self.va_read(string_address, string_size, "dynamic string table")
+
+    def validate_dynamic_sections(
+        self,
+        segment: dict[str, Any],
+        tags: list[tuple[int, int]],
+        strings: bytes,
+        symbols: dict[str, Any],
+    ) -> None:
+        dynamic_sections = [section for section in self.sections if section["type"] == 6]
+        symbol_sections = [section for section in self.sections if section["type"] == 11]
+        hash_sections = [section for section in self.sections if section["type"] == 5]
+        gnu_hash_sections = [section for section in self.sections if section["type"] == 0x6FFFFFF6]
+        for matches, kind in ((dynamic_sections, "dynamic"), (symbol_sections, "dynamic symbol"), (hash_sections, "ELF hash"), (gnu_hash_sections, "GNU hash")):
+            _fail(len(matches) <= 1, f"multiple {kind} sections in {self.label}")
+        for section in dynamic_sections:
+            _fail(section["entry_size"] in {0, self.dynamic_struct.size}, f"invalid dynamic entry size in {self.label}:{section['index']}")
+            section_tags = self.dynamic_tags(self.section_data(section), f"section {section['index']}")
+            _fail(section_tags == tags, f"section/segment dynamic tag mismatch in {self.label}:{section['index']}")
+            _fail(section["address"] == segment["address"] and section["offset"] == segment["offset"], f"section/segment dynamic location mismatch in {self.label}:{section['index']}")
+            if self.one_tag(tags, 5) is not None:
+                linked = self.linked_strings(section)
+                _fail(section["link"] < len(self.sections) and self.sections[section["link"]]["address"] == self.one_tag(tags, 5), f"section/segment dynamic string location mismatch in {self.label}:{section['index']}")
+                _fail(len(linked) >= len(strings) and linked[:len(strings)] == strings, f"section/segment dynamic string mismatch in {self.label}:{section['index']}")
+        for section in symbol_sections:
+            _fail(symbols["data"] is not None, f"SHT_DYNSYM without segment dynamic symbols in {self.label}:{section['index']}")
+            linked = self.linked_strings(section)
+            _fail(section["address"] == symbols["address"], f"section/segment dynamic symbol location mismatch in {self.label}:{section['index']}")
+            stride = section["entry_size"] or self.symbol_struct.size
+            _fail(stride == symbols["entry_size"], f"section/segment dynamic symbol stride mismatch in {self.label}:{section['index']}")
+            section_data = self.section_data(section)
+            _fail(len(section_data) % stride == 0, f"partial dynamic symbol in {self.label}:{section['index']}")
+            _fail(len(section_data) >= len(symbols["data"]) and section_data[:len(symbols["data"])] == symbols["data"], f"section/segment dynamic symbol mismatch in {self.label}:{section['index']}")
+            count = len(section_data) // stride
+            extended = self.extended_symbol_indexes(section["index"], count)
+            for index in range(symbols["count"], count):
+                extra_export = self.symbol_name_and_export(section_data, index * stride, strings, extended, index)
+                _fail(extra_export is None, f"section-only exported dynamic symbol in {self.label}:{section['index']}:{index}")
+            _fail(len(linked) >= len(strings) and linked[:len(strings)] == strings, f"section/segment dynamic symbol strings mismatch in {self.label}:{section['index']}")
+            _fail(self.sections[section["link"]]["address"] == self.one_tag(tags, 5), f"section/segment dynamic symbol string location mismatch in {self.label}:{section['index']}")
+        for sections, key, address_key, kind in (
+            (hash_sections, "hash", "hash_address", "ELF hash"),
+            (gnu_hash_sections, "gnu_hash", "gnu_hash_address", "GNU hash"),
+        ):
+            for section in sections:
+                _fail(symbols[key] is not None, f"{kind} section without a matching dynamic tag in {self.label}:{section['index']}")
+                _fail(section["address"] == symbols[address_key], f"section/segment {kind} location mismatch in {self.label}:{section['index']}")
+                _fail(self.section_data(section) == symbols[key], f"section/segment {kind} mismatch in {self.label}:{section['index']}")
 
     def note_backends(self, data: bytes, origin: str) -> list[tuple[int, int, bytes]]:
         errors = []
@@ -542,9 +763,17 @@ class _ELFImage:
             "class": self.ei_class,
             "data": self.ei_data,
             "machine": self.e_machine,
+            "object_type": _OBJECT_TYPES.get(self.e_type, f"0x{self.e_type:04x}"),
+            "object_type_id": self.e_type,
             "elf_class": "ELF64" if self.is64 else "ELF32",
             "class_name": "ELF64" if self.is64 else "ELF32",
             "endianness": "little" if self.ei_data == 1 else "big",
+            "pt_interp": None,
+            "dynamic_tags": [],
+            "dt_audit": [],
+            "dt_depaudit": [],
+            "dt_auxiliary": [],
+            "dt_filter": [],
             "backend_notes": [],
             "exported_symbols": [],
             "needed": [],
@@ -552,6 +781,16 @@ class _ELFImage:
             "runpath": [],
             "soname": None,
         }
+        interpreters = [segment for segment in self.segments if segment["type"] == 3]
+        _fail(len(interpreters) <= 1, f"multiple PT_INTERP segments in {self.label}")
+        if interpreters:
+            segment = interpreters[0]
+            mapped_offset = self.va_location(segment["address"], segment["file_size"], "PT_INTERP")
+            _fail(mapped_offset == segment["offset"], f"PT_INTERP is not mapped by its PT_LOAD location in {self.label}")
+            interpreter = self.segment_data(segment)
+            _fail(bool(interpreter) and interpreter.endswith(b"\0"), f"unterminated or empty PT_INTERP in {self.label}")
+            _fail(interpreter.count(b"\0") == 1 and len(interpreter) > 1, f"invalid PT_INTERP string in {self.label}")
+            result["pt_interp"] = _decode(interpreter[:-1], f"PT_INTERP in {self.label}", errors="surrogateescape")
         backend_notes = []
         seen_notes = set()
         note_regions = []
@@ -570,8 +809,26 @@ class _ELFImage:
         result["backend_notes"] = list(dict.fromkeys(backend_notes))
         dynamic_sections = [section for section in self.sections if section["type"] == 6]
         symbol_sections = [section for section in self.sections if section["type"] == 11]
+        dynamic_segments = [segment for segment in self.segments if segment["type"] == 2]
         exports = []
-        if dynamic_sections:
+        evidence_tags = []
+        if self.e_type in {2, 3}:
+            _fail(len(dynamic_segments) <= 1, f"multiple PT_DYNAMIC segments in loadable ELF {self.label}")
+            if dynamic_segments:
+                segment = dynamic_segments[0]
+                mapped_offset = self.va_location(segment["address"], segment["file_size"], "PT_DYNAMIC")
+                _fail(mapped_offset == segment["offset"], f"PT_DYNAMIC is not mapped by its PT_LOAD location in {self.label}")
+                tags = self.dynamic_tags(self.segment_data(segment), f"segment {segment['index']}")
+                strings = self.dynamic_strings(tags)
+                self.consume_dynamic(tags, strings, result)
+                symbols = self.segment_symbols(tags, strings)
+                self.validate_dynamic_sections(segment, tags, strings, symbols)
+                exports.extend(symbols["exports"])
+                evidence_tags.extend(tags)
+            else:
+                dynamic_metadata = dynamic_sections or symbol_sections or any(section["type"] in {5, 0x6FFFFFF6} for section in self.sections)
+                _fail(not dynamic_metadata, f"dynamic sections without PT_DYNAMIC in loadable ELF {self.label}")
+        elif dynamic_sections:
             for section in dynamic_sections:
                 _fail(section["entry_size"] in {0, self.dynamic_struct.size}, f"invalid dynamic entry size in {self.label}:{section['index']}")
                 strings = self.linked_strings(section)
@@ -585,25 +842,33 @@ class _ELFImage:
                     _fail(string_size <= len(strings), f"DT_STRSZ exceeds its linked string section in {self.label}:{section['index']}")
                     strings = strings[:string_size]
                 self.consume_dynamic(tags, strings, result)
+                evidence_tags.extend(tags)
             for section in symbol_sections:
                 exports.extend(self.section_exports(section))
         else:
-            dynamic_segments = [segment for segment in self.segments if segment["type"] == 2]
             for segment in dynamic_segments:
                 tags = self.dynamic_tags(self.segment_data(segment), f"segment {segment['index']}")
-                string_tags = [tag for tag, _ in tags if tag in {1, 14, 15, 29}]
-                string_address = self.one_tag(tags, 5)
-                string_size = self.one_tag(tags, 10)
-                if string_tags or self.one_tag(tags, 6) is not None:
-                    _fail(string_address is not None and string_size is not None, f"missing DT_STRTAB/DT_STRSZ in {self.label}")
-                    strings = self.va_read(string_address, string_size, "dynamic string table")
-                    self.consume_dynamic(tags, strings, result)
-                    exports.extend(self.segment_exports(tags, strings))
+                strings = self.dynamic_strings(tags)
+                self.consume_dynamic(tags, strings, result)
+                exports.extend(self.segment_symbols(tags, strings)["exports"])
+                evidence_tags.extend(tags)
+        result["dynamic_tags"] = [
+            {"tag": tag, "name": _DYNAMIC_TAG_NAMES.get(tag), "value": value}
+            for tag, value in evidence_tags
+        ]
         result["exported_symbols"] = sorted(set(exports))
         return result
 
 
 def inspect_elf_bytes(data: bytes, label: str = "ELF") -> dict[str, Any]:
+    """Inspect ELF bytes with segment-authoritative dynamic metadata.
+
+    The mapping adds object_type/object_type_id, pt_interp, dynamic_tags,
+    dt_audit, dt_depaudit, dt_auxiliary, and dt_filter. Loadable objects use
+    PT_DYNAMIC and PT_LOAD as authoritative and reject conflicting dynamic
+    section metadata. Export names include only defined global/weak symbols
+    with default or protected visibility.
+    """
     return _ELFImage(data, label).inspect()
 
 
@@ -722,7 +987,7 @@ def debian_ar_members(data: bytes, label: str = "deb") -> dict[str, bytes]:
         else:
             if name.endswith("/"):
                 name = name[:-1]
-        name = _canonical_path(name, f"ar member in {label}")
+        name = _archive_member_path(name, False, f"ar member in {label}")
         _fail(name not in result, f"duplicate ar member in {label}: {name}")
         result[name] = content
     return result
@@ -744,12 +1009,16 @@ def _inspect_tar_open(archive: tarfile.TarFile, label: str) -> dict[str, Any]:
             else:
                 raise ValueError(f"special or unsupported tar member in {label}: {member.name}")
             path = _archive_member_path(member.name, kind == "directory", label)
+            if not path:
+                _fail(member.size == 0, f"archive root directory has payload data in {label}")
+                continue
             entry: dict[str, Any] = {"path": path, "type": kind}
             if kind == "file":
                 stream = archive.extractfile(member)
                 _fail(stream is not None, f"cannot open physical tar member in {label}: {path}")
                 with stream:
                     entry["digest"] = _hash_stream(stream, f"{label}:{path}", member.size)
+                entry["size"] = member.size
             elif kind in {"symlink", "hardlink"}:
                 entry["target"] = member.linkname
                 _resolved_link(path, member.linkname, kind, label)
@@ -788,29 +1057,31 @@ def _zip_kind(info: zipfile.ZipInfo, label: str) -> str:
     raise ValueError(f"special or unsupported ZIP member in {label}: {info.filename}")
 
 
-def _inspect_zip(path: Path) -> tuple[dict[str, Any], dict[str, zipfile.ZipInfo]]:
-    label = str(path)
+def _inspect_zip_open(archive: zipfile.ZipFile, label: str) -> tuple[dict[str, Any], dict[str, zipfile.ZipInfo]]:
     entries = []
     infos = {}
     try:
-        with zipfile.ZipFile(path, "r") as archive:
-            for info in archive.infolist():
-                _fail(not info.flag_bits & 0x1, f"encrypted ZIP member in {label}: {info.filename}")
-                kind = _zip_kind(info, label)
-                member_path = _archive_member_path(info.filename, kind == "directory", label)
-                _fail(member_path not in infos, f"duplicate or cross-type ZIP path in {label}: {member_path}")
-                infos[member_path] = info
-                entry: dict[str, Any] = {"path": member_path, "type": kind}
-                if kind == "file":
-                    with archive.open(info, "r") as stream:
-                        entry["digest"] = _hash_stream(stream, f"{label}:{member_path}", info.file_size)
-                elif kind == "symlink":
-                    target_bytes = _read_zip_bytes(archive, info, _MAX_SYMLINK_BYTES, f"{label}:{member_path}")
-                    entry["target"] = _decode(target_bytes, f"ZIP symlink target {label}:{member_path}", errors="surrogateescape")
-                    _resolved_link(member_path, entry["target"], "symlink", label)
-                elif info.file_size:
-                    raise ValueError(f"directory ZIP member has payload data in {label}: {member_path}")
-                entries.append(entry)
+        for info in archive.infolist():
+            _fail(not info.flag_bits & 0x1, f"encrypted ZIP member in {label}: {info.filename}")
+            kind = _zip_kind(info, label)
+            member_path = _archive_member_path(info.filename, kind == "directory", label)
+            if not member_path:
+                _fail(info.file_size == 0, f"ZIP root directory has payload data in {label}")
+                continue
+            _fail(member_path not in infos, f"duplicate or cross-type ZIP path in {label}: {member_path}")
+            infos[member_path] = info
+            entry: dict[str, Any] = {"path": member_path, "type": kind}
+            if kind == "file":
+                with archive.open(info, "r") as stream:
+                    entry["digest"] = _hash_stream(stream, f"{label}:{member_path}", info.file_size)
+                entry["size"] = info.file_size
+            elif kind == "symlink":
+                target_bytes = _read_zip_bytes(archive, info, _MAX_SYMLINK_BYTES, f"{label}:{member_path}")
+                entry["target"] = _decode(target_bytes, f"ZIP symlink target {label}:{member_path}", errors="surrogateescape")
+                _resolved_link(member_path, entry["target"], "symlink", label)
+            elif info.file_size:
+                raise ValueError(f"directory ZIP member has payload data in {label}: {member_path}")
+            entries.append(entry)
     except (zipfile.BadZipFile, RuntimeError, NotImplementedError, EOFError, OSError, zlib.error) as error:
         raise ValueError(f"invalid ZIP archive {label}: {error}") from error
     _validate_entries(entries, label)
@@ -847,9 +1118,7 @@ def _parse_control_fields(text: str, label: str) -> dict[str, str]:
     return fields
 
 
-def _inspect_debian(path: Path) -> dict[str, Any]:
-    label = str(path)
-    data = _read_path_bounded(path, _MAX_DEB_BYTES, f"Debian archive {label}")
+def _inspect_debian(data: bytes, label: str) -> dict[str, Any]:
     members = debian_ar_members(data, label)
     _fail("debian-binary" in members, f"missing debian-binary member in {label}")
     _fail(members["debian-binary"] in {b"2.0", b"2.0\n"}, f"unsupported Debian binary format in {label}")
@@ -862,32 +1131,31 @@ def _inspect_debian(path: Path) -> dict[str, Any]:
     control_by_path = {entry["path"]: entry for entry in control["entries"]}
     control_entry = control_by_path.get("control")
     _fail(control_entry is not None and control_entry["type"] == "file", f"missing physical Debian control file in {label}")
-    try:
-        control_tar = tarfile.open(fileobj=io.BytesIO(members[controls[0]]), mode="r:*")
-    except tarfile.TarError as error:
-        raise ValueError(f"cannot reopen Debian control archive in {label}: {error}") from error
     scripts = {}
-    with control_tar:
-        control_member = control_tar.getmember("control")
-        stream = control_tar.extractfile(control_member)
-        _fail(stream is not None, f"cannot read Debian control file in {label}")
-        with stream:
-            control_bytes = stream.read(_MAX_TEXT_BYTES + 1)
-            _fail(len(control_bytes) <= _MAX_TEXT_BYTES and len(control_bytes) == control_member.size, f"oversized or truncated Debian control file in {label}")
-        for name in sorted(_MAINTAINER_SCRIPTS):
-            entry = control_by_path.get(name)
-            if entry is None:
-                continue
-            _fail(entry["type"] == "file", f"Debian maintainer script is not a file in {label}: {name}")
-            member = control_tar.getmember(name)
-            stream = control_tar.extractfile(member)
-            _fail(stream is not None, f"cannot read Debian maintainer script in {label}: {name}")
-            with stream:
-                script_bytes = stream.read(_MAX_TEXT_BYTES + 1)
-                _fail(len(script_bytes) <= _MAX_TEXT_BYTES and len(script_bytes) == member.size, f"oversized or truncated Debian maintainer script in {label}: {name}")
-            scripts[name] = _decode(script_bytes, f"Debian maintainer script {label}:{name}")
+    control_bytes = None
+    try:
+        with tarfile.open(fileobj=io.BytesIO(members[controls[0]]), mode="r:*") as control_tar:
+            for member in control_tar:
+                path = _archive_member_path(member.name, member.isdir(), f"{label}:{controls[0]}")
+                if not path or (path != "control" and path not in _MAINTAINER_SCRIPTS):
+                    continue
+                entry = control_by_path[path]
+                _fail(entry["type"] == "file" and member.isfile(), f"Debian control member is not a file in {label}: {path}")
+                stream = control_tar.extractfile(member)
+                _fail(stream is not None, f"cannot read Debian control member in {label}: {path}")
+                with stream:
+                    content = stream.read(_MAX_TEXT_BYTES + 1)
+                _fail(len(content) <= _MAX_TEXT_BYTES and len(content) == member.size, f"oversized or truncated Debian control member in {label}: {path}")
+                _fail(_digest_bytes(content) == entry["digest"], f"Debian control member digest changed during inspection in {label}: {path}")
+                if path == "control":
+                    control_bytes = content
+                else:
+                    scripts[path] = _decode(content, f"Debian maintainer script {label}:{path}")
+    except (tarfile.TarError, EOFError, OSError, zlib.error) as error:
+        raise ValueError(f"cannot read Debian control archive in {label}: {error}") from error
+    _fail(control_bytes is not None, f"missing physical Debian control bytes in {label}")
     control_text = _decode(control_bytes, f"Debian control file {label}")
-    ar_entries = [{"path": name, "type": "file", "digest": _digest_bytes(content)} for name, content in members.items()]
+    ar_entries = [{"path": name, "type": "file", "digest": _digest_bytes(content), "size": len(content)} for name, content in members.items()]
     return {
         "format": "debian",
         "entries": payload["entries"],
@@ -901,24 +1169,32 @@ def _inspect_debian(path: Path) -> dict[str, Any]:
 
 
 def inspect_archive(path: Path) -> dict[str, Any]:
+    """Inspect one stable archive, returning member sizes and source_digest/source_size.
+
+    File and hardlink digests cover logical file bytes. Leading ``./`` path
+    components are normalized, and hardlinks inherit their target's evidence.
+    """
     path = Path(path)
-    try:
-        _fail(path.is_file(), f"archive is not a regular file: {path}")
-        with path.open("rb") as stream:
-            magic = stream.read(8)
-    except OSError as error:
-        raise ValueError(f"cannot open archive {path}: {error}") from error
-    if magic == _AR_MAGIC or magic == _THIN_AR_MAGIC:
-        return _inspect_debian(path)
-    if magic[:4] in {b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"}:
-        result, _ = _inspect_zip(path)
+    label = str(path)
+    with _StableFile(path, "archive") as source:
+        try:
+            magic = source.stream.read(8)
+            source.stream.seek(0)
+            if magic == _AR_MAGIC or magic == _THIN_AR_MAGIC:
+                result = _inspect_debian(source.read_bytes(_MAX_DEB_BYTES), label)
+            elif magic[:4] in {b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"}:
+                with zipfile.ZipFile(source.stream, "r") as archive:
+                    result, _ = _inspect_zip_open(archive, label)
+            else:
+                source.stream.seek(0)
+                with tarfile.open(fileobj=source.stream, mode="r:*") as archive:
+                    result = _inspect_tar_open(archive, label)
+        except (zipfile.BadZipFile, tarfile.TarError, EOFError, OSError) as error:
+            raise ValueError(f"unrecognized or unsupported archive format for {path}: {error}") from error
+        source.verify()
+        result["source_digest"] = source.digest
+        result["source_size"] = source.size
         return result
-    try:
-        archive = tarfile.open(path, mode="r:*")
-    except (tarfile.TarError, EOFError, OSError) as error:
-        raise ValueError(f"unrecognized or unsupported archive format for {path}") from error
-    with archive:
-        return _inspect_tar_open(archive, str(path))
 
 
 def _record_hash_matches(encoded: str, digest: str, label: str) -> None:
@@ -934,10 +1210,12 @@ def _record_hash_matches(encoded: str, digest: str, label: str) -> None:
     _fail(digest == expected, f"RECORD hash mismatch for {label}")
 
 
-def inspect_wheel(path: Path) -> dict[str, Any]:
-    path = Path(path)
-    base, infos = _inspect_zip(path)
-    _fail(base["format"] == "zip", f"wheel is not physically a ZIP archive: {path}")
+def _inspect_wheel_open(
+    archive: zipfile.ZipFile,
+    path: Path,
+    base: dict[str, Any],
+    infos: dict[str, zipfile.ZipInfo],
+) -> dict[str, Any]:
     entries_by_path = {entry["path"]: entry for entry in base["entries"]}
     dist_info_names = set()
     for member_path, entry in entries_by_path.items():
@@ -957,13 +1235,11 @@ def inspect_wheel(path: Path) -> dict[str, Any]:
     record_path = f"{dist_info}/RECORD"
     for required in (metadata_path, wheel_path, record_path):
         _fail(entries_by_path.get(required, {}).get("type") == "file", f"missing physical wheel member {required} in {path}")
-    try:
-        with zipfile.ZipFile(path, "r") as archive:
-            metadata_bytes = _read_zip_bytes(archive, infos[metadata_path], _MAX_TEXT_BYTES, f"{path}:{metadata_path}")
-            wheel_bytes = _read_zip_bytes(archive, infos[wheel_path], _MAX_TEXT_BYTES, f"{path}:{wheel_path}")
-            record_bytes = _read_zip_bytes(archive, infos[record_path], _MAX_TEXT_BYTES, f"{path}:{record_path}")
-    except (zipfile.BadZipFile, OSError) as error:
-        raise ValueError(f"cannot reopen wheel {path}: {error}") from error
+    metadata_bytes = _read_zip_bytes(archive, infos[metadata_path], _MAX_TEXT_BYTES, f"{path}:{metadata_path}")
+    wheel_bytes = _read_zip_bytes(archive, infos[wheel_path], _MAX_TEXT_BYTES, f"{path}:{wheel_path}")
+    record_bytes = _read_zip_bytes(archive, infos[record_path], _MAX_TEXT_BYTES, f"{path}:{record_path}")
+    for member_path, content in ((metadata_path, metadata_bytes), (wheel_path, wheel_bytes), (record_path, record_bytes)):
+        _fail(_digest_bytes(content) == entries_by_path[member_path]["digest"], f"wheel metadata digest changed during inspection: {member_path}")
     metadata_text = _decode(metadata_bytes, f"wheel METADATA {path}")
     wheel_text = _decode(wheel_bytes, f"wheel WHEEL {path}")
     record_text = _decode(record_bytes, f"wheel RECORD {path}")
@@ -975,7 +1251,7 @@ def inspect_wheel(path: Path) -> dict[str, Any]:
     for row_number, row in enumerate(rows, 1):
         _fail(len(row) == 3, f"wheel RECORD row {row_number} does not have three fields in {path}")
         member_path, encoded_hash, size_text = row
-        member_path = _canonical_path(member_path, f"wheel RECORD row {row_number} in {path}")
+        member_path = _archive_member_path(member_path, False, f"wheel RECORD row {row_number} in {path}")
         _fail(member_path not in recorded, f"duplicate wheel RECORD path in {path}: {member_path}")
         recorded.add(member_path)
         entry = entries_by_path.get(member_path)
@@ -989,36 +1265,32 @@ def inspect_wheel(path: Path) -> dict[str, Any]:
         if entry["type"] == "file":
             _record_hash_matches(encoded_hash, entry["digest"], f"{path}:{member_path}")
         else:
-            with zipfile.ZipFile(path, "r") as archive:
-                target = _read_zip_bytes(archive, infos[member_path], _MAX_SYMLINK_BYTES, f"{path}:{member_path}")
+            target = _read_zip_bytes(archive, infos[member_path], _MAX_SYMLINK_BYTES, f"{path}:{member_path}")
             _record_hash_matches(encoded_hash, _digest_bytes(target), f"{path}:{member_path}")
     byte_members = {member_path for member_path, entry in entries_by_path.items() if entry["type"] in {"file", "symlink"}}
     _fail(recorded == byte_members, f"wheel RECORD does not cover every physical byte-bearing member in {path}")
     native_elf_members = []
-    try:
-        with zipfile.ZipFile(path, "r") as archive:
-            for member_path, entry in entries_by_path.items():
-                if entry["type"] != "file":
-                    continue
-                info = infos[member_path]
-                if info.file_size < 4:
-                    continue
-                try:
-                    with archive.open(info, "r") as stream:
-                        magic = stream.read(4)
-                except (zipfile.BadZipFile, RuntimeError, NotImplementedError, EOFError, OSError, zlib.error) as error:
-                    raise ValueError(f"cannot probe wheel member {path}:{member_path}: {error}") from error
-                if magic != b"\x7fELF":
-                    continue
-                elf_bytes = _read_zip_bytes(archive, info, _MAX_ELF_BYTES, f"{path}:{member_path}")
-                _fail(_digest_bytes(elf_bytes) == entry["digest"], f"wheel ELF digest changed during inspection: {member_path}")
-                native_elf_members.append({
-                    "path": member_path,
-                    "digest": entry["digest"],
-                    "inspection": inspect_elf_bytes(elf_bytes, f"{path}:{member_path}"),
-                })
-    except (zipfile.BadZipFile, OSError) as error:
-        raise ValueError(f"cannot inspect native wheel members in {path}: {error}") from error
+    for member_path, entry in entries_by_path.items():
+        if entry["type"] != "file":
+            continue
+        info = infos[member_path]
+        if info.file_size < 4:
+            continue
+        try:
+            with archive.open(info, "r") as stream:
+                magic = stream.read(4)
+        except (zipfile.BadZipFile, RuntimeError, NotImplementedError, EOFError, OSError, zlib.error) as error:
+            raise ValueError(f"cannot probe wheel member {path}:{member_path}: {error}") from error
+        if magic != b"\x7fELF":
+            continue
+        elf_bytes = _read_zip_bytes(archive, info, _MAX_ELF_BYTES, f"{path}:{member_path}")
+        _fail(_digest_bytes(elf_bytes) == entry["digest"], f"wheel ELF digest changed during inspection: {member_path}")
+        native_elf_members.append({
+            "path": member_path,
+            "digest": entry["digest"],
+            "size": entry["size"],
+            "inspection": inspect_elf_bytes(elf_bytes, f"{path}:{member_path}"),
+        })
     base.update({
         "metadata_text": metadata_text,
         "wheel_text": wheel_text,
@@ -1027,3 +1299,19 @@ def inspect_wheel(path: Path) -> dict[str, Any]:
         "dist_info": dist_info,
     })
     return base
+
+
+def inspect_wheel(path: Path) -> dict[str, Any]:
+    """Inspect one stable wheel and its native ELFs without reopening the path."""
+    path = Path(path)
+    with _StableFile(path, "wheel") as source:
+        try:
+            with zipfile.ZipFile(source.stream, "r") as archive:
+                base, infos = _inspect_zip_open(archive, str(path))
+                result = _inspect_wheel_open(archive, path, base, infos)
+        except (zipfile.BadZipFile, RuntimeError, NotImplementedError, EOFError, OSError, zlib.error) as error:
+            raise ValueError(f"invalid wheel archive {path}: {error}") from error
+        source.verify()
+        result["source_digest"] = source.digest
+        result["source_size"] = source.size
+        return result

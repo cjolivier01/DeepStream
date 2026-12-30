@@ -6,6 +6,7 @@ import copy
 import hashlib
 import io
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -19,7 +20,9 @@ import pytest
 from scripts.rocm_binary_evidence import inspect_archive, inspect_elf_bytes, snapshot_tree
 from scripts.rocm_config import canonicalize_configuration, canonicalize_pair, canonicalizer_digest
 from scripts.rocm_execution import execute
+from scripts.rocm_oci_runtime import build_image_classic, run_container, run_host_driver_confinement
 from scripts.rocm_numerical import compute_metric
+from scripts.rocm_results import build_result_artifact, build_result_manifest, validate_class_scopes, validate_coverage, validate_result_manifest
 from scripts.validate_rocm_parity import (
     CATALOG_RELPATH,
     SOURCE4_COMMAND,
@@ -32,10 +35,11 @@ from scripts.validate_rocm_parity import (
     _source_tree_digest,
     normalized_tensor_error,
     numerical_policy,
-    validate_ledger,
+    validate_ledger as _validate_ledger,
 )
 
 DIGEST = "sha256:" + "0" * 64
+SOURCE4_APP_PATH = "usr/local/bin/deepstream-app"
 COMMIT = "1" * 40
 CUDA_REFERENCE_RESULT_DIGEST = "sha256:" + hashlib.sha256(b"cuda-reference\n").hexdigest()
 AMD_TEST_RESULT_DIGEST = "sha256:" + hashlib.sha256(b"test\n").hexdigest()
@@ -148,9 +152,10 @@ def tensor_evidence():
         "evidence_path": "tensor.json",
         "dataset_digest": DIGEST,
         "annotation_digest": DIGEST,
+        "binding_datatype": "FP32",
         "reference_result_digest": CUDA_REFERENCE_RESULT_DIGEST,
         "amd_result_digest": AMD_TEST_RESULT_DIGEST,
-        "records": [{"id": "tensor0", "shape": [1], "reference": [1.0], "amd": [1.00006103515625]}],
+        "records": [{"id": "tensor0", "binding_id": "output0", "shape": [1], "reference": [1.0], "amd": [1.00006103515625]}],
     }
 
 
@@ -205,14 +210,61 @@ def raw_evidence(profile):
         }],
     }
     record_list = records.get(profile, [{"id": "sequence0", "shape": [2], "reference": [0.0, 1.0], "amd": [0.0, 1.0]}])
+    datatype = "UINT8" if profile in {"image", "segmentation", "codec"} else "FP32"
+    for record in record_list:
+        if profile == "image":
+            record["plane_id"] = "Y"
+        if profile == "segmentation":
+            record["binding_id"] = "mask"
     return {
         "collection_id": f"{profile}-fixture",
         "evidence_path": f"{profile}.json",
         "dataset_digest": DIGEST,
         "annotation_digest": DIGEST,
+        "binding_datatype": datatype,
         "reference_result_digest": CUDA_REFERENCE_RESULT_DIGEST,
         "amd_result_digest": AMD_TEST_RESULT_DIGEST,
         "records": copy.deepcopy(record_list),
+    }
+
+
+def set_oracle_coverage(oracle, profile, sample, computed, item, policy=None):
+    records = []
+    identity_fields = ("sample_id", "frame_id", "sequence_id", "source_id", "binding_id", "plane_id")
+    for record in sample["records"]:
+        descriptor = {
+            "id": record["id"],
+            "binding_datatype": sample["binding_datatype"],
+            **{key: copy.deepcopy(record[key]) for key in identity_fields if key in record},
+        }
+        if "shape" in record:
+            descriptor["shape"] = copy.deepcopy(record["shape"])
+        records.append(descriptor)
+    coverage = {
+        "schema": "deepstream-rocm-evaluation-coverage-v1",
+        "schema_version": 1,
+        "profile": profile,
+        "metric": oracle["metric"],
+        "scope": oracle["scope"],
+        "collection_id": sample["collection_id"],
+        "dataset_digest": sample["dataset_digest"],
+        "annotation_digest": sample["annotation_digest"],
+        "records": records,
+        "sample_counts": {oracle["scope"]: computed["sample_count"]},
+        "classes": list(item.get("numerical_classes", [])),
+    }
+    if policy and policy.get("comparator"):
+        coverage["comparator"] = policy["comparator"]
+    coverage["manifest_digest"] = _digest(coverage)
+    oracle["coverage"] = coverage
+
+
+def source4_configuration_files(backend):
+    return {
+        SOURCE4_CONFIG_PATH: source4_config(backend),
+        source4_include_path("primary_gie.txt"): source4_include_config("primary_gie.txt"),
+        source4_include_path("secondary_gie0.txt"): source4_include_config("secondary_gie0.txt"),
+        source4_include_path("secondary_gie1.txt"): source4_include_config("secondary_gie1.txt"),
     }
 
 
@@ -261,7 +313,21 @@ def configuration_mappings():
         "nvidia_value": "tensorrt.engine",
         "execution_only": True,
         "reviewers": ["reviewer-a", "reviewer-b"],
-    }]
+        "configuration_root": SOURCE4_CONFIG_PATH,
+        "backend_input_key": "model-engine-cache",
+        "backend_sidecar_key": "model-engine-sidecar",
+    }, *[{
+        "id": f"source{index}-uri",
+        "semantic_group": f"source{index}",
+        "semantic_key": "uri",
+        "semantic_value": f"asset:source{index}",
+        "amd_value": f"file:///streams/source{index}.h264",
+        "nvidia_value": f"file:///streams/source{index}.h264",
+        "execution_only": False,
+        "reviewers": ["reviewer-a", "reviewer-b"],
+        "configuration_root": SOURCE4_CONFIG_PATH,
+        "backend_input_key": f"source{index}",
+    } for index in range(4)]]
 
 
 def catalog():
@@ -319,6 +385,15 @@ def catalog():
             "source_ids": [f"source{index}" for index in range(4)],
             "nvidia_sanity_test_id": "source4-nvidia-sanity",
             "policy_id": "policy-probe",
+            "required_stage_contract": {
+                **{f"source{index}": ["uri"] for index in range(4)},
+                "streammux": ["batch-size"],
+                "primary-gie": ["model-file"],
+                "secondary-gie0": ["model-file"],
+                "secondary-gie1": ["model-file"],
+                "tracker": ["ll-lib-file", "tracker-type"],
+                "tiled-display": ["rows", "columns"],
+            },
             "reviewers": ["reviewer-a", "reviewer-b"],
         },
         "workload_policies": [
@@ -469,6 +544,9 @@ def ledger():
                 "layer_digests": [],
                 "diff_ids": [],
                 "base_payload_entries": [],
+                "build_execution": {},
+                "image_reference": "parity/initial:latest",
+                "oci_archive_path": "/evidence/oci-image.tar",
                 "validation_run_id": "amd-end-to-end",
                 "backend": "amd",
             }
@@ -567,6 +645,7 @@ def ledger():
     _refresh_numerical_files(data)
     _refresh_profiler_files(data)
     _refresh_elf_scans(data)
+    _refresh_baseline_registry(data)
     _refresh_detached_ledger(data)
     return data
 
@@ -752,8 +831,8 @@ def _evidence_root(data):
     if id(data) not in EXECUTION_EVIDENCE_ROOTS:
         temporary = tempfile.TemporaryDirectory(prefix="parity-evidence-")
         REPOSITORY_TEMPS.append(temporary)
-        EXECUTION_EVIDENCE_ROOTS[id(data)] = Path(temporary.name)
-    return EXECUTION_EVIDENCE_ROOTS[id(data)]
+        EXECUTION_EVIDENCE_ROOTS[id(data)] = (data, Path(temporary.name))
+    return EXECUTION_EVIDENCE_ROOTS[id(data)][1]
 
 
 def _write_evidence(path, content):
@@ -898,6 +977,17 @@ def _refresh_profiler_files(data):
             path.write_bytes(json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode())
 
 
+def _refresh_baseline_registry(data):
+    path = _evidence_root(data) / "baseline-registry.json"
+    document = {
+        "registry_id": "baseline-registry",
+        "runs": {run["run_id"]: run["record_digest"] for run in data["baseline_runs"]},
+    }
+    path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+    data["acceptance_run"]["baseline_registry_path"] = str(path)
+    data["acceptance_run"]["baseline_registry_digest"] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def _refresh_detached_ledger(data):
     root = _evidence_root(data)
     acceptance = data["acceptance_run"]
@@ -948,14 +1038,78 @@ def _refresh_execution_evidence(data):
         "PACKAGE_STAGING_ROOT": acceptance["backend_environments"]["amd"]["package_staging_root"],
     }
     acceptance["driver_environment"] = driver_environment
-    acceptance["driver_execution"] = execute(
-        ["bash", "build/build.sh", *acceptance["driver_options"]],
-        cwd=cwd,
-        evidence_root=root,
-        execution_id="driver",
-        acceptance_run_id=acceptance["id"],
-        environment=driver_environment,
-    )
+    container = next((item for item in data["container_records"] if item.get("build_execution")), None)
+    if container:
+        driver_environment["DEEPSTREAM_PACKAGE_DIGEST"] = container["package_digest"]
+        network_source = (
+            "import json,socket\n"
+            "try:\n"
+            " socket.create_connection(('127.0.0.1',80),1)\n"
+            "except OSError:\n"
+            " print(json.dumps({'rocm_confinement_event':1,'kind':'network','operation':'connect','result':'denied','observed_exit':2}))\n"
+            " raise SystemExit(2)\n"
+            "raise SystemExit(0)\n"
+        )
+        package_commands = {}
+        for manager, operation in (
+            ("apt", "apt-get update"),
+            ("pip", "pip --version"),
+            ("sudo", "sudo true"),
+            ("git", "git ls-remote https://example.invalid/repo"),
+            ("wget", "wget https://example.invalid/model.onnx"),
+            ("curl", "curl https://example.invalid/model.onnx"),
+            ("docker", "docker pull alpine"),
+        ):
+            script = (
+                f"{operation}; status=$?; "
+                "printf '{\"rocm_confinement_event\":1,\"kind\":\"package_manager\","
+                f"\"manager\":\"{manager}\",\"operation\":\"{operation}\",\"result\":\"denied\",\"observed_exit\":%s}}\\n' \"$status\"; "
+                "exit \"$status\""
+            )
+            package_commands[manager] = ["/bin/sh", "-c", script]
+        confinement = run_host_driver_confinement(
+            image=container["image_reference"],
+            driver_command=["bash", "build/build.sh", *acceptance["driver_options"]],
+            network_probe_command=["/usr/bin/python3", "-c", network_source],
+            package_manager_probes=package_commands,
+            sealed_dependencies=[{"source": acceptance["deps_root"], "target": acceptance["deps_root"], "read_only": True}],
+            allowlisted_tools=[
+                *[
+                    {"source": str(_prepare_host_tools(data) / source), "target": target, "read_only": True}
+                    for source, target in (
+                        ("bin", "/bin"),
+                        ("usr/bin", "/usr/bin"),
+                        ("lib", "/lib"),
+                        ("lib64", "/lib64"),
+                        ("usr/lib/python3.12", "/usr/lib/python3.12"),
+                        ("usr/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu"),
+                    )
+                ],
+                {"source": str(repository), "target": "/workspace", "read_only": True},
+            ],
+            evidence_root=root,
+            execution_id="driver",
+            acceptance_run_id=acceptance["id"],
+            image_manifest_digest=container["image_digest"],
+            image_config_digest=container["config_digest"],
+            container_environment=driver_environment,
+            working_dir="/workspace",
+            rocm_devices=True,
+            environment=driver_environment,
+            source_commit=data["evaluation_commit"],
+            source_tree_digest=data["baseline_catalog"]["source_tree_digest"],
+        )
+        acceptance["driver_execution"] = confinement["driver"]["execution"]
+        acceptance["driver_confinement"] = confinement
+    else:
+        acceptance["driver_execution"] = execute(
+            ["bash", "build/build.sh", *acceptance["driver_options"]],
+            cwd=cwd,
+            evidence_root=root,
+            execution_id="driver",
+            acceptance_run_id=acceptance["id"],
+            environment=driver_environment,
+        )
     for reference in data["baseline_runs"]:
         reference["evidence_root"] = str(root)
         reference["junit_path"] = f"{reference['run_id']}.xml"
@@ -973,7 +1127,7 @@ def _refresh_execution_evidence(data):
             cwd=cwd,
             evidence_root=root,
             execution_id=f"baseline-{reference['run_id']}",
-            acceptance_run_id=f"baseline-registry-{reference['run_id']}",
+            acceptance_run_id="baseline-registry",
             environment=environment,
         )
         stdout_path = root / (hashlib.sha256(reference["execution"]["execution_id"].encode()).hexdigest()[:24] + ".stdout")
@@ -984,18 +1138,36 @@ def _refresh_execution_evidence(data):
             container = next((item for item in data["container_records"] if item["validation_run_id"] == run["run_id"]), None)
             run_manifest = next(item for item in data["install_manifests"] if item["id"] == run["install_manifest_id"])
             run_cwd = Path(run_manifest["root"]) if run["command"] == SOURCE4_COMMAND and Path(run_manifest["root"]).is_dir() else cwd
-            run["execution"] = execute(
-                shlex.split(run["command"]),
-                cwd=run_cwd,
-                evidence_root=root,
-                execution_id=f"run-{run['run_id']}",
-                acceptance_run_id=acceptance["id"],
-                parent_execution_id="driver",
-                environment=environment,
-                execution_backend="oci" if container and "config_digest" in container else "host",
-                image_manifest_digest=container["image_digest"] if container and "config_digest" in container else None,
-                image_config_digest=container["config_digest"] if container and "config_digest" in container else None,
-            )
+            if container and container.get("build_execution"):
+                if run.get("oci_runtime", {}).get("image_config_digest") != container["config_digest"]:
+                    runtime = run_container(
+                        image=container["image_reference"],
+                        evidence_root=root,
+                        execution_id=f"run-{run['run_id']}",
+                        acceptance_run_id=acceptance["id"],
+                        parent_execution_id="driver",
+                        container_environment={"GPU_VENDOR": "amd", "DEEPSTREAM_PACKAGE_DIGEST": container["package_digest"]},
+                        working_dir="/",
+                        rocm_devices=True,
+                        image_manifest_digest=container["image_digest"],
+                        image_config_digest=container["config_digest"],
+                        environment=environment,
+                        source_commit=data["evaluation_commit"],
+                        source_tree_digest=data["baseline_catalog"]["source_tree_digest"],
+                    )
+                    run["execution"] = runtime["execution"]
+                    run["oci_runtime"] = runtime
+            else:
+                run.pop("oci_runtime", None)
+                run["execution"] = execute(
+                    shlex.split(run["command"]),
+                    cwd=run_cwd,
+                    evidence_root=root,
+                    execution_id=f"run-{run['run_id']}",
+                    acceptance_run_id=acceptance["id"],
+                    parent_execution_id="driver",
+                    environment=environment,
+                )
             for test in run["test_results"]:
                 test["junit_path"] = f"{run['run_id']}/{test['test_id']}.xml"
                 path = root / test["junit_path"]
@@ -1042,26 +1214,67 @@ def _refresh_configurations(data):
         root_path = SOURCE4_CONFIG_PATH if source4_mode else "fixture.ini"
         if record.get("configuration_files") and record.get("configuration_digest") != DIGEST and record.get("configuration_path") == root_path:
             continue
-        content = source4_config(record["backend"])
+        content = source4_config(record["backend"]) if source4_mode else (
+            "[application]\nenable-perf-measurement=true\n"
+            "[primary-gie]\nmodel-file=resnet.onnx\n"
+        ).encode()
         evidence = Path(record["evidence_root"]) / f"{record['run_id']}-config.ini"
         evidence.parent.mkdir(parents=True, exist_ok=True)
         evidence.write_bytes(content)
         raw_digest = "sha256:" + hashlib.sha256(content).hexdigest()
-        result = canonicalize_configuration(root_path, {root_path: content}, record["backend"], mappings)
+        configuration_files = {root_path: {"path": str(evidence), "digest": raw_digest}}
+        canonical_files = {root_path: content}
+        if source4_mode:
+            for name in ("primary_gie.txt", "secondary_gie0.txt", "secondary_gie1.txt"):
+                include_content = source4_include_config(name)
+                include_path = evidence.parent / name
+                include_path.write_bytes(include_content)
+                include_digest = "sha256:" + hashlib.sha256(include_content).hexdigest()
+                configuration_files[source4_include_path(name)] = {"path": str(include_path), "digest": include_digest}
+                canonical_files[source4_include_path(name)] = include_content
+        result = canonicalize_configuration(root_path, canonical_files, record["backend"], mappings)
         record.update(
             configuration_path=root_path,
-            configuration_files={root_path: {"path": str(evidence), "digest": raw_digest}},
+            configuration_files=configuration_files,
             configuration_bytes_digest=raw_digest,
             configuration_digest=result["digest"],
             configuration_canonicalizer_digest=canonicalizer_digest(),
             configuration_mappings_digest=_digest(mappings),
+            configuration_include_roots={},
         )
+        backend_evidence = {}
+        for binding in result["execution_bindings"]:
+            value = binding["value"]
+            if value.startswith("file://"):
+                cache_path = evidence.parent / value.removeprefix("file://").lstrip("/")
+                cache_bytes = f"{value} stream bytes\n".encode()
+            else:
+                cache_path = evidence.parent / value
+                cache_bytes = f"{record['backend']} serialized program\n".encode()
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_bytes(cache_bytes)
+            cache_digest = "sha256:" + hashlib.sha256(cache_bytes).hexdigest()
+            backend_evidence[binding["backend_input_key"]] = {
+                "path": str(cache_path), "digest": cache_digest, "configuration_value": value,
+            }
+            record["backend_input_digests"][binding["backend_input_key"]] = cache_digest
+            if binding["backend_sidecar_key"]:
+                sidecar_value = f"{value}.sidecar"
+                sidecar_path = evidence.parent / sidecar_value
+                sidecar_bytes = json.dumps({"format": "migraphx-cache-v1", "program_digest": cache_digest}, sort_keys=True).encode()
+                sidecar_path.write_bytes(sidecar_bytes)
+                sidecar_digest = "sha256:" + hashlib.sha256(sidecar_bytes).hexdigest()
+                backend_evidence[binding["backend_sidecar_key"]] = {
+                    "path": str(sidecar_path), "digest": sidecar_digest, "configuration_value": sidecar_value,
+                }
+                record["backend_input_digests"][binding["backend_sidecar_key"]] = sidecar_digest
+        record["backend_input_evidence"] = backend_evidence
     if source4_mode:
         pair = canonicalize_pair(
             SOURCE4_CONFIG_PATH,
-            {SOURCE4_CONFIG_PATH: source4_config("amd")},
+            source4_configuration_files("amd"),
             SOURCE4_CONFIG_PATH,
-            {SOURCE4_CONFIG_PATH: source4_config("nvidia")},
+            source4_configuration_files("nvidia"),
             mappings,
         )
         canonical = data["baseline_catalog"]["canonical_acceptance"]
@@ -1070,7 +1283,29 @@ def _refresh_configurations(data):
         canonical["amd_configuration_bytes_digest"] = "sha256:" + hashlib.sha256(source4_config("amd")).hexdigest()
 
 
+def _record_empty_root(data, backend, field, path):
+    path = Path(path)
+    acceptance = data["acceptance_run"]
+    observations = acceptance.setdefault("empty_root_observations", [])
+    observations[:] = [item for item in observations if (item["backend"], item["field"]) != (backend, field)]
+    observations.append({
+        "backend": backend,
+        "field": field,
+        "path": str(path),
+        "before_entries": snapshot_tree(path)["entries"] if path.is_dir() else [],
+    })
+
+
 def _refresh_dependency_roots(data):
+    acceptance = data["acceptance_run"]
+    observed_roots = {(item["backend"], item["field"]) for item in acceptance.get("empty_root_observations", [])}
+    for backend, environment in acceptance["backend_environments"].items():
+        for field in ("ds_root", "package_staging_root"):
+            if (backend, field) not in observed_roots:
+                _record_empty_root(data, backend, field, environment[field])
+    if "dependency_transition_before" not in acceptance:
+        root = _evidence_root(data) / "deps-amd"
+        acceptance["dependency_transition_before"] = snapshot_tree(root)["entries"] if root.is_dir() else []
     for backend, environment in data["acceptance_run"]["backend_environments"].items():
         root = _evidence_root(data) / f"deps-{backend}"
         root.mkdir(parents=True, exist_ok=True)
@@ -1089,7 +1324,7 @@ def _refresh_runtime_inventory(data):
     resolutions = {}
     for prefix in ("", "vendor/probe/"):
         resolutions[f"factory-computed:{prefix}src/computed.c:type_name"] = ["v4l2h264enc"]
-        resolutions[f"dynamic-expression:{prefix}src/dynamic_config.c:path.c_str()"] = ["libprobe.so"]
+        resolutions[f"dynamic-expression:{prefix}src/dynamic_config.c:self->protoLib"] = ["libprobe.so"]
     document = json.dumps({"resolutions": resolutions}, sort_keys=True, separators=(",", ":")) + "\n"
     scanner = root / "commands" / "runtime-inventory"
     scanner.write_text(f"#!/bin/sh\nprintf '%s\\n' '{document}'\n")
@@ -1141,7 +1376,7 @@ def _refresh_confinement(data):
         path.write_text("#!/bin/sh\nexit 1\n")
         path.chmod(0o755)
     executable_paths = {
-        "/usr/bin/bash", "/usr/bin/cc", acceptance["inventory_frontend"]["path"],
+        "/usr/bin/bash", "/usr/bin/cc", "/usr/bin/docker", acceptance["inventory_frontend"]["path"],
         *(str(root / "commands" / name) for name in ("run", "make", "deepstream-app", "runtime-inventory")),
         *(str(root / "commands" / f"deny-{manager}") for manager in shim_managers),
         *dynamic_paths,
@@ -1165,15 +1400,26 @@ def _refresh_confinement(data):
         )
         shims.append({"manager": manager, "path": str(path), "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(), "execution": execution})
     acceptance["failure_shims_path"], acceptance["failure_shims_digest"] = write_manifest("failure-shims", {"shims": shims})
+    confinement = acceptance.get("driver_confinement")
+    network_observations = {"attempts": [{"operation": "connect", "denied": True}], "network_disabled": True}
+    package_observations = {"managers": [shim["manager"] for shim in shims], "all_denied": True}
+    if confinement:
+        network_observations = {
+            "attempts": [
+                {"operation": bound["event"]["operation"], "denied": bound["event"]["result"] == "denied", "source_path": bound["source_path"], "source_digest": bound["source_digest"]}
+                for bound in confinement["network_events"]
+            ],
+            "network_disabled": confinement["network_denied"],
+        }
+        package_observations = {
+            "managers": [result["manager"] for result in confinement["package_manager_probes"]],
+            "all_denied": confinement["package_managers_denied"],
+            "runs": confinement["package_manager_probes"],
+        }
     probe_observations = {
-        "empty_root_proof": {
-            "roots": [
-                {"backend": backend, "ds_root": environment["ds_root"], "package_staging_root": environment["package_staging_root"], "before_entries": []}
-                for backend, environment in acceptance["backend_environments"].items()
-            ]
-        },
-        "network_probe": {"attempts": [{"operation": "connect", "denied": True}], "network_disabled": True},
-        "package_manager_probe": {"managers": [shim["manager"] for shim in shims], "all_denied": True},
+        "empty_root_proof": {"roots": acceptance["empty_root_observations"]},
+        "network_probe": network_observations,
+        "package_manager_probe": package_observations,
         "runtime_probe": {
             "deps_root_visible": False,
             "environment_contains_deps_root": False,
@@ -1182,24 +1428,98 @@ def _refresh_confinement(data):
             "python": acceptance["runtime_python_closure"],
         },
         "dependency_transition": {
-            "before_entries": [],
+            "before_entries": acceptance["dependency_transition_before"],
             "sealed": True,
             "sealed_entries": snapshot_tree(Path(acceptance["deps_root"]))["entries"],
         },
     }
-    for prefix, observations in probe_observations.items():
-        rejected = prefix in {"network_probe", "package_manager_probe"}
-        execution = execute(
-            ["run", prefix, *(["--reject"] if rejected else [])],
-            cwd=root,
+    container = next((item for item in data["container_records"] if item.get("build_execution")), None)
+    if container:
+        runtime_observation = {
+            "deps_root_visible": False,
+            "environment_contains_deps_root": False,
+            "elf": [record["elf_dependencies"] for record in data["build_records"] if record["backend"] == "amd"],
+            "plugin": acceptance["runtime_plugin_closure"],
+            "python": acceptance["runtime_python_closure"],
+        }
+        source = (
+            "import json,os\n"
+            f"observation={runtime_observation!r}\n"
+            f"observation['deps_root_visible']=os.path.exists({acceptance['deps_root']!r})\n"
+            "observation['environment_contains_deps_root']='DEPS_ROOT' in os.environ\n"
+            "print(json.dumps(observation,sort_keys=True,separators=(',',':')))\n"
+        )
+        runtime_run = run_container(
+            image=container["image_reference"],
             evidence_root=root,
-            execution_id=f"probe-{prefix}",
+            execution_id="runtime-probe",
             acceptance_run_id=acceptance["id"],
             parent_execution_id="driver",
+            command=["/usr/bin/python3", "-c", source],
+            entrypoint="",
+            container_environment={"GPU_VENDOR": "amd"},
+            working_dir="/",
+            mounts=[
+                {"source": str(_prepare_host_tools(data) / source), "target": target, "read_only": True}
+                for source, target in (
+                    ("bin", "/bin"),
+                    ("usr/bin", "/usr/bin"),
+                    ("lib", "/lib"),
+                    ("lib64", "/lib64"),
+                    ("usr/lib/python3.12", "/usr/lib/python3.12"),
+                    ("usr/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu"),
+                )
+            ],
+            rocm_devices=True,
+            image_manifest_digest=container["image_digest"],
+            image_config_digest=container["config_digest"],
             environment=environment,
+            source_commit=data["evaluation_commit"],
+            source_tree_digest=data["baseline_catalog"]["source_tree_digest"],
         )
-        document = {"acceptance_run_id": acceptance["id"], "probe_id": prefix, "execution": execution, "observations": observations}
+        probe_observations["runtime_probe"] = json.loads(Path(runtime_run["in_container_output"]["stdout_path"]).read_text())
+        acceptance["runtime_probe_result"] = runtime_run
+    for prefix, observations in probe_observations.items():
+        if prefix == "runtime_probe" and container:
+            executions = [{"execution": runtime_run["execution"], "command": runtime_run["container_command"]}]
+            observation_mode = "canonical"
+        elif prefix == "network_probe" and confinement:
+            executions = [{"execution": confinement["network_probe"]["execution"], "command": confinement["network_probe"]["container_command"]}]
+            observation_mode = "events"
+        elif prefix == "package_manager_probe" and confinement:
+            executions = [{"execution": result["run"]["execution"], "command": result["run"]["container_command"]} for result in confinement["package_manager_probes"]]
+            observation_mode = "events"
+        else:
+            payload = json.dumps(observations, sort_keys=True, separators=(",", ":")) + "\n"
+            scanner = root / "commands" / f"probe-{prefix}"
+            scanner.write_text(f"#!/bin/sh\nprintf '%s' '{payload}'\n")
+            scanner.chmod(0o755)
+            execution = execute(
+                [str(scanner)],
+                cwd=root,
+                evidence_root=root,
+                execution_id=f"probe-{prefix}",
+                acceptance_run_id=acceptance["id"],
+                parent_execution_id="driver",
+                environment=environment,
+            )
+            executions = [{"execution": execution, "command": str(scanner)}]
+            observation_mode = "canonical"
+        document = {
+            "acceptance_run_id": acceptance["id"],
+            "probe_id": prefix,
+            "executions": executions,
+            "observation_mode": observation_mode,
+            "observations": observations,
+        }
         acceptance[f"{prefix}_path"], acceptance[f"{prefix}_digest"] = write_manifest(prefix, document)
+    probe_paths = [entry for entry in allowlist if "/commands/probe-" in entry["path"]]
+    existing_paths = {entry["path"] for entry in probe_paths}
+    for prefix in probe_observations:
+        path = root / "commands" / f"probe-{prefix}"
+        if path.is_file() and str(path) not in existing_paths:
+            allowlist.append({"path": str(path), "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()})
+    acceptance["host_allowlist_path"], acceptance["host_allowlist_digest"] = write_manifest("host-allowlist", {"executables": allowlist})
 
 
 def _refresh_asset_documents(data):
@@ -1256,6 +1576,32 @@ def _refresh_asset_documents(data):
     data["asset_documents"] = documents
 
 
+def _prepare_host_tools(data):
+    root = _evidence_root(data) / "host-tools"
+    if root.is_dir():
+        return root
+    root.parent.chmod(0o755)
+    for directory in ("bin", "usr/bin", "lib", "lib64", "usr/lib/python3.12", "usr/lib/x86_64-linux-gnu"):
+        (root / directory).mkdir(parents=True, exist_ok=True)
+    for directory in (root, root / "usr", *(root / name for name in ("bin", "usr/bin", "lib", "lib64", "usr/lib/python3.12", "usr/lib/x86_64-linux-gnu"))):
+        directory.chmod(0o755)
+    for binary in ("/bin/bash", "/bin/sh", "/usr/bin/python3", "/usr/bin/make"):
+        result = subprocess.run(["ldd", binary], check=True, capture_output=True, text=True).stdout
+        sources = [binary, *re.findall(r"=>\s*(/[^\s]+)", result), *re.findall(r"^\s*(/[^\s]+)", result, re.MULTILINE)]
+        for alias, target in re.findall(r"^\s*(\S+)\s*=>\s*(/[^\s]+)", result, re.MULTILINE):
+            sources.append(str(Path(target).parent / alias))
+        for source in dict.fromkeys(sources):
+            resolved = Path(source).resolve()
+            for logical in dict.fromkeys((source, str(resolved))):
+                destination = root / Path(logical).relative_to("/")
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(resolved, destination)
+    shutil.copytree("/usr/lib/python3.12", root / "usr/lib/python3.12", dirs_exist_ok=True)
+    for directory in (root, *(path for path in root.rglob("*") if path.is_dir() and not path.is_symlink())):
+        directory.chmod(0o755)
+    return root
+
+
 def _refresh_toolchains(data):
     for manifest in data["install_manifests"]:
         backend = manifest["backend"]
@@ -1288,11 +1634,32 @@ def _refresh_toolchains(data):
         environment["rocm_path" if backend == "amd" else "cuda_path"] = str(root)
 
 
+def _refresh_source4_stage_evidence(data):
+    for component in _iter_leaves(data["components"]):
+        for run in component["validation_runs"]:
+            if run["command"] != SOURCE4_COMMAND and run["kind"] != "stress":
+                continue
+            document = {
+                "run_id": run["run_id"],
+                "sources": {f"source{index}": {"decoded_frames": 10} for index in range(4)},
+                "pgie": {"detections": 4},
+                "tracker": {"track_ids": ["track0", "track1"]},
+                "sgie0": {"labels": 2},
+                "sgie1": {"labels": 2},
+                "tiled": {"frames": 10},
+            }
+            path = Path(run["evidence_root"]) / f"{run['run_id']}-stages.json"
+            path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+            run["stage_evidence"] = {"path": str(path), "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()}
+
+
 def refresh_acceptance(data):
+    _prepare_host_tools(data)
     _refresh_toolchains(data)
     _refresh_dependency_roots(data)
     _refresh_execution_evidence(data)
     _refresh_configurations(data)
+    _refresh_source4_stage_evidence(data)
     _refresh_stress_evidence(data)
     _refresh_asset_documents(data)
     frontend_path = shutil.which("clang") or "/usr/bin/clang"
@@ -1375,7 +1742,27 @@ def refresh_acceptance(data):
     _refresh_catalog_digest(data)
     _refresh_profiler_files(data)
     _refresh_elf_scans(data)
+    _refresh_baseline_registry(data)
     _refresh_detached_ledger(data)
+
+
+def _write_raw_result_binding(record, behavior_id, profile, sample, backend):
+    artifact = build_result_artifact(profile, sample, backend)
+    identity = _digest(sample).removeprefix("sha256:")[:20]
+    behavior_directory = re.sub(r"[^A-Za-z0-9_.-]+", "-", behavior_id)
+    directory = Path(record["evidence_root"]) / "raw-results" / behavior_directory
+    directory.mkdir(parents=True, exist_ok=True)
+    artifact_name = f"{identity}-{backend}.json"
+    artifact_path = directory / artifact_name
+    artifact_path.write_bytes(artifact["canonical_bytes"])
+    manifest = build_result_manifest(profile, sample, backend, artifact_name)
+    manifest_path = directory / f"{identity}-{backend}-manifest.json"
+    manifest_path.write_bytes(manifest["canonical_bytes"])
+    record.setdefault("raw_result_manifests", {})[behavior_id] = {
+        "path": str(manifest_path),
+        "digest": manifest["digest"],
+    }
+    return artifact
 
 
 def _refresh_numerical_bindings(data):
@@ -1387,29 +1774,72 @@ def _refresh_numerical_bindings(data):
     }
     samples = data.get("numerical_samples", {})
     updated_samples = {}
+    superseded = set()
     for component in _iter_leaves(data["components"]):
         for behavior in component["behaviors"]:
+            catalog_behavior = next(
+                record for record in data["baseline_catalog"]["behaviors"]
+                if record["component_id"] == component["id"] and record["behavior_id"] == behavior["id"]
+            )
+            evaluation_manifests = catalog_behavior.setdefault("evaluation_manifests", [])
             for oracle in behavior.get("oracles", []):
-                reference = baselines[oracle["reference_run_id"]]
+                key = (oracle["metric"], oracle["scope"])
+                if not any((entry["metric"], entry["scope"]) == key for entry in evaluation_manifests):
+                    evaluation_manifests.append({
+                        "metric": oracle["metric"],
+                        "scope": oracle["scope"],
+                        "document": copy.deepcopy(oracle["coverage"]),
+                        "reviewers": ["reviewer-a", "reviewer-b"],
+                    })
+                reference = baselines.get(oracle["reference_run_id"])
+                run = runs.get(oracle["measured"]["validation_run_id"])
+                if reference is None or run is None:
+                    oracle.setdefault("reference_raw_result_digest", DIGEST)
+                    oracle["measured"].setdefault("raw_result_digest", DIGEST)
+                    continue
                 if oracle["reference_digest"] == DIGEST:
                     oracle["reference_digest"] = reference["output_digest"]
-                run = runs[oracle["measured"]["validation_run_id"]]
                 if oracle["measured"]["result_digest"] == DIGEST:
                     oracle["measured"]["result_digest"] = run["result_digests"][oracle["measured"]["test_id"]]
                 old_digest = oracle["measured"]["raw_digest"]
-                sample = samples.get(old_digest)
+                sample = updated_samples.get(old_digest, samples.get(old_digest))
                 if sample is None:
+                    oracle.setdefault("reference_raw_result_digest", DIGEST)
+                    oracle["measured"].setdefault("raw_result_digest", DIGEST)
                     continue
-                if sample["reference_result_digest"] == DIGEST:
-                    sample["reference_result_digest"] = oracle["reference_digest"]
-                if sample["amd_result_digest"] == DIGEST:
-                    sample["amd_result_digest"] = oracle["measured"]["result_digest"]
+                profile = behavior["numerical_profile"]
+                reference_artifact = _write_raw_result_binding(reference, behavior["id"], profile, sample, "reference")
+                amd_artifact = _write_raw_result_binding(run, behavior["id"], profile, sample, "amd")
+                sample["reference_result_digest"] = reference_artifact["digest"]
+                sample["amd_result_digest"] = amd_artifact["digest"]
+                oracle["reference_raw_result_digest"] = reference_artifact["digest"]
+                oracle["measured"]["raw_result_digest"] = amd_artifact["digest"]
                 new_digest = _digest(sample)
+                if new_digest != old_digest:
+                    superseded.add(old_digest)
                 oracle["measured"]["raw_digest"] = new_digest
                 updated_samples[new_digest] = sample
+                _write_raw_result_binding(reference, behavior["id"], profile, sample, "reference")
+                _write_raw_result_binding(run, behavior["id"], profile, sample, "amd")
+                refresh_baseline(reference)
     for digest, sample in samples.items():
-        updated_samples.setdefault(digest, sample)
+        if digest not in superseded:
+            updated_samples.setdefault(digest, sample)
     data["numerical_samples"] = updated_samples
+
+
+def validate_ledger(data, full_parity=False, schema_path=None):
+    needs_bindings = any(
+        "reference_raw_result_digest" not in oracle or "raw_result_digest" not in oracle["measured"]
+        for component in _iter_leaves(data["components"])
+        for behavior in component["behaviors"]
+        for oracle in behavior.get("oracles", [])
+    )
+    if needs_bindings:
+        refresh_acceptance(data)
+    if schema_path is None:
+        return _validate_ledger(data, full_parity)
+    return _validate_ledger(data, full_parity, schema_path)
 
 
 def mark_passing(data, kind="unit", outcome="passed"):
@@ -1772,6 +2202,7 @@ def _refresh_repository_metadata(data):
     _refresh_catalog_digest(data)
     _refresh_profiler_files(data)
     _refresh_elf_scans(data)
+    _refresh_baseline_registry(data)
     _refresh_detached_ledger(data)
 
 
@@ -1971,11 +2402,44 @@ def _replace_artifact_bytes(data, backend, artifact_path, content):
     refresh_acceptance(data)
 
 
+def _static_app_fixture(backend):
+    key = (backend, "static-app")
+    if key not in ELF_FIXTURES:
+        temporary = tempfile.TemporaryDirectory(prefix=f"parity-app-{backend}-")
+        REPOSITORY_TEMPS.append(temporary)
+        root = Path(temporary.name)
+        source = root / "app.s"
+        output = root / "deepstream-app"
+        source.write_text(
+            '.section .note.deepstream,"a",@note\n.balign 4\n'
+            f'.long 11\n.long {len(backend)}\n.long 1\n'
+            '.ascii "DEEPSTREAM\\0"\n.byte 0\n'
+            f'.ascii "{backend}"\n.balign 4\n'
+            '.section .text\n'
+            f'.globl ds_gpu_backend_{backend}\n.type ds_gpu_backend_{backend},@function\n'
+            f'ds_gpu_backend_{backend}:\nxor %eax, %eax\nret\n'
+            '.globl _start\n_start:\n'
+            'mov $1, %rax\nmov $1, %rdi\nlea message(%rip), %rsi\nmov $12, %rdx\nsyscall\n'
+            'mov $35, %rax\nlea duration(%rip), %rdi\nxor %rsi, %rsi\nsyscall\n'
+            'mov $60, %rax\nxor %rdi, %rdi\nsyscall\n'
+            'message: .ascii "source4-ok\\n"\n'
+            'duration: .quad 0, 500000000\n'
+        )
+        subprocess.run(
+            ["cc", "-static-pie", "-nostdlib", "-Wl,--export-dynamic", "-x", "assembler", str(source), "-o", str(output)],
+            check=True,
+            capture_output=True,
+        )
+        ELF_FIXTURES[key] = output.read_bytes()
+    return ELF_FIXTURES[key]
+
+
 def _materialize_installs(data):
     for backend in ("amd", "nvidia"):
         temporary = tempfile.TemporaryDirectory(prefix=f"parity-install-{backend}-")
         REPOSITORY_TEMPS.append(temporary)
         root = Path(temporary.name)
+        _record_empty_root(data, backend, "ds_root", root)
         manifest = next(item for item in data["install_manifests"] if item["backend"] == backend)
         manifest["root"] = str(root)
         data["acceptance_run"]["backend_environments"][backend]["ds_root"] = str(root)
@@ -1985,11 +2449,14 @@ def _materialize_installs(data):
         staging = tempfile.TemporaryDirectory(prefix=f"parity-package-{backend}-")
         REPOSITORY_TEMPS.append(staging)
         data["acceptance_run"]["backend_environments"][backend]["package_staging_root"] = staging.name
+        _record_empty_root(data, backend, "package_staging_root", staging.name)
         for artifact in manifest["artifacts"]:
             path = root / artifact["path"]
             path.parent.mkdir(parents=True, exist_ok=True)
-            content = _elf_fixture(backend) if artifact["file_type"] == "elf" else source4_config(backend) if artifact["path"] == SOURCE4_CONFIG_PATH else b"probe payload\n"
+            content = _static_app_fixture(backend) if artifact["path"] == SOURCE4_APP_PATH else _elf_fixture(backend) if artifact["file_type"] == "elf" else source4_config(backend) if artifact["path"] == SOURCE4_CONFIG_PATH else b"probe payload\n"
             path.write_bytes(content)
+            if artifact["path"] == SOURCE4_APP_PATH:
+                path.chmod(0o755)
             digest = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
             artifact["digest"] = digest
             for record in data["build_records"]:
@@ -2016,13 +2483,40 @@ def source4_config(backend):
     return (
         "[application]\n"
         "enable-perf-measurement=true\n"
+        "[source0]\nuri=file:///streams/source0.h264\n"
+        "[source1]\nuri=file:///streams/source1.h264\n"
+        "[source2]\nuri=file:///streams/source2.h264\n"
+        "[source3]\nuri=file:///streams/source3.h264\n"
         "[streammux]\n"
         "batch-size=4\n"
         "gpu-id=0\n"
         "[primary-gie]\n"
-        "model-file=resnet.onnx\n"
+        "config-file=primary_gie.txt\n"
         f"model-engine-file={engine}\n"
+        "[secondary-gie0]\n"
+        "config-file=secondary_gie0.txt\n"
+        "[secondary-gie1]\n"
+        "config-file=secondary_gie1.txt\n"
+        "[tracker]\n"
+        "ll-lib-file=libtracker.so\n"
+        "tracker-type=IOU\n"
+        "[tiled-display]\n"
+        "rows=2\n"
+        "columns=2\n"
     ).encode()
+
+
+def source4_include_path(name):
+    return f"{Path(SOURCE4_CONFIG_PATH).parent}/{name}"
+
+
+def source4_include_config(name):
+    models = {
+        "primary_gie.txt": "resnet.onnx",
+        "secondary_gie0.txt": "secondary-car.onnx",
+        "secondary_gie1.txt": "secondary-plate.onnx",
+    }
+    return f"[property]\nmodel-file={models[name]}\n".encode()
 
 
 def _offline_release_asset(source_path, archive_path, members):
@@ -2076,6 +2570,9 @@ def _materialize_offline_release(data):
                 "libprobe.so": _elf_fixture("amd"),
                 "libcompanion.so": b"companion\n",
                 SOURCE4_CONFIG_PATH: source4_config("nvidia"),
+                source4_include_path("primary_gie.txt"): source4_include_config("primary_gie.txt"),
+                source4_include_path("secondary_gie0.txt"): source4_include_config("secondary_gie0.txt"),
+                source4_include_path("secondary_gie1.txt"): source4_include_config("secondary_gie1.txt"),
             },
         ),
         "https://example.invalid/amd-samples.deb": _offline_release_asset(
@@ -2083,9 +2580,34 @@ def _materialize_offline_release(data):
             root / "amd-samples.deb",
             {
                 "configs/amd/source4_1080p_dec_infer-resnet_tracker_sgie_tiled_display.txt": source4_config("amd"),
+                source4_include_path("primary_gie.txt"): source4_include_config("primary_gie.txt"),
+                source4_include_path("secondary_gie0.txt"): source4_include_config("secondary_gie0.txt"),
+                source4_include_path("secondary_gie1.txt"): source4_include_config("secondary_gie1.txt"),
             },
         ),
+        "https://example.invalid/model.onnx": {
+            "source_path": "deepstream_libraries/object_detection/model_inference.py",
+            "path": str(root / "model.onnx"),
+            "kind": "file",
+            "digest": "sha256:" + hashlib.sha256(b"onnx fixture\n").hexdigest(),
+            "members": [{
+                "path": "model.onnx",
+                "digest": "sha256:" + hashlib.sha256(b"onnx fixture\n").hexdigest(),
+                "exports": [],
+                "dynamic": [],
+            }],
+        },
     }
+    (root / "model.onnx").write_bytes(b"onnx fixture\n")
+
+
+def image_definition(package):
+    return (
+        "FROM scratch\n"
+        "COPY . /\n"
+        "ENV GPU_VENDOR=amd DEEPSTREAM_PACKAGE_DIGEST=" + package["package_digest"] + "\n"
+        f'ENTRYPOINT ["deepstream-app", "-c", "{SOURCE4_CONFIG_PATH}"]\n'
+    ).encode()
 
 
 def _materialize_container_manifests(data):
@@ -2094,80 +2616,66 @@ def _materialize_container_manifests(data):
     manifest_owner = next(item for item in data["install_manifests"] if item["backend"] == "amd")
     for index, container in enumerate(data["container_records"]):
         layout = evidence / f"oci-layout-{index}"
-        shutil.rmtree(layout, ignore_errors=True)
-        blobs = layout / "blobs" / "sha256"
-        blobs.mkdir(parents=True, exist_ok=True)
-        context_members = {"Dockerfile": b"FROM scratch\n"}
+        context = evidence / f"oci-context-{index}"
+        archive = evidence / f"oci-image-{index}.tar"
+        for path in (layout, context, archive):
+            if path.is_dir():
+                shutil.rmtree(path)
+            elif path.exists():
+                path.unlink()
+        context.mkdir(parents=True)
+        definition = image_definition(package)
+        (context / "Dockerfile").write_bytes(definition)
         for item in package["payload_entries"]:
-            context_members[item["path"]] = (Path(manifest_owner["root"]) / item["path"]).read_bytes()
-        context_path = evidence / f"oci-context-{index}.tar"
-        context_path.write_bytes(_tar_bytes(context_members))
-        container["context_path"] = str(context_path)
-        container["context_digest"] = "sha256:" + hashlib.sha256(context_path.read_bytes()).hexdigest()
-        container["context_entries"] = [
-            {
-                "path": path,
-                "digest": "sha256:" + hashlib.sha256(content).hexdigest(),
-                "type": "file",
-                "license": "Apache-2.0",
-                "reviewer": "test",
-            }
-            for path, content in context_members.items()
-        ]
-        layer = _tar_bytes({path: content for path, content in context_members.items() if path != "Dockerfile"})
-        config = {
-            "created": "2026-01-01T00:00:00Z",
-            "architecture": "amd64",
-            "os": "linux",
-            "config": {
-                "Entrypoint": ["deepstream-app"],
-                "Cmd": ["-c", SOURCE4_CONFIG_PATH],
-                "Env": ["GPU_VENDOR=amd", f"DEEPSTREAM_PACKAGE_DIGEST={package['package_digest']}"],
-            },
-            "rootfs": {"type": "layers", "diff_ids": ["sha256:" + hashlib.sha256(layer).hexdigest()]},
-        }
-        config_bytes = json.dumps(config, sort_keys=True, separators=(",", ":")).encode()
-        config_digest = "sha256:" + hashlib.sha256(config_bytes).hexdigest()
-        layer_digest = "sha256:" + hashlib.sha256(layer).hexdigest()
-        manifest = {
-            "schemaVersion": 2,
-            "mediaType": "application/vnd.oci.image.manifest.v1+json",
-            "config": {
-                "mediaType": "application/vnd.oci.image.config.v1+json",
-                "digest": config_digest,
-                "size": len(config_bytes),
-            },
-            "layers": [{
-                "mediaType": "application/vnd.oci.image.layer.v1.tar",
-                "digest": layer_digest,
-                "size": len(layer),
-            }],
-        }
-        manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
-        manifest_digest = "sha256:" + hashlib.sha256(manifest_bytes).hexdigest()
-        image_index = {
-            "schemaVersion": 2,
-            "mediaType": "application/vnd.oci.image.index.v1+json",
-            "manifests": [{
-                "mediaType": "application/vnd.oci.image.manifest.v1+json",
-                "digest": manifest_digest,
-                "size": len(manifest_bytes),
-                "platform": {"os": "linux", "architecture": "amd64"},
-                "annotations": {"org.deepstream.image.id": container["image_id"]},
-            }],
-        }
-        index_bytes = json.dumps(image_index, sort_keys=True, separators=(",", ":")).encode()
-        for digest, content in ((config_digest, config_bytes), (layer_digest, layer), (manifest_digest, manifest_bytes)):
-            (blobs / digest.removeprefix("sha256:")).write_bytes(content)
-        (layout / "oci-layout").write_text('{"imageLayoutVersion":"1.0.0"}')
-        (layout / "index.json").write_bytes(index_bytes)
+            source = Path(manifest_owner["root"]) / item["path"]
+            destination = context / item["path"]
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(source.read_bytes())
+            if source.stat().st_mode & 0o111:
+                destination.chmod(source.stat().st_mode)
+        image_reference = f"parity-acceptance:{index}-{hashlib.sha256(str(evidence).encode()).hexdigest()[:12]}"
+        build = build_image_classic(
+            context_path=context,
+            definition_path=context / "Dockerfile",
+            output_archive=archive,
+            output_layout=layout,
+            evidence_root=evidence,
+            execution_id=f"oci-build-{index}",
+            acceptance_run_id=data["acceptance_run"]["id"],
+            parent_execution_id="driver",
+            environment={"PATH": "/usr/bin:/bin"},
+            image_reference=image_reference,
+            image_id=container["image_id"],
+            source_commit=data["evaluation_commit"],
+            source_tree_digest=data["baseline_catalog"]["source_tree_digest"],
+        )
+        context_archive = evidence / f"oci-context-{index}.tar"
+        context_members = {"Dockerfile": definition}
+        for item in package["payload_entries"]:
+            context_members[item["path"]] = (context / item["path"]).read_bytes()
+        context_archive.write_bytes(_tar_bytes(context_members))
         container.update(
-            oci_layout_path=str(layout),
-            oci_index_digest="sha256:" + hashlib.sha256(index_bytes).hexdigest(),
-            image_digest=manifest_digest,
-            config_digest=config_digest,
-            layer_digests=[layer_digest],
-            diff_ids=["sha256:" + hashlib.sha256(layer).hexdigest()],
+            build_execution=build,
+            image_reference=image_reference,
+            oci_archive_path=str(archive),
+            context_path=str(context_archive),
+            context_digest="sha256:" + hashlib.sha256(context_archive.read_bytes()).hexdigest(),
+            context_entries=[
+                {
+                    "path": path,
+                    "digest": "sha256:" + hashlib.sha256(content).hexdigest(),
+                    "type": "file",
+                    "license": "Apache-2.0",
+                    "reviewer": "test",
+                }
+                for path, content in context_members.items()
+            ],
+            oci_layout_path=build["oci_layout_path"],
+            oci_index_digest=build["oci_index_digest"],
+            image_digest=build["image_manifest_digest"],
+            config_digest=build["image_config_digest"],
+            layer_digests=build["layer_digests"],
+            diff_ids=build["diff_ids"],
             package_digest=package["package_digest"],
             base_payload_entries=[],
         )
@@ -2179,6 +2687,7 @@ def _new_repository(data):
     temporary = tempfile.TemporaryDirectory(prefix="parity-mini-")
     REPOSITORY_TEMPS.append(temporary)
     root = Path(temporary.name)
+    root.chmod(0o755)
     _test_git(root, "init", "-q")
     _test_git(root, "config", "user.name", "Parity Test")
     _test_git(root, "config", "user.email", "parity@example.invalid")
@@ -2186,17 +2695,37 @@ def _new_repository(data):
         (root / directory).mkdir(parents=True, exist_ok=True)
     (root / "probe.c").write_text("int probe(void) { return 0; }\n")
     (root / "build/build.sh").write_text("#!/bin/sh\nset -eu\nprintf 'fixture acceptance driver\\n'\n")
-    (root / "includes/probe.h").write_text("int probe(void);\n")
-    (root / "Dockerfile").write_text("FROM scratch\n")
+    (root / "includes/probe.h").write_text(
+        "#define NVDSINFER_MAX_DIMS 8\n"
+        "struct NvDsInferDims { int numDims; int d[NVDSINFER_MAX_DIMS]; };\n"
+        "enum NvDsInferDataType { FLOAT = 0, HALF = 1 };\n"
+        "template<typename T> T probe_identity(T value);\n"
+        "int probe(void);\n"
+    )
+    (root / "Dockerfile").write_bytes(image_definition(data["package_records"][0]))
     (root / "example_prompts/probe.md").write_text("probe workflow\n")
     (root / "src/apps/probe/Makefile").write_text("all:\n\ttrue\n")
-    (root / "src/factory.c").write_text("GST_ELEMENT_REGISTER(probe);\n")
-    (root / "src/dynamic.c").write_text("dlopen(\"libprobe.so\", 0);\n")
+    (root / "src/factory.c").write_text("#define GST_ELEMENT_REGISTER(name) void register_##name(void) {}\nGST_ELEMENT_REGISTER(probe);\n")
+    (root / "src/dynamic.c").write_text("extern void *dlopen(const char *, int);\nvoid load_literal(void) { dlopen(\"libprobe.so\", 0); }\n")
     (root / "src/computed.c").write_text(
-        'type_name = g_strdup_printf("v4l2%senc", codec);\n'
-        'gst_element_register(plugin, type_name, 0, 0);\n'
+        'extern const char *g_strdup_printf(const char *, ...);\n'
+        'extern int gst_element_register(void *, const char *, int, int);\n'
+        'void register_computed(void *plugin, const char *codec) {\n'
+        '  char *type_name = (char *)g_strdup_printf("v4l2%senc", codec);\n'
+        '  gst_element_register(plugin, type_name, 0, 0);\n'
+        '}\n'
     )
-    (root / "src/dynamic_config.c").write_text("dlopen(path.c_str(), 0);\n")
+    (root / "src/dynamic_config.c").write_text(
+        'extern void *dlopen(const char *, int);\n'
+        'struct Broker { const char *protoLib; };\n'
+        'void load(struct Broker *self) { dlopen(self->protoLib, 0); }\n'
+    )
+    (root / "deepstream_libraries/object_detection").mkdir(parents=True, exist_ok=True)
+    (root / "deepstream_libraries/object_detection/model_inference.py").write_text(
+        "import urllib.request\n"
+        "url = 'https://example.invalid/' 'model.onnx'\n"
+        "urllib.request.urlretrieve(url)\n"
+    )
     (root / "src/fetch.cmake").write_text(
         "FetchContent_Declare(\n"
         "  repo-demo\n"
@@ -2294,6 +2823,13 @@ def _new_repository(data):
     _test_git(root, "add", CATALOG_RELPATH)
     _test_git(root, "commit", "-q", "-m", "parity fixture")
     (root / "vendor/probe").mkdir(parents=True, exist_ok=True)
+    for path in (root, *root.rglob("*")):
+        if path.is_symlink():
+            continue
+        if path.is_dir():
+            path.chmod(0o755)
+        else:
+            path.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
     _materialize_installs(data)
     _bind_commit(data, _test_git(root, "rev-parse", "HEAD"))
     refresh_acceptance(data)
@@ -2419,6 +2955,7 @@ def make_oracle(threshold):
         },
         "nan_inf_policy": "error",
     }
+    set_oracle_coverage(oracle, "tensor", sample, computed, {}, policy)
     if threshold != policy["threshold"]:
         oracle["relaxation_approval"] = {
             "reviewers": ["reviewer-a", "reviewer-b"],
@@ -2464,6 +3001,20 @@ def make_full_acceptance(data):
         package = next(item for item in data["package_records"] if item["backend"] == backend)
         package["artifacts"].append({"path": SOURCE4_CONFIG_PATH, "digest": DIGEST, "component_id": "probe"})
         package["payload_entries"].append({"path": SOURCE4_CONFIG_PATH, "digest": DIGEST})
+        node["installed_artifacts"][backend].append(SOURCE4_APP_PATH)
+        manifest["artifacts"].append({
+            "path": SOURCE4_APP_PATH,
+            "digest": DIGEST,
+            "component_id": "probe",
+            "file_type": "elf",
+            "backend_note": backend,
+            "backend_symbol": f"ds_gpu_backend_{backend}",
+        })
+        build["artifact_digests"][SOURCE4_APP_PATH] = DIGEST
+        build["dependency_free_artifacts"].append(SOURCE4_APP_PATH)
+        build["dependency_free_evidence"][SOURCE4_APP_PATH] = DIGEST
+        package["artifacts"].append({"path": SOURCE4_APP_PATH, "digest": DIGEST, "component_id": "probe"})
+        package["payload_entries"].append({"path": SOURCE4_APP_PATH, "digest": DIGEST})
     behavior = node["behaviors"][0]
     behavior["kind"] = "workflow"
     behavior["stress_required"] = True
@@ -2500,6 +3051,7 @@ def make_full_acceptance(data):
                 run["test_results"][0]["test_id"] = "source4-nvidia-sanity"
                 run["result_digests"] = {"source4-nvidia-sanity": DIGEST}
             run["artifact_digests"][SOURCE4_CONFIG_PATH] = DIGEST
+            run["artifact_digests"][SOURCE4_APP_PATH] = DIGEST
             runs.append(run)
     node["validation_runs"] = runs
     refresh_acceptance(data)
@@ -3036,7 +3588,7 @@ def add_header_leaf(data, name):
 
 
 def metric_oracle(profile, metric, scope, item, sample=None):
-    datatype = "UINT8" if profile == "image" else "FP32"
+    datatype = "UINT8" if profile in {"image", "segmentation", "codec"} else "FP32"
     policy = numerical_policy(profile, metric, datatype, item)
     sample = raw_evidence(profile) if sample is None else sample
     computed = compute_metric(
@@ -3069,6 +3621,7 @@ def metric_oracle(profile, metric, scope, item, sample=None):
         classifications=computed["classifications"],
         raw_digest=_digest(sample),
     )
+    set_oracle_coverage(oracle, profile, sample, computed, item, policy)
     if metric == "ID-switches-relative-increase":
         oracle["tracker_counts"] = computed["counts"]
     oracle.pop("relaxation_approval", None)
@@ -3115,6 +3668,7 @@ def test_baseline_record_digest_is_checked():
     data = ledger()
     mark_passing(data)
     data["baseline_runs"][0]["record_digest"] = DIGEST
+    _refresh_baseline_registry(data)
     with pytest.raises(ParityError, match="baseline record digest mismatch"):
         validate_ledger(data)
 
@@ -3224,6 +3778,7 @@ def test_performance_workload_must_match_baseline():
     mark_passing(data, "performance")
     data["baseline_runs"][0]["workload_digest"] = "sha256:" + "1" * 64
     refresh_baseline(data["baseline_runs"][0])
+    _refresh_baseline_registry(data)
     with pytest.raises(ParityError, match="performance workload mismatch"):
         validate_ledger(data)
 
@@ -3380,6 +3935,160 @@ def test_tracker_zero_baseline_rule_is_enforced():
         validate_ledger(data)
 
 
+def specialized_metric_cases():
+    def instance(mask, score=None):
+        result = {"instance_id": "i0", "class_id": "car", "mask": mask}
+        if score is not None:
+            result["score"] = score
+        return result
+
+    matching_instances = {
+        "shape": [4],
+        "reference": [instance([1, 1, 0, 0], 0.9)],
+        "amd": [instance([1, 1, 0, 0], 0.9)],
+        "annotation": [instance([1, 1, 0, 0])],
+    }
+    mismatching_instances = copy.deepcopy(matching_instances)
+    mismatching_instances["amd"][0]["mask"] = [0, 1, 1, 0]
+    matching_reid = {
+        "annotation": {"identity": "person0"},
+        "reference": [{"gallery_id": "g0", "identity": "person0", "score": 0.9}],
+        "amd": [{"gallery_id": "g0", "identity": "person0", "score": 0.9}],
+    }
+    mismatching_reid = copy.deepcopy(matching_reid)
+    mismatching_reid["amd"][0]["identity"] = "person1"
+    matching_vectors = {"shape": [2], "reference": [1.0, 2.0], "amd": [1.0, 2.0], "annotation": [0.0, 0.0], "valid": [True]}
+    mismatching_vectors = copy.deepcopy(matching_vectors)
+    mismatching_vectors["amd"] = [2.0, 2.0]
+    return [
+        ("instance-ap-v1", "AP", matching_instances, mismatching_instances),
+        ("instance-pq-v1", "PQ", matching_instances, mismatching_instances),
+        ("reid-rank1-v1", "Rank-1", matching_reid, mismatching_reid),
+        ("ocr-cer-v1", "CER", {"reference": "abc", "amd": "abc", "annotation": "abc"}, {"reference": "abc", "amd": "axc", "annotation": "abc"}),
+        ("ocr-wer-v1", "WER", {"reference": "two words", "amd": "two words", "annotation": "two words"}, {"reference": "two words", "amd": "two other", "annotation": "two words"}),
+        ("optical-flow-epe-v1", "EPE", matching_vectors, mismatching_vectors),
+        ("reprojection-error-v1", "reprojection-error", matching_vectors, mismatching_vectors),
+        ("trajectory-error-v1", "trajectory-error", matching_vectors, mismatching_vectors),
+    ]
+
+
+@pytest.mark.parametrize("comparator,metric,matching,mismatching", specialized_metric_cases())
+def test_specialized_comparators_discriminate_regressions(comparator, metric, matching, mismatching):
+    def collection(record):
+        return {
+            "collection_id": "specialized",
+            "dataset_digest": DIGEST,
+            "annotation_digest": DIGEST,
+            "reference_result_digest": CUDA_REFERENCE_RESULT_DIGEST,
+            "amd_result_digest": AMD_TEST_RESULT_DIGEST,
+            "records": [{"id": "sample0", **copy.deepcopy(record)}],
+        }
+
+    policy = {"comparator": comparator, "nan_inf_policy": "error"}
+    matching_collection = {**collection(matching), "binding_datatype": "FP32"}
+    computed = compute_metric("other", metric, "overall", matching_collection, policy)
+    assert computed["value"] == 0
+    assert compute_metric("other", metric, "overall", collection(mismatching), policy)["value"] > 0
+    oracle = {"metric": metric, "scope": "overall"}
+    classes = ["car"] if comparator.startswith("instance-") else ["person0"] if comparator == "reid-rank1-v1" else []
+    set_oracle_coverage(oracle, "other", matching_collection, computed, {"numerical_classes": classes}, policy)
+    for backend in ("reference", "amd"):
+        artifact = build_result_artifact("other", matching_collection, backend)
+        manifest = build_result_manifest("other", matching_collection, backend, f"{backend}.json")
+        validate_result_manifest("other", matching_collection, backend, manifest["canonical_bytes"], artifact["canonical_bytes"])
+    validate_coverage(matching_collection, oracle["coverage"], "other", metric, "overall", computed)
+    if classes:
+        validate_class_scopes(oracle["coverage"], computed, {"max_error": 0}, "overall")
+
+
+@pytest.mark.parametrize("comparator,metric,matching,mismatching", specialized_metric_cases()[:3])
+def test_specialized_class_coverage_and_thresholds(comparator, metric, matching, mismatching):
+    class_name = "person0" if comparator == "reid-rank1-v1" else "car"
+    scope = f"class:{class_name}"
+    sample = {
+        "collection_id": "specialized-class",
+        "dataset_digest": DIGEST,
+        "annotation_digest": DIGEST,
+        "binding_datatype": "FP32",
+        "reference_result_digest": CUDA_REFERENCE_RESULT_DIGEST,
+        "amd_result_digest": AMD_TEST_RESULT_DIGEST,
+        "records": [{"id": "sample0", **copy.deepcopy(matching)}],
+    }
+    policy = {"comparator": comparator, "nan_inf_policy": "error"}
+    computed = compute_metric("other", metric, scope, sample, policy)
+    oracle = {"metric": metric, "scope": scope}
+    set_oracle_coverage(oracle, "other", sample, computed, {"numerical_classes": [class_name]}, policy)
+    validate_coverage(sample, oracle["coverage"], "other", metric, scope, computed)
+    validate_class_scopes(oracle["coverage"], computed, {"max_error": 0}, scope)
+
+
+def test_instance_specialized_oracles_pass_full_ledger():
+    data = ledger()
+    mark_passing(data)
+    set_numerical_profile(data, "other", classes=["car"])
+    item = data["components"][0]["behaviors"][0]
+    matching = specialized_metric_cases()[0][2]
+    sample = {
+        "collection_id": "instance-ledger",
+        "evidence_path": "instance.json",
+        "dataset_digest": DIGEST,
+        "annotation_digest": DIGEST,
+        "binding_datatype": "FP32",
+        "reference_result_digest": CUDA_REFERENCE_RESULT_DIGEST,
+        "amd_result_digest": AMD_TEST_RESULT_DIGEST,
+        "records": [{"id": "sample0", **copy.deepcopy(matching)}],
+    }
+    data["numerical_samples"] = {}
+    _register_numerical_sample(data, sample)
+    specs = [{
+        "metric": "AP",
+        "scope": scope,
+        "units": "percentage-point",
+        "aggregation": "max-absolute-difference",
+        "comparator": "instance-ap-v1",
+        "comparator_version": "1",
+        "binding_datatype": "FP32",
+        "threshold": {"max_error": 0},
+        "minimum_samples": 1,
+        "reviewers": ["reviewer-a", "reviewer-b"],
+        "distribution_digest": DIGEST,
+    } for scope in ("overall", "class:car")]
+    data["baseline_catalog"]["behaviors"][0]["specialized_oracles"] = specs
+    refresh_catalog(data)
+    item["oracles"] = [specialized_oracle(spec, "other", sample, item) for spec in specs]
+    validate_ledger(data)
+
+
+def test_ssim_rejects_error_threshold_direction():
+    data = ledger()
+    mark_passing(data)
+    set_numerical_profile(data, "codec")
+    item = data["components"][0]["behaviors"][0]
+    spec = {
+        "metric": "ssim",
+        "scope": "overall",
+        "units": "ratio",
+        "aggregation": "per-frame-minimum",
+        "comparator": "ssim-v1",
+        "comparator_version": "1",
+        "binding_datatype": "UINT8",
+        "significant_bits": 8,
+        "threshold": {"max_error": 0.01},
+        "minimum_samples": 1,
+        "reviewers": ["reviewer-a", "reviewer-b"],
+        "distribution_digest": DIGEST,
+    }
+    data["baseline_catalog"]["behaviors"][0]["specialized_oracles"] = [spec]
+    refresh_catalog(data)
+    sample = raw_evidence("codec")
+    sample["records"] = [{"id": "frame0", "shape": [2], "reference": [0, 255], "amd": [0, 255]}]
+    data["numerical_samples"] = {}
+    _register_numerical_sample(data, sample)
+    item["oracles"] = [specialized_oracle(spec, "codec", sample, item)]
+    with pytest.raises(ParityError, match="specialized threshold direction mismatch"):
+        validate_ledger(data)
+
+
 def test_specialized_numerical_policy_passes():
     data = ledger()
     mark_passing(data)
@@ -3421,6 +4130,7 @@ def test_specialized_numerical_policy_passes():
         value=computed["value"], sample_count=computed["sample_count"], raw_digest=raw_digest,
         scope_values=computed["scope_values"], classifications=computed["classifications"],
     )
+    set_oracle_coverage(oracle, "codec", sample, computed, data["components"][0]["behaviors"][0], spec)
     oracle.pop("relaxation_approval", None)
     data["components"][0]["behaviors"][0]["oracles"] = [oracle]
     validate_ledger(data)
@@ -3592,6 +4302,7 @@ def test_stale_baseline_is_rejected():
     mark_passing(data)
     data["baseline_runs"][0]["source_commit"] = "2" * 40
     refresh_baseline(data["baseline_runs"][0])
+    _refresh_baseline_registry(data)
     with pytest.raises(ParityError, match="stale baseline"):
         validate_ledger(data)
 
@@ -3727,7 +4438,8 @@ def test_int8_quantized_tensor_policy_passes():
     mark_passing(data)
     set_numerical_profile(data, "tensor")
     sample = tensor_evidence()
-    sample["records"] = [{"id": "int8", "shape": [2], "reference": [1, 2], "amd": [1, 3]}]
+    sample["binding_datatype"] = "INT8"
+    sample["records"] = [{"id": "int8", "binding_id": "output0", "shape": [2], "reference": [1, 2], "amd": [1, 3]}]
     data["numerical_samples"] = {}
     raw_digest = _register_numerical_sample(data, sample)
     policy = numerical_policy("tensor", "elementwise-error", "INT8")
@@ -3750,6 +4462,7 @@ def test_int8_quantized_tensor_policy_passes():
         scope_values=computed["scope_values"], classifications=computed["classifications"],
     )
     oracle["sample_count"] = computed["sample_count"]
+    set_oracle_coverage(oracle, "tensor", sample, computed, {}, policy)
     oracle.pop("relaxation_approval", None)
     data["components"][0]["behaviors"][0]["oracles"] = [oracle]
     validate_ledger(data)
@@ -3919,10 +4632,19 @@ def test_two_host_amd_endpoints_are_supported_and_checked():
     data["evaluation_platforms"].append(second)
     behavior = data["components"][0]["behaviors"][0]
     behavior["two_host_required"] = True
+    behavior["two_host_test_ids"] = ["rdma-register", "rdma-a-b", "rdma-b-a", "rdma-ordering"]
     data["baseline_catalog"]["behaviors"][0]["two_host_required"] = True
+    data["baseline_catalog"]["behaviors"][0]["two_host_test_ids"] = copy.deepcopy(behavior["two_host_test_ids"])
     run = next(run for run in data["components"][0]["validation_runs"] if run["run_id"] == "amd-integration")
     run["endpoint_platform_ids"] = ["amd-test", "amd-second"]
     run["rdma_interfaces"] = {"amd-test": "rdma0", "amd-second": "rdma1"}
+    for test_id in behavior["two_host_test_ids"]:
+        test = copy.deepcopy(run["test_results"][0])
+        test["test_id"] = test_id
+        test["endpoint_platform_ids"] = copy.deepcopy(run["endpoint_platform_ids"])
+        test["rdma_interfaces"] = copy.deepcopy(run["rdma_interfaces"])
+        run["test_results"].append(test)
+        run["result_digests"][test_id] = DIGEST
     refresh_catalog(data)
     _materialize_container_manifests(data)
     _refresh_repository_metadata(data)
@@ -3940,6 +4662,7 @@ def test_bare_gitlink_object_mirror_is_supported():
     bare = Path(temporary.name) / "mirror.git"
     subprocess.run(["git", "clone", "--bare", "-q", data["acceptance_run"]["gitlink_roots"]["vendor/probe"], str(bare)], check=True)
     data["acceptance_run"]["gitlink_roots"]["vendor/probe"] = str(bare)
+    _refresh_baseline_registry(data)
     _refresh_detached_ledger(data)
     validate_ledger(data, full_parity=True)
 
@@ -4020,6 +4743,83 @@ def test_raw_object_and_tracker_comparators_pass(profile, classes, metrics):
     validate_ledger(data)
 
 
+def specialized_oracle(spec, profile, sample, item):
+    computed = compute_metric(profile, spec["metric"], spec["scope"], sample, {**spec, "nan_inf_policy": "error"})
+    oracle = make_oracle(copy.deepcopy(spec["threshold"]))
+    oracle.update(
+        metric=spec["metric"],
+        scope=spec["scope"],
+        aggregation=spec["aggregation"],
+        units=spec["units"],
+        binding_datatype=spec["binding_datatype"],
+        comparator=spec["comparator"],
+        comparator_version=spec["comparator_version"],
+        policy={"name": "catalog-specialized-numerical-policy", "version": "1", "digest": _digest(spec)},
+        policy_threshold=copy.deepcopy(spec["threshold"]),
+        sample_count=computed["sample_count"],
+    )
+    oracle["measured"].update(
+        value=computed["value"],
+        sample_count=computed["sample_count"],
+        scope_values=computed["scope_values"],
+        classifications=computed["classifications"],
+        raw_digest=_digest(sample),
+    )
+    set_oracle_coverage(oracle, profile, sample, computed, item, spec)
+    oracle.pop("relaxation_approval", None)
+    return oracle
+
+
+def test_raw_result_artifact_substitution_is_rejected():
+    data = ledger()
+    mark_passing(data)
+    set_numerical_profile(data, "tensor")
+    item = data["components"][0]["behaviors"][0]
+    item["oracles"] = [make_oracle(numerical_policy("tensor", "elementwise-error", "FP32")["threshold"])]
+    refresh_acceptance(data)
+    sample = tensor_evidence()
+    sample["records"][0]["amd"] = [1.0]
+    data["numerical_samples"] = {}
+    raw_digest = _register_numerical_sample(data, sample)
+    item["oracles"][0]["measured"]["raw_digest"] = raw_digest
+    with pytest.raises(ParityError, match="raw result binding"):
+        validate_ledger(data)
+
+
+def test_evaluation_coverage_requires_every_image_plane():
+    data = ledger()
+    mark_passing(data)
+    set_numerical_profile(data, "image", image_operation="lossless", pixel_format="NV12", significant_bits=8)
+    item = data["components"][0]["behaviors"][0]
+    sample = raw_evidence("image")
+    sample["records"].append({"id": "plane1", "plane_id": "UV", "shape": [2], "reference": [128, 128], "amd": [128, 128]})
+    oracle = metric_oracle("image", "pixel-max-abs-error", "per-plane-per-pixel", item, sample)
+    oracle["coverage"]["records"].pop()
+    oracle["coverage"].pop("manifest_digest")
+    oracle["coverage"]["manifest_digest"] = _digest(oracle["coverage"])
+    data["numerical_samples"] = {}
+    item["oracles"] = [oracle]
+    item["oracles"][0]["measured"]["raw_digest"] = _register_numerical_sample(data, sample)
+    with pytest.raises(ParityError, match="record key-set mismatch"):
+        validate_ledger(data)
+
+
+def test_fp32_manifest_cannot_claim_fp16_tolerance():
+    data = ledger()
+    mark_passing(data)
+    set_numerical_profile(data, "tensor")
+    policy = numerical_policy("tensor", "elementwise-error", "FP16")
+    oracle = make_oracle(policy["threshold"])
+    oracle.update(
+        binding_datatype="FP16",
+        policy={key: policy[key] for key in ("name", "version", "digest")},
+        policy_threshold=copy.deepcopy(policy["threshold"]),
+    )
+    data["components"][0]["behaviors"][0]["oracles"] = [oracle]
+    with pytest.raises(ParityError, match="physical output datatype mismatch"):
+        validate_ledger(data)
+
+
 def test_resize_image_comparators_pass():
     data = ledger()
     mark_passing(data)
@@ -4037,6 +4837,7 @@ def test_fp16_impossible_raw_value_is_rejected():
     mark_passing(data)
     set_numerical_profile(data, "tensor")
     sample = tensor_evidence()
+    sample["binding_datatype"] = "FP16"
     sample["records"][0]["amd"] = [1e308]
     data["numerical_samples"] = {}
     raw_digest = _register_numerical_sample(data, sample)
@@ -4048,6 +4849,10 @@ def test_fp16_impossible_raw_value_is_rejected():
         policy_threshold=copy.deepcopy(policy["threshold"]),
     )
     oracle["measured"]["raw_digest"] = raw_digest
+    for record in oracle["coverage"]["records"]:
+        record["binding_datatype"] = "FP16"
+    oracle["coverage"].pop("manifest_digest")
+    oracle["coverage"]["manifest_digest"] = _digest(oracle["coverage"])
     data["components"][0]["behaviors"][0]["oracles"] = [oracle]
     with pytest.raises(ParityError, match="representable|round-trip"):
         validate_ledger(data)

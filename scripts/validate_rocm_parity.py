@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
+import ast as python_ast
 import hashlib
 import io
 import json
@@ -27,6 +28,8 @@ from scripts.rocm_config import canonicalize_configuration, canonicalize_pair, c
 from scripts.rocm_execution import validate_execution_record
 from scripts.rocm_numerical import compute_metric, normalized_elementwise_error, validate_tensor_datatype
 from scripts.rocm_oci_evidence import inspect_oci_layout
+from scripts.rocm_oci_runtime import _tree_identity
+from scripts.rocm_results import validate_class_scopes, validate_coverage, validate_result_manifest
 
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "docs/design/rocm-parity.schema.json"
 CATALOG_RELPATH = "docs/design/rocm-baseline.catalog.json"
@@ -287,6 +290,7 @@ def _check_catalog(data: dict[str, Any], index: dict[str, dict[str, Any]]) -> tu
             for field in ("kind", "numerical_profile", "required_asset_ids"):
                 _fail(behavior[field] == record[field], f"catalog {field} mismatch for {component['id']}:{behavior['id']}")
             _fail(behavior.get("two_host_required", False) == record.get("two_host_required", False), f"catalog two-host requirement mismatch for {behavior['id']}")
+            _fail(behavior.get("two_host_test_ids", []) == record.get("two_host_test_ids", []), f"catalog two-host test identity mismatch for {behavior['id']}")
             _fail(component["validation_profile"]["required_run_kinds"] == record["required_run_kinds"], f"catalog run-kind mismatch for {component['id']}")
             _fail(behavior.get("performance_required", False) == record["performance_required"], f"catalog performance requirement mismatch for {behavior['id']}")
             _fail(behavior.get("stress_required", False) == record["stress_required"], f"catalog stress requirement mismatch for {behavior['id']}")
@@ -297,7 +301,7 @@ def _check_catalog(data: dict[str, Any], index: dict[str, dict[str, Any]]) -> tu
             if component["portability"] == "nvidia-only":
                 _fail(record.get("nvidia_only_criterion") in NVIDIA_ONLY_CRITERIA, f"invalid NVIDIA-only catalog criterion for {component['id']}")
                 _fail(component["applicability_evidence"].get("criterion") == record["nvidia_only_criterion"], f"NVIDIA-only criterion mismatch for {component['id']}")
-            for field in ("image_operation", "pixel_format", "significant_bits"):
+            for field in ("image_operation", "pixel_format", "significant_bits", "container_bits", "significant_shift", "packed_format", "planes", "plane_roles", "field_datatypes"):
                 if field in record or field in behavior:
                     _fail(behavior.get(field) == record.get(field), f"catalog {field} mismatch for {behavior['id']}")
     prs = {}
@@ -378,14 +382,29 @@ def _check_configuration(record: dict[str, Any], mappings: list[dict[str, Any]],
     _fail(record["configuration_canonicalizer_digest"] == canonicalizer_digest(), f"configuration canonicalizer mismatch for {label}")
     _fail(record["configuration_mappings_digest"] == _digest(mappings), f"configuration mapping identity mismatch for {label}")
     try:
-        result = canonicalize_configuration(record["configuration_path"], files, record["backend"], mappings)
+        result = canonicalize_configuration(record["configuration_path"], files, record["backend"], mappings, record["configuration_include_roots"])
     except ValueError as error:
         raise ParityError(f"invalid configuration for {label}: {error}") from error
     _fail(result["source_files"] == raw_identities, f"configuration include/source coverage mismatch for {label}")
     _fail(result["digest"] == record["configuration_digest"], f"semantic configuration mismatch for {label}")
+    for binding in result["execution_bindings"]:
+        for field, configured_value in (("backend_input_key", binding["value"]), ("backend_sidecar_key", f"{binding['value']}.sidecar")):
+            key = binding[field]
+            if not key:
+                continue
+            evidence = record["backend_input_evidence"].get(key)
+            _fail(evidence is not None and evidence["configuration_value"] == configured_value, f"execution input configuration mismatch for {label}:{key}")
+            _fail(_file_digest(Path(evidence["path"])) == evidence["digest"] == record["backend_input_digests"].get(key), f"execution input digest mismatch for {label}:{key}")
 
 
 def _check_baseline_runs(data: dict[str, Any], platforms: dict[str, Any]) -> dict[str, Any]:
+    acceptance = data["acceptance_run"]
+    registry = _json_evidence(acceptance["baseline_registry_path"], acceptance["baseline_registry_digest"], "baseline registry")
+    expected_registry = {
+        "registry_id": "baseline-registry",
+        "runs": {run["run_id"]: run["record_digest"] for run in data["baseline_runs"]},
+    }
+    _fail(registry == expected_registry, "baseline registry coverage or digest mismatch")
     runs = data["baseline_runs"]
     _unique([run["run_id"] for run in runs], "baseline run IDs")
     result = {}
@@ -394,7 +413,7 @@ def _check_baseline_runs(data: dict[str, Any], platforms: dict[str, Any]) -> dic
         _fail(run["expected"] == run["passed"] + run["failed"] + run["unverified"], f"baseline count mismatch for {run['run_id']}")
         _fail(run["outcome"] == "passed" and run["failed"] == 0 and run["unverified"] == 0, f"unpassed baseline {run['run_id']}")
         _check_junit(run["evidence_root"], {"junit_path": run["junit_path"], "junit_digest": run["junit_digest"], "test_id": run["run_id"], "expected": run["expected"], "failed": run["failed"], "unverified": run["unverified"], "passed": run["passed"], "outcome": run["outcome"]}, run["run_id"], run["backend"])
-        execution = _check_execution(run)
+        execution = _check_execution(run, acceptance_run_id="baseline-registry")
         _check_configuration(run, data["baseline_catalog"]["configuration_mappings"], run["run_id"])
         _fail(_file_digest(Path(execution["invocation"]["stdout_path"])) == run["output_digest"], f"baseline output digest mismatch for {run['run_id']}")
         _fail(run["record_digest"] == _digest({key: value for key, value in run.items() if key != "record_digest"}), f"baseline record digest mismatch for {run['run_id']}")
@@ -459,19 +478,22 @@ def _check_junit(evidence_root: str, test: dict[str, Any], component_id: str, ba
     _fail(expected - failed - unverified == test["passed"], f"JUnit passed count mismatch for {test['test_id']}")
 
 
-def _check_execution(record: dict[str, Any], parent_execution_id: str | None = None, require_success: bool = True) -> dict[str, Any]:
+def _check_execution(record: dict[str, Any], parent_execution_id: str | None = None, require_success: bool = True, acceptance_run_id: str | None = None, check_command: bool = True) -> dict[str, Any]:
+    _fail(acceptance_run_id is not None, "missing expected execution acceptance identity")
     execution = record["execution"]
     try:
         evidence = validate_execution_record(
             execution,
-            acceptance_run_id=execution["acceptance_run_id"],
+            acceptance_run_id=acceptance_run_id,
             expected_execution_id=execution["execution_id"],
             parent_execution_id=parent_execution_id,
             require_success=require_success,
         )
     except (KeyError, OSError, ValueError) as error:
         raise ParityError(f"invalid execution evidence for {execution.get('execution_id', 'unknown')}: {error}") from error
-    _fail(evidence["invocation"]["command"] == record["command"], "execution command mismatch")
+    if check_command:
+        expected_command = evidence["invocation"]["container_command"] if evidence["invocation"]["execution_backend"] == "oci" else evidence["invocation"]["command"]
+        _fail(expected_command == record["command"], "execution command mismatch")
     return evidence
 
 
@@ -488,6 +510,18 @@ def _check_allowed_executable(execution: dict[str, Any], allowed_paths: set[str]
             _fail(str(candidate.resolve()) in allowed_paths, f"executable is not allowlisted: {candidate.resolve()}")
             return
     _fail(False, f"executable is not present in recorded PATH: {executable}")
+
+
+def _check_container_cleanup(run: dict[str, Any], acceptance_run_id: str, allowed_paths: set[str]) -> None:
+    cleanup = run.get("cleanup_execution")
+    _fail(cleanup is not None, f"missing container cleanup evidence for {run['execution']['execution_id']}")
+    execution = _check_execution(
+        {"execution": cleanup},
+        run["execution"]["execution_id"],
+        acceptance_run_id=acceptance_run_id,
+        check_command=False,
+    )
+    _check_allowed_executable(execution, allowed_paths)
 
 
 def _check_test_results(component: dict[str, Any], run: dict[str, Any], evaluation_commit: str, behavior_ids: set[str]) -> None:
@@ -517,7 +551,7 @@ def _check_test_results(component: dict[str, Any], run: dict[str, Any], evaluati
         else:
             _fail(test["unverified"] > 0 and "unverified_reason" in test, f"unverified outcome without reason for {test['test_id']}")
         _check_junit(run["evidence_root"], test, component["id"], run["backend"])
-        execution = _check_execution(test, run["execution"]["execution_id"], test["outcome"] == "passed" and test["evidence_role"] != "negative")
+        execution = _check_execution(test, run["execution"]["execution_id"], test["outcome"] == "passed" and test["evidence_role"] != "negative", run["acceptance_run_id"])
         if test["evidence_role"] == "negative" or test["outcome"] == "failed":
             _fail(execution["terminal"]["exit_code"] != 0, f"expected child rejection/failure missing for {test['test_id']}")
         _fail(_file_digest(Path(execution["invocation"]["stdout_path"])) == run["result_digests"][test["test_id"]], f"raw test result digest mismatch for {test['test_id']}")
@@ -560,13 +594,13 @@ def numerical_policy(profile: str, metric: str, datatype: str, behavior: dict[st
         significant_bits = behavior.get("significant_bits")
         _fail(operation in {"lossless", "color-conversion", "resize"}, "missing image operation policy")
         _fail(bool(behavior.get("pixel_format")) and significant_bits is not None, "missing image format policy")
-        if datatype == "FP32":
+        if datatype in {"FP16", "FP32"}:
             _fail(operation == "resize", "floating-point image policy applies only to resize")
-            threshold = {"atol": 1e-5, "rtol": 1e-4, "max_normalized_error": 1}
+            threshold = {"atol": 1e-3, "rtol": 1e-2, "max_normalized_error": 1} if datatype == "FP16" else {"atol": 1e-5, "rtol": 1e-4, "max_normalized_error": 1}
             common.update(units="normalized-error", aggregation="max-normalized-element-error", comparator="paired-element-v1")
         else:
             threshold = {"max_error": 0 if operation == "lossless" else 1 if operation == "color-conversion" else 2 * (2 ** max(0, significant_bits - 8))}
-            common.update(units="container-bit-LSB", aggregation="max-per-plane-per-pixel", comparator="plane-error-v1")
+            common.update(units="significant-bit-LSB", aggregation="max-per-plane-per-pixel", comparator="plane-error-v1")
     elif profile == "image" and metric == "psnr":
         _fail(behavior.get("image_operation") == "resize", "PSNR policy applies only to resize")
         threshold = {"min_value": 50}
@@ -581,7 +615,7 @@ def numerical_policy(profile: str, metric: str, datatype: str, behavior: dict[st
         _fail(threshold is not None, f"unknown canonical numerical policy for {profile}/{metric}/{datatype}")
         if profile == "tracker" and metric == "ID-switches-relative-increase":
             common.update(units="relative-increase", aggregation="sequence-total", comparator="tracker-id-switches-v1")
-    identity = {"profile": profile, "metric": metric, "datatype": datatype, "threshold": threshold, "behavior": {key: behavior.get(key) for key in ("image_operation", "pixel_format", "significant_bits")}, "comparison_protocol": protocol}
+    identity = {"profile": profile, "metric": metric, "datatype": datatype, "threshold": threshold, "behavior": {key: behavior.get(key) for key in ("image_operation", "pixel_format", "significant_bits", "container_bits", "significant_shift", "packed_format", "planes", "plane_roles", "field_datatypes")}, "comparison_protocol": protocol}
     return {"name": f"deepstream-rocm-{profile}-{metric}", "version": "1", "digest": _digest(identity), "threshold": threshold, **common}
 
 
@@ -647,6 +681,26 @@ def _requires_relaxation(policy: dict[str, float], actual: dict[str, float]) -> 
     return "min_value" in policy and actual["min_value"] < policy["min_value"]
 
 
+def _check_raw_result_binding(record: dict[str, Any], behavior_id: str, profile: str, collection: dict[str, Any], backend: str) -> dict[str, Any]:
+    binding = record.get("raw_result_manifests", {}).get(behavior_id)
+    _fail(binding is not None, f"missing {backend} raw result manifest for {behavior_id}")
+    evidence_root = Path(record["evidence_root"]).resolve()
+    manifest_path = Path(binding["path"])
+    _fail(manifest_path.is_absolute() and manifest_path.resolve().is_relative_to(evidence_root), f"escaping {backend} raw result manifest for {behavior_id}")
+    _fail(_file_digest(manifest_path) == binding["digest"], f"{backend} raw result manifest digest mismatch for {behavior_id}")
+    manifest_bytes = manifest_path.read_bytes()
+    try:
+        manifest = json.loads(manifest_bytes)
+        _fail(isinstance(manifest, dict), f"invalid {backend} raw result manifest for {behavior_id}")
+        artifact_path = manifest_path.parent / manifest["raw_result_path"]
+        _fail(artifact_path.resolve().is_relative_to(evidence_root), f"escaping {backend} raw result artifact for {behavior_id}")
+        artifact_bytes = artifact_path.read_bytes()
+        validate_result_manifest(profile, collection, backend, manifest_bytes, artifact_bytes)
+    except (KeyError, TypeError, UnicodeError, json.JSONDecodeError, OSError, ValueError) as error:
+        raise ParityError(f"invalid {backend} raw result binding for {behavior_id}: {error}") from error
+    return manifest
+
+
 def _check_numerical(component: dict[str, Any], behavior: dict[str, Any], catalog_record: dict[str, Any], baseline_runs: dict[str, Any], current_runs: dict[str, Any], numerical_samples: dict[str, Any]) -> None:
     oracles = behavior.get("oracles", [])
     actual = [(oracle["metric"], oracle["scope"]) for oracle in oracles]
@@ -655,15 +709,29 @@ def _check_numerical(component: dict[str, Any], behavior: dict[str, Any], catalo
     _fail(len({oracle["measured"]["raw_digest"] for oracle in oracles}) == 1, f"numerical metric family uses multiple raw collections for {behavior['id']}")
     _fail(len({oracle["reference_run_id"] for oracle in oracles}) == 1, f"numerical metric family uses multiple CUDA runs for {behavior['id']}")
     _fail(len({oracle["measured"]["validation_run_id"] for oracle in oracles}) == 1, f"numerical metric family uses multiple AMD runs for {behavior['id']}")
+    evaluation_entries = catalog_record.get("evaluation_manifests", [])
+    evaluation = {(entry["metric"], entry["scope"]): entry for entry in evaluation_entries}
+    _fail(len(evaluation) == len(evaluation_entries) and set(evaluation) == set(actual), f"evaluation manifest coverage mismatch for {behavior['id']}")
     specialized = {(record["metric"], record["scope"]): record for record in catalog_record.get("specialized_oracles", [])}
     profile = behavior["numerical_profile"]
     for oracle in oracles:
         key = (oracle["metric"], oracle["scope"])
+        evaluation_entry = evaluation[key]
+        coverage_document = oracle["coverage"]
+        _fail(len(set(evaluation_entry["reviewers"])) == 2 and evaluation_entry["document"] == coverage_document, f"unreviewed or unpinned evaluation manifest for {behavior['id']}:{key}")
         if profile in {"codec", "audio", "other"}:
             spec = specialized[key]
             policy = {**spec, "name": "catalog-specialized-numerical-policy", "version": "1", "digest": _digest(spec)}
             for field in ("units", "aggregation", "comparator", "comparator_version", "binding_datatype"):
                 _fail(oracle[field] == spec[field], f"specialized policy {field} mismatch for {behavior['id']}")
+            quality_comparator = spec["comparator"] in {"psnr-v1", "ssim-v1"}
+            upper_bounds = {"max_error", "max_normalized_error", "max_value"}
+            _fail(
+                ("min_value" in spec["threshold"] and not upper_bounds.intersection(spec["threshold"]))
+                if quality_comparator
+                else (bool(upper_bounds.intersection(spec["threshold"])) and "min_value" not in spec["threshold"]),
+                f"specialized threshold direction mismatch for {behavior['id']}:{spec['comparator']}",
+            )
         else:
             policy = numerical_policy(profile, oracle["metric"], oracle["binding_datatype"], behavior)
             for field in ("units", "aggregation", "comparator", "comparator_version"):
@@ -692,8 +760,11 @@ def _check_numerical(component: dict[str, Any], behavior: dict[str, Any], catalo
             _fail(len(set(approval.get("reviewers", []))) == 2 and bool(approval.get("distributional_evidence")), f"unapproved numerical relaxation for {behavior['id']}")
         sample = numerical_samples.get(measured["raw_digest"])
         _fail(sample is not None and _digest(sample) == measured["raw_digest"], f"unresolved {profile} evidence for {behavior['id']}")
-        _fail(sample["reference_result_digest"] == oracle["reference_digest"], f"{profile} reference binding mismatch for {behavior['id']}")
-        _fail(sample["amd_result_digest"] == measured["result_digest"], f"{profile} result binding mismatch for {behavior['id']}")
+        reference_manifest = _check_raw_result_binding(reference, behavior["id"], profile, sample, "reference")
+        amd_manifest = _check_raw_result_binding(run, behavior["id"], profile, sample, "amd")
+        _fail(sample["reference_result_digest"] == oracle["reference_raw_result_digest"] == reference_manifest["raw_result_digest"], f"{profile} reference artifact binding mismatch for {behavior['id']}")
+        _fail(sample["amd_result_digest"] == measured["raw_result_digest"] == amd_manifest["raw_result_digest"], f"{profile} AMD artifact binding mismatch for {behavior['id']}")
+        _fail(oracle["binding_datatype"] == reference_manifest["output_binding_datatype"] == amd_manifest["output_binding_datatype"], f"{profile} physical output datatype mismatch for {behavior['id']}")
         _relative_path(sample["evidence_path"], f"raw {profile} evidence")
         raw_path = Path(run["evidence_root"]) / sample["evidence_path"]
         _fail(_file_digest(raw_path) == measured["raw_digest"], f"physical {profile} raw evidence digest mismatch for {behavior['id']}")
@@ -711,6 +782,9 @@ def _check_numerical(component: dict[str, Any], behavior: dict[str, Any], catalo
         }
         try:
             expected = compute_metric(profile, oracle["metric"], oracle["scope"], sample, comparator_policy)
+            validate_coverage(sample, coverage_document, profile, oracle["metric"], oracle["scope"], expected)
+            if profile in {"detector", "classifier", "segmentation"} or comparator_policy.get("comparator") in {"instance-ap-v1", "instance-pq-v1", "reid-rank1-v1"}:
+                validate_class_scopes(coverage_document, expected, threshold, oracle["scope"])
         except (KeyError, ValueError, OverflowError) as error:
             raise ParityError(f"invalid {profile} raw evidence for {behavior['id']}: {error}") from error
         _fail(measured["sample_count"] == oracle["sample_count"] == expected["sample_count"] and expected["sample_count"] >= policy["minimum_samples"], f"oracle sample count mismatch for {behavior['id']}")
@@ -721,7 +795,7 @@ def _check_numerical(component: dict[str, Any], behavior: dict[str, Any], catalo
         if oracle["metric"] == "ID-switches-relative-increase":
             counts = oracle.get("tracker_counts")
             _fail(counts is not None and counts == expected["counts"], f"tracker count evidence mismatch for {behavior['id']}")
-        if any(key in threshold for key in ("max_error", "max_normalized_error")):
+        if oracle["metric"] != "ID-switches-relative-increase" and any(key in threshold for key in ("max_error", "max_normalized_error")):
             _fail(value >= 0, f"negative error measurement for {behavior['id']}")
         if "max_error" in threshold:
             _fail(value <= threshold["max_error"], f"numerical threshold missed for {behavior['id']}")
@@ -871,7 +945,9 @@ def _check_stress(component: dict[str, Any], behavior: dict[str, Any], run: dict
     _fail(raw["terminal"] == {"exit_code": 0, "early_exit": False}, f"stress terminal failure for {behavior_id}")
     _fail(not raw["gpu_errors"] and not raw["sanitizer_findings"] and not raw["leak_findings"], f"stress GPU/sanitizer/leak finding for {behavior_id}")
     _fail(raw["run"] == {key: value for key, value in stress.items() if key != "raw_digest"}, f"stress raw execution mismatch for {behavior_id}")
-    output_path = Path(run["evidence_root"]) / raw["output_path"]
+    _relative_path(raw["output_path"], f"stress output for {behavior_id}")
+    output_path = (Path(run["evidence_root"]) / raw["output_path"]).resolve()
+    _fail(output_path.is_relative_to(Path(run["evidence_root"]).resolve()), f"stress output escapes evidence root for {behavior_id}")
     output = output_path.read_bytes()
     _fail("sha256:" + hashlib.sha256(output).hexdigest() == raw["output_digest"], f"stress output stream digest mismatch for {behavior_id}")
     expected_outputs = {(record["cycle"], source) for record in cycles for source in sources}
@@ -926,6 +1002,16 @@ def _check_behavior(component: dict[str, Any], behavior: dict[str, Any], assets:
             and bool(_passing_test_ids([run], "amd", behavior["id"], run["kind"]))
         ]
         _fail(bool(two_host_runs), f"missing two-host AMD evidence for {behavior_id}")
+        required_ids = set(behavior.get("two_host_test_ids", []))
+        _fail(bool(required_ids), f"missing two-host test ID policy for {behavior_id}")
+        for test_id in required_ids:
+            matching = [
+                test for run in two_host_runs for test in run["test_results"]
+                if test["test_id"] == test_id and test["outcome"] == "passed"
+                and test.get("endpoint_platform_ids") == run["endpoint_platform_ids"]
+                and test.get("rdma_interfaces") == run["rdma_interfaces"]
+            ]
+            _fail(bool(matching), f"missing two-host test {test_id} for {behavior_id}")
     for run in component["validation_runs"]:
         if any(behavior["id"] in test["behavior_ids"] for test in run["test_results"]):
             for asset_id in behavior["required_asset_ids"]:
@@ -1101,7 +1187,7 @@ def _check_binary_artifact(manifest: dict[str, Any], artifact: dict[str, Any]) -
     _fail(Path(artifact["path"]).name == expected_filename, f"wheel filename/tag mismatch for {artifact['path']}")
     native_members = wheel["native_elf_members"]
     if native_members:
-        _fail(wheel_metadata.get("Root-Is-Purelib", "").lower() == "false" and any(tag != "py3-none-any" for tag in tags), f"native wheel tagged as pure Python for {artifact['path']}")
+        _fail(wheel_metadata.get("Root-Is-Purelib", "").lower() == "false" and "py3-none-any" not in tags, f"native wheel tagged as pure Python for {artifact['path']}")
     actual_members = {}
     for member in native_members:
         inspection = member["inspection"]
@@ -1291,7 +1377,7 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
         environment = environments[record["backend"]]
         _fail(record["root"] == environment["ds_root"] and record["sysroot"] == environment["deps_root"], f"build environment mismatch for {record['backend']}")
         _fail(record["source_commit"] == data["evaluation_commit"] and record["acceptance_run_id"] == acceptance["id"], "stale/unbound build record")
-        _check_execution(record, data["acceptance_run"]["driver_execution"]["execution_id"])
+        _check_execution(record, data["acceptance_run"]["driver_execution"]["execution_id"], acceptance_run_id=data["acceptance_run"]["id"])
         _fail(record["source_digest"] == data["baseline_catalog"]["source_tree_digest"], "build source digest mismatch")
         for component_id in record["component_ids"]:
             _fail(component_id in index and index[component_id]["node_type"] == "leaf", f"invalid build component {component_id}")
@@ -1419,7 +1505,7 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
     for record in data["package_records"]:
         backend = record["backend"]
         _fail(record["source_commit"] == data["evaluation_commit"], "stale package record")
-        _check_execution(record, data["acceptance_run"]["driver_execution"]["execution_id"])
+        _check_execution(record, data["acceptance_run"]["driver_execution"]["execution_id"], acceptance_run_id=data["acceptance_run"]["id"])
         manifest = next((item for item in data["install_manifests"] if item["id"] == record["install_manifest_id"]), None)
         _fail(manifest is not None and manifest["backend"] == backend, "package manifest/backend mismatch")
         for field in ("digest", "runtime_name", "runtime_version", "gpu_architecture", "toolchain"):
@@ -1471,11 +1557,11 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
         for asset_id in record["asset_ids"]:
             _fail(backend != "amd" or assets[asset_id]["amd_use"]["allowed"], f"AMD use denied for {asset_id}")
             _fail(assets[asset_id]["redistribution"]["allowed"], f"redistribution denied for {asset_id}")
+    for manifest in data["install_manifests"]:
+        _fail(manifest["digest"] == _digest({key: value for key, value in manifest.items() if key != "digest"}), f"install manifest content digest mismatch for {manifest['backend']}")
+    for package in data["package_records"]:
+        _fail(package["package_digest"] == _digest({key: value for key, value in package.items() if key not in {"package_digest", "execution"}}), f"package content digest mismatch for {package['backend']}")
     if full_parity:
-        for manifest in data["install_manifests"]:
-            _fail(manifest["digest"] == _digest({key: value for key, value in manifest.items() if key != "digest"}), f"install manifest content digest mismatch for {manifest['backend']}")
-        for package in data["package_records"]:
-            _fail(package["package_digest"] == _digest({key: value for key, value in package.items() if key not in {"package_digest", "execution"}}), f"package content digest mismatch for {package['backend']}")
         _fail(set(packages) == {"amd", "nvidia"}, "full parity requires current AMD and NVIDIA packages")
         for backend, package in packages.items():
             _check_physical_package(manifests[backend], package, acceptance["backend_environments"][backend]["package_staging_root"])
@@ -1536,7 +1622,7 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
                 _fail(len(matches) == 1 and dependency["resolved_path"] == matches[0], f"dynamic dependency resolution mismatch for {backend}:{dependency['needed']}")
             if dynamic_edges:
                 dynamic_scan = record["dynamic_scan"]
-                execution = _check_execution(dynamic_scan, acceptance["driver_execution"]["execution_id"])
+                execution = _check_execution(dynamic_scan, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"])
                 output_path = Path(dynamic_scan["output_path"])
                 _fail(_file_digest(output_path) == dynamic_scan["output_digest"], f"dynamic scanner output digest mismatch for {backend}")
                 try:
@@ -1560,8 +1646,7 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
             }
             for via in objects:
                 via_edges = [dependency for dependency in record["elf_dependencies"] if dependency.get("via") == via]
-                if not via_edges:
-                    continue
+                _fail(bool(via_edges) or not objects[via]["needed"], f"missing transitive dependency edges for {backend}:{via}")
                 _fail({dependency["needed"] for dependency in via_edges} == set(objects[via]["needed"]), f"transitive DT_NEEDED mismatch for {backend}:{via}")
                 for dependency in via_edges:
                     _fail(dependency["relationship"] == "transitive" and dependency["resolved_path"] in objects, f"invalid transitive dependency edge for {backend}:{via}")
@@ -1618,13 +1703,33 @@ def _clang_public_declarations(path: str, content: bytes, clang_path: str, clang
             check=False,
             capture_output=True,
         )
-    if result.returncode != 0:
-        raise ParityError(f"Clang AST extraction failed for {path}: {result.stderr.decode(errors='replace')}")
+        preprocessor = subprocess.run(
+            [clang_path, "-x", "c++-header", "-std=c++17", "-Wno-everything", *clang_arguments, "-dM", "-E", str(source)],
+            check=False,
+            capture_output=True,
+        )
+    if result.returncode != 0 or preprocessor.returncode != 0:
+        raise ParityError(f"Clang AST extraction failed for {path}: {result.stderr.decode(errors='replace')} {preprocessor.stderr.decode(errors='replace')}")
     try:
         tree = json.loads(result.stdout)
     except json.JSONDecodeError as error:
         raise ParityError(f"invalid Clang AST for {path}") from error
     declarations = []
+    for match in re.finditer(rb"(?m)^#define\s+([A-Za-z_]\w*)([^\n]*)", preprocessor.stdout):
+        name = match.group(1).decode()
+        declaration = match.group(0).decode()
+        offset = content.find(declaration.encode())
+        if offset < 0:
+            continue
+        declarations.append({
+            "name": name,
+            "qualified_name": name,
+            "kind": "MacroDefinition",
+            "offset": max(0, offset),
+            "declaration": declaration,
+            "pure_virtual": False,
+            "const": False,
+        })
 
     def location(node: dict[str, Any]) -> int | None:
         loc = node.get("loc", {})
@@ -1641,7 +1746,12 @@ def _clang_public_declarations(path: str, content: bytes, clang_path: str, clang
             nested_parents = [*parents, name]
         nested_function = in_function or kind in {"FunctionDecl", "CXXMethodDecl", "ConstructorDecl", "DestructorDecl"}
         offset = location(node)
-        if not in_function and offset is not None and name and not node.get("isImplicit", False) and kind in {"FunctionDecl", "CXXMethodDecl", "VarDecl", "TypedefDecl", "TypeAliasDecl"}:
+        public_kinds = {
+            "FunctionDecl", "CXXMethodDecl", "VarDecl", "TypedefDecl", "TypeAliasDecl",
+            "EnumDecl", "EnumConstantDecl", "CXXRecordDecl", "RecordDecl", "FieldDecl",
+            "ClassTemplateDecl", "FunctionTemplateDecl", "TypeAliasTemplateDecl", "UsingDecl",
+        }
+        if not in_function and offset is not None and name and not node.get("isImplicit", False) and kind in public_kinds:
             begin = node.get("range", {}).get("begin", {}).get("offset", offset)
             end = node.get("range", {}).get("end", {}).get("offset", offset)
             declaration = content[begin:min(len(content), end + 1)].decode(errors="replace")
@@ -1653,6 +1763,9 @@ def _clang_public_declarations(path: str, content: bytes, clang_path: str, clang
                 "declaration": declaration,
                 "pure_virtual": bool(node.get("isPure", False)),
                 "const": bool(node.get("const", False)),
+                "type": node.get("type", {}).get("qualType"),
+                "value": node.get("value"),
+                "complete_definition": bool(node.get("completeDefinition", False)),
             })
         for child in node.get("inner", []):
             if isinstance(child, dict):
@@ -1660,6 +1773,97 @@ def _clang_public_declarations(path: str, content: bytes, clang_path: str, clang
 
     visit(tree, [], False)
     return declarations
+
+
+def _clang_dynamic_loads(path: str, content: bytes, clang_path: str, clang_arguments: list[str]) -> list[tuple[int, str]]:
+    with tempfile.TemporaryDirectory(prefix="rocm-inventory-loads-") as temporary:
+        source = Path(temporary) / posixpath.basename(path)
+        source.write_bytes(content)
+        result = subprocess.run(
+            [clang_path, "-x", "c++", "-std=c++17", "-fsyntax-only", "-Wno-everything", *clang_arguments, "-Xclang", "-ast-dump=json", str(source)],
+            check=False,
+            capture_output=True,
+        )
+    if result.returncode != 0:
+        raise ParityError(f"Clang dynamic-load extraction failed for {path}: {result.stderr.decode(errors='replace')}")
+    try:
+        tree = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise ParityError(f"invalid Clang dynamic-load AST for {path}") from error
+    loads = []
+
+    def visit(node: dict[str, Any]) -> None:
+        if node.get("kind") == "CallExpr":
+            inner = node.get("inner", [])
+            callee_name = ""
+            if inner:
+                callee = inner[0]
+                callee_name = callee.get("name") or callee.get("referencedDecl", {}).get("name", "")
+                if not callee_name:
+                    for child in callee.get("inner", []):
+                        if child.get("kind") == "DeclRefExpr":
+                            callee_name = child.get("name") or child.get("referencedDecl", {}).get("name", "")
+                            break
+            if callee_name in {"dlopen", "dlmopen"} and len(inner) > 1:
+                argument_index = 1 if callee_name == "dlmopen" and len(inner) > 2 else 0
+                argument = inner[argument_index + 1]
+                begin = argument.get("range", {}).get("begin", {}).get("offset")
+                end_location = argument.get("range", {}).get("end", {})
+                end = end_location.get("offset")
+                if isinstance(begin, int) and isinstance(end, int):
+                    end += max(0, (end_location.get("tokLen") or 1) - 1)
+                    expression = content[begin:end + 1].decode(errors="replace").strip()
+                    loads.append((begin, expression))
+        for child in node.get("inner", []):
+            if isinstance(child, dict):
+                visit(child)
+
+    visit(tree)
+    return loads
+
+
+def _python_expression(node: python_ast.AST, constants: dict[str, Any]) -> tuple[str | None, str]:
+    expression = python_ast.unparse(node)
+    try:
+        value = python_ast.literal_eval(node)
+        return value if isinstance(value, str) else None, expression
+    except (ValueError, TypeError, SyntaxError):
+        if isinstance(node, python_ast.Name) and node.id in constants:
+            value = constants[node.id]
+            return (value if isinstance(value, str) else None), expression
+        if isinstance(node, python_ast.BinOp) and isinstance(node.op, python_ast.Add):
+            left, _ = _python_expression(node.left, constants)
+            right, _ = _python_expression(node.right, constants)
+            if left is not None and right is not None:
+                return left + right, expression
+        return None, expression
+
+
+def _python_dynamic_inventory(path: str, text: str) -> tuple[list[tuple[int, str]], list[dict[str, Any]]]:
+    try:
+        tree = python_ast.parse(text, filename=path)
+    except SyntaxError as error:
+        raise ParityError(f"invalid Python source for {path}: {error}") from error
+    constants = {}
+    for node in python_ast.walk(tree):
+        if isinstance(node, python_ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], python_ast.Name):
+            _, expression = _python_expression(node.value, constants)
+            try:
+                constants[node.targets[0].id] = python_ast.literal_eval(node.value)
+            except (ValueError, TypeError, SyntaxError):
+                constants[node.targets[0].id] = expression
+    loads = []
+    downloads = []
+    for node in python_ast.walk(tree):
+        if not isinstance(node, python_ast.Call) or not node.args:
+            continue
+        name = python_ast.unparse(node.func)
+        if name.endswith("CDLL"):
+            loads.append((node.col_offset, python_ast.unparse(node.args[0])))
+        if name.startswith(("requests.", "httpx.", "urllib.")) or name.rsplit(".", 1)[-1] in {"urlretrieve", "urlopen"}:
+            value, expression = _python_expression(node.args[0], constants)
+            downloads.append({"url": value, "expression": expression, "offset": node.col_offset})
+    return loads, downloads
 
 
 def _archive_member_bytes(path: Path, archive_format: str, member_path: str) -> bytes | None:
@@ -1687,6 +1891,20 @@ def _offline_member_bytes(asset: dict[str, Any], member_path: str) -> bytes:
     content = _archive_member_bytes(path, inspection_format, member_path)
     _fail(content is not None, f"missing configuration member {member_path}")
     return content
+
+
+def _offline_configuration_files(asset: dict[str, Any], root_member: str) -> dict[str, bytes]:
+    inspection = inspect_archive(Path(asset["path"]))
+    files = {}
+    for entry in inspection["entries"]:
+        if entry["type"] != "file" or not entry["path"].endswith(".txt"):
+            continue
+        logical_path = SOURCE4_CONFIG_PATH if entry["path"] == root_member else entry["path"]
+        content = _archive_member_bytes(Path(asset["path"]), inspection["format"], entry["path"])
+        _fail(content is not None, f"missing configuration member {entry['path']}")
+        files[logical_path] = content
+    _fail(SOURCE4_CONFIG_PATH in files, f"missing source4 root configuration {root_member}")
+    return files
 
 
 def _release_inventory(url: str, asset: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1830,13 +2048,13 @@ def _source_inventory(
             }
             for match in re.finditer(r"(?m)^\s*(?:const\s+)?(?:char|gchar)\s*\*\s*([A-Za-z_]\w*)\s*=\s*(\"[^\"]+\")", text):
                 definitions[match.group(1)] = match.group(2)
-            load_sites = []
-            for match in re.finditer(r"\bdlopen\s*\(\s*([A-Za-z_]\w*(?:\.c_str\(\))?|\"[^\"]+\"|'[^']+')", text):
-                load_sites.append((match.start(), match.group(1)))
-            for match in re.finditer(r"\bdlmopen\s*\(\s*[^,]+,\s*([A-Za-z_]\w*(?:\.c_str\(\))?|\"[^\"]+\"|'[^']+')", text):
-                load_sites.append((match.start(), match.group(1)))
-            for match in re.finditer(r"\b(?:ctypes\.)?CDLL\s*\(\s*([A-Za-z_]\w*|\"[^\"]+\"|'[^']+')", text):
-                load_sites.append((match.start(), match.group(1)))
+            python_downloads = []
+            if relative_path.endswith((".c", ".cc", ".cpp", ".cxx")):
+                load_sites = _clang_dynamic_loads(path, content, clang_path, clang_arguments)
+            elif relative_path.endswith(".py"):
+                load_sites, python_downloads = _python_dynamic_inventory(path, text)
+            else:
+                load_sites = []
             for offset, expression in load_sites:
                 resolved = definitions.get(expression, expression)
                 literal = resolved[1:-1] if resolved.startswith(("\"", "'")) else None
@@ -1910,6 +2128,21 @@ def _source_inventory(
                     if url not in emitted_release_urls:
                         emit_release(url, asset)
                         emitted_release_urls.add(url)
+            for download in python_downloads:
+                expression = download["expression"]
+                url = download["url"] or (resolved_urls or {}).get(f"{path}:{expression}")
+                _fail(bool(url), f"unresolved Python download URL for {path}:{expression}")
+                _fail(urlsplit(url).scheme in {"http", "https"}, f"unsupported Python download URL for {path}:{url}")
+                records.append({"id": f"url/{path}/python-{download['offset']}", "category": "url", "origin": f"url:{path}:{url}", "digest": _digest(url)})
+                archive_url = urlsplit(url).path.endswith((".deb", ".tbz2", ".whl", ".tar.gz", ".zip", ".tar", ".tar.xz", ".tar.bz2"))
+                records.append({"id": f"release/{path}/python-{download['offset']}", "category": "release", "origin": f"release:{path}:{url}", "digest": _digest(url)})
+                asset = (offline_assets or {}).get(url)
+                _fail(asset is not None, f"missing offline input asset for {url}")
+                if not archive_url:
+                    _fail(asset.get("kind") == "file", f"non-archive download requires file evidence for {url}")
+                if url not in emitted_release_urls:
+                    emit_release(url, asset)
+                    emitted_release_urls.add(url)
             if posixpath.basename(path).startswith("source4_") and path.endswith(".txt"):
                 records.append({"id": f"sample/{path}", "category": "sample", "origin": f"sample:{path}", "digest": digest})
             if (relative_path.startswith("src/apps/") and relative_path.endswith(("Makefile", "CMakeLists.txt"))) or (relative_path.startswith("src/service-maker/sources/apps/") and relative_path.endswith(("CMakeLists.txt", ".py"))):
@@ -2050,14 +2283,32 @@ def _json_evidence(path_value: str, digest: str, label: str) -> dict[str, Any]:
     return value
 
 
-def _check_probe(acceptance: dict[str, Any], prefix: str, require_success: bool = True) -> dict[str, Any]:
+def _check_probe(acceptance: dict[str, Any], prefix: str, require_success: bool = True, allowed_paths: set[str] | None = None) -> dict[str, Any]:
     document = _json_evidence(acceptance[f"{prefix}_path"], acceptance[f"{prefix}_digest"], prefix)
     _fail(document["acceptance_run_id"] == acceptance["id"] and document["probe_id"] == prefix, f"{prefix} identity mismatch")
-    command = f"run {prefix}" + ("" if require_success else " --reject")
-    evidence = _check_execution({**document, "command": command}, acceptance["driver_execution"]["execution_id"], require_success)
-    if not require_success:
-        _fail(evidence["terminal"]["exit_code"] != 0, f"{prefix} rejection missing")
+    for item in document["executions"]:
+        evidence = _check_execution(item, acceptance["driver_execution"]["execution_id"], require_success, acceptance["id"])
+        if allowed_paths is not None:
+            _check_allowed_executable(evidence, allowed_paths)
+        if not require_success:
+            _fail(evidence["terminal"]["exit_code"] != 0, f"{prefix} rejection missing")
+        if document["observation_mode"] == "canonical":
+            expected = json.dumps(document["observations"], sort_keys=True, separators=(",", ":")).encode() + b"\n"
+            _fail(Path(evidence["terminal"]["stdout_path"]).read_bytes() == expected, f"{prefix} stdout/observation mismatch")
     return document["observations"]
+
+
+def _check_source4_stage_evidence(run: dict[str, Any], canonical: dict[str, Any]) -> None:
+    evidence = run.get("stage_evidence")
+    _fail(evidence is not None, f"missing source4 stage evidence for {run['run_id']}")
+    document = _json_evidence(evidence["path"], evidence["digest"], f"source4 stages for {run['run_id']}")
+    _fail(document.get("run_id") == run["run_id"], f"source4 stage run identity mismatch for {run['run_id']}")
+    _fail(set(document.get("sources", {})) == set(canonical["source_ids"]), f"source4 stage source coverage mismatch for {run['run_id']}")
+    _fail(all(record.get("decoded_frames", 0) > 0 for record in document["sources"].values()), f"source4 decode evidence missing for {run['run_id']}")
+    _fail(document.get("pgie", {}).get("detections", 0) > 0, f"source4 PGIE evidence missing for {run['run_id']}")
+    _fail(bool(document.get("tracker", {}).get("track_ids")), f"source4 tracker evidence missing for {run['run_id']}")
+    _fail(document.get("sgie0", {}).get("labels", 0) > 0 and document.get("sgie1", {}).get("labels", 0) > 0, f"source4 SGIE evidence missing for {run['run_id']}")
+    _fail(document.get("tiled", {}).get("frames", 0) > 0, f"source4 tiled-output evidence missing for {run['run_id']}")
 
 
 def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path: Path = SCHEMA_PATH) -> None:
@@ -2093,7 +2344,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         for run in component["validation_runs"]:
             _fail(run["run_id"] not in current_runs, f"duplicate validation run ID {run['run_id']}")
             current_runs[run["run_id"]] = {**run, "component_id": component["id"]}
-            _check_execution(run, data["acceptance_run"]["driver_execution"]["execution_id"], all(test["outcome"] != "failed" for test in run["test_results"]))
+            _check_execution(run, data["acceptance_run"]["driver_execution"]["execution_id"], all(test["outcome"] != "failed" for test in run["test_results"]), run["acceptance_run_id"])
             _check_test_results(component, run, data["evaluation_commit"], behavior_ids)
             _check_configuration(run, data["baseline_catalog"]["configuration_mappings"], run["run_id"])
             platform = platforms.get(run["platform_id"])
@@ -2175,7 +2426,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         acceptance = data["acceptance_run"]
         runtime_document = _json_evidence(acceptance["runtime_inventory_path"], acceptance["runtime_inventory_digest"], "runtime inventory")
         _fail(runtime_document == {"resolutions": acceptance["runtime_inventory_resolutions"]}, "runtime inventory content mismatch")
-        runtime_execution = _check_execution({"command": acceptance["runtime_inventory_command"], "execution": acceptance["runtime_inventory_execution"]}, acceptance["driver_execution"]["execution_id"])
+        runtime_execution = _check_execution({"command": acceptance["runtime_inventory_command"], "execution": acceptance["runtime_inventory_execution"]}, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"])
         _fail(Path(runtime_execution["invocation"]["stdout_path"]).read_bytes() == Path(acceptance["runtime_inventory_path"]).read_bytes(), "runtime inventory stdout mismatch")
         _verify_repository_catalog(data)
         _fail({record["category"] for record in data["baseline_catalog"]["records"]} == INVENTORY_CATEGORIES, "incomplete independent inventory categories")
@@ -2188,23 +2439,45 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                     _fail(behavior["validation_status"] == "passed", f"unpassed behavior in {component['id']}")
         acceptance = data["acceptance_run"]
         _fail(acceptance["source_commit"] == data["evaluation_commit"], "stale acceptance run")
-        driver = _check_execution({**acceptance, "command": f"bash build/build.sh {' '.join(acceptance['driver_options'])}", "execution": acceptance["driver_execution"]})
-        _fail(driver["invocation"]["argv"] == ["bash", "build/build.sh", *acceptance["driver_options"]], "acceptance driver argv mismatch")
-        _fail(driver["invocation"]["cwd"] == str(Path(acceptance["repository_root"]).resolve()), "acceptance driver working directory mismatch")
-        _fail(driver["invocation"]["environment"] == acceptance["driver_environment"], "acceptance driver environment mismatch")
+        driver = _check_execution({**acceptance, "command": f"bash build/build.sh {' '.join(acceptance['driver_options'])}", "execution": acceptance["driver_execution"]}, acceptance_run_id=acceptance["id"])
+        if "driver_confinement" in acceptance:
+            confinement = acceptance["driver_confinement"]
+            _fail(driver["invocation"]["container_argv"] == ["bash", "build/build.sh", *acceptance["driver_options"]], "acceptance driver container argv mismatch")
+            _fail(driver["invocation"]["container_working_dir"] == "/workspace", "acceptance driver container working directory mismatch")
+            _fail(confinement["driver"]["confinement_verified"] and confinement["network_denied"] and confinement["package_managers_denied"], "acceptance driver confinement was not verified")
+            _fail(all(mount["read_only"] for mount in [*confinement["sealed_dependency_mounts"], *confinement["allowlisted_tool_mounts"]]), "acceptance confinement mounts are not read-only")
+        else:
+            _fail(driver["invocation"]["argv"] == ["bash", "build/build.sh", *acceptance["driver_options"]], "acceptance driver argv mismatch")
+            _fail(driver["invocation"]["cwd"] == str(Path(acceptance["repository_root"]).resolve()), "acceptance driver working directory mismatch")
+        effective_driver_environment = driver["invocation"]["container_environment"] if "driver_confinement" in acceptance else driver["invocation"]["environment"]
+        _fail(effective_driver_environment == acceptance["driver_environment"], "acceptance driver environment mismatch")
+        _fail(effective_driver_environment.get("GPU_VENDOR") == "amd" and effective_driver_environment.get("ROCM_PATH") == acceptance["backend_environments"]["amd"]["rocm_path"], "acceptance driver backend selection mismatch")
+        _fail(not any(key in effective_driver_environment for key in ("LD_PRELOAD", "LD_AUDIT", "PYTHONHOME", "PYTHONPATH", "NVIDIA_VISIBLE_DEVICES")), "acceptance driver inherited forbidden loader/startup hooks")
         for key in ("BUILD_LOG", "STAGE_STATE_DIR", "PACKAGE_STAGING_ROOT"):
             output_path = Path(acceptance["driver_environment"][key])
             _fail(output_path.is_absolute() and not output_path.resolve().is_relative_to(Path(acceptance["repository_root"]).resolve()), f"acceptance {key} is inside the checkout")
         _fail(acceptance["driver_environment"]["PACKAGE_STAGING_ROOT"] == acceptance["backend_environments"]["amd"]["package_staging_root"], "acceptance package staging environment mismatch")
         _fail(acceptance["driver_environment"]["DS_ROOT"] == acceptance["ds_root"] and acceptance["driver_environment"]["DEPS_ROOT"] == acceptance["deps_root"], "acceptance driver root environment mismatch")
+        confined_runs = []
+        if "driver_confinement" in acceptance:
+            confinement = acceptance["driver_confinement"]
+            confined_runs.extend([confinement["driver"], confinement["network_probe"], *[probe["run"] for probe in confinement["package_manager_probes"]]])
+        if "runtime_probe_result" in acceptance:
+            confined_runs.append(acceptance["runtime_probe_result"])
         execution_records = [*data["baseline_runs"], *data["build_records"], *data["package_records"]]
         execution_records.extend(record["dynamic_scan"] for record in data["build_records"] if "dynamic_scan" in record)
+        for container in data["container_records"]:
+            execution_records.append({"execution": container["build_execution"]["execution"]})
+            if "save" in container["build_execution"]["runtime_executions"]:
+                execution_records.append({"execution": container["build_execution"]["runtime_executions"]["save"]})
         execution_records.append({"execution": acceptance["runtime_inventory_execution"]})
         for prefix in ("empty_root_proof", "network_probe", "package_manager_probe", "runtime_probe", "dependency_transition"):
-            execution_records.append(_json_evidence(acceptance[f"{prefix}_path"], acceptance[f"{prefix}_digest"], prefix))
+            execution_records.extend(_json_evidence(acceptance[f"{prefix}_path"], acceptance[f"{prefix}_digest"], prefix)["executions"])
         execution_records.extend(_json_evidence(acceptance["failure_shims_path"], acceptance["failure_shims_digest"], "failure shims")["shims"])
         execution_records.extend(run for component in leaves for run in component["validation_runs"])
         execution_records.extend(test for component in leaves for run in component["validation_runs"] for test in run["test_results"])
+        execution_records.extend({"execution": run["cleanup_execution"]} for run in confined_runs)
+        execution_records.extend({"execution": run["oci_runtime"]["cleanup_execution"]} for component in leaves for run in component["validation_runs"] if "oci_runtime" in run)
         _unique([acceptance["driver_execution"]["execution_id"], *[record["execution"]["execution_id"] for record in execution_records]], "execution IDs")
         _fail(acceptance["command"] == "bash build/build.sh", "acceptance command mismatch")
         _fail(set(acceptance["driver_options"]) == {"--stage-only", "--skip-deps", "--skip-artifacts", "--package"}, "unconfined acceptance driver options")
@@ -2223,36 +2496,55 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         allowed_paths = {str(Path(executable["path"]).resolve()) for executable in allowlist["executables"]}
         _check_allowed_executable(driver, allowed_paths)
         _check_allowed_executable(runtime_execution, allowed_paths)
+        for confined_run in confined_runs:
+            _check_container_cleanup(confined_run, acceptance["id"], allowed_paths)
+        for container in data["container_records"]:
+            build = container["build_execution"]
+            _check_allowed_executable(_check_execution({"execution": build["execution"]}, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False), allowed_paths)
+            if "save" in build["runtime_executions"]:
+                _check_allowed_executable(_check_execution({"execution": build["runtime_executions"]["save"]}, build["execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False), allowed_paths)
         for record in data["baseline_runs"]:
-            _check_allowed_executable(_check_execution(record), allowed_paths)
+            _check_allowed_executable(_check_execution(record, acceptance_run_id="baseline-registry"), allowed_paths)
         for record in [*data["build_records"], *data["package_records"]]:
-            _check_allowed_executable(_check_execution(record, acceptance["driver_execution"]["execution_id"]), allowed_paths)
+            _check_allowed_executable(_check_execution(record, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"]), allowed_paths)
             if "dynamic_scan" in record:
-                _check_allowed_executable(_check_execution(record["dynamic_scan"], acceptance["driver_execution"]["execution_id"]), allowed_paths)
+                _check_allowed_executable(_check_execution(record["dynamic_scan"], acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"]), allowed_paths)
         for component in leaves:
             for run in component["validation_runs"]:
-                _check_allowed_executable(_check_execution(run, acceptance["driver_execution"]["execution_id"], all(test["outcome"] != "failed" for test in run["test_results"])), allowed_paths)
+                _check_allowed_executable(_check_execution(run, acceptance["driver_execution"]["execution_id"], all(test["outcome"] != "failed" for test in run["test_results"]), run["acceptance_run_id"]), allowed_paths)
+                if "oci_runtime" in run:
+                    _check_container_cleanup(run["oci_runtime"], run["acceptance_run_id"], allowed_paths)
                 for test in run["test_results"]:
-                    _check_allowed_executable(_check_execution(test, run["execution"]["execution_id"], test["outcome"] == "passed" and test["evidence_role"] != "negative"), allowed_paths)
+                    _check_allowed_executable(_check_execution(test, run["execution"]["execution_id"], test["outcome"] == "passed" and test["evidence_role"] != "negative", run["acceptance_run_id"]), allowed_paths)
         shims = _json_evidence(acceptance["failure_shims_path"], acceptance["failure_shims_digest"], "failure shims")["shims"]
         shim_managers = set()
         for shim in shims:
             _fail(shim["manager"] not in shim_managers, "duplicate failure shim")
             shim_managers.add(shim["manager"])
             _fail(_file_digest(Path(shim["path"])) == shim["digest"], f"failure shim digest mismatch for {shim['manager']}")
-            execution = _check_execution({**shim, "command": shim["path"]}, acceptance["driver_execution"]["execution_id"], False)
+            execution = _check_execution({**shim, "command": shim["path"]}, acceptance["driver_execution"]["execution_id"], False, acceptance["id"])
             _check_allowed_executable(execution, allowed_paths)
             _fail(execution["terminal"]["exit_code"] != 0, f"failure shim succeeded for {shim['manager']}")
         _fail({"apt", "pip", "sudo", "git", "wget", "curl", "docker"}.issubset(shim_managers), "incomplete failure-shim coverage")
-        empty = _check_probe(acceptance, "empty_root_proof")
-        _fail(len(empty["roots"]) == 2 and all(not root["before_entries"] for root in empty["roots"]), "acceptance roots were not newly empty")
-        network = _check_probe(acceptance, "network_probe", False)
+        empty = _check_probe(acceptance, "empty_root_proof", allowed_paths=allowed_paths)
+        _fail(len(empty["roots"]) == 4 and all(not root["before_entries"] for root in empty["roots"]), "acceptance roots were not newly empty")
+        for root in empty["roots"]:
+            environment = acceptance["backend_environments"][root["backend"]]
+            _fail(root["path"] == environment[root["field"]], "acceptance empty-root identity mismatch")
+        network = _check_probe(acceptance, "network_probe", False, allowed_paths)
         _fail(network["network_disabled"] and network["attempts"] and all(attempt["denied"] for attempt in network["attempts"]), "network confinement was not exercised")
-        managers = _check_probe(acceptance, "package_manager_probe", False)
+        for attempt in network["attempts"]:
+            if "source_path" in attempt:
+                _fail(_file_digest(Path(attempt["source_path"])) == attempt["source_digest"], "network probe event digest mismatch")
+        managers = _check_probe(acceptance, "package_manager_probe", False, allowed_paths)
         _fail(managers["all_denied"] and set(managers["managers"]) == shim_managers, "package-manager confinement coverage mismatch")
-        runtime = _check_probe(acceptance, "runtime_probe")
+        for result in managers.get("runs", []):
+            _fail(result["denied"] and result["events"], f"package-manager probe was not rejected for {result['manager']}")
+            for bound in result["events"]:
+                _fail(_file_digest(Path(bound["source_path"])) == bound["source_digest"], f"package-manager event digest mismatch for {result['manager']}")
+        runtime = _check_probe(acceptance, "runtime_probe", allowed_paths=allowed_paths)
         _fail(runtime["deps_root_visible"] is False and runtime["environment_contains_deps_root"] is False, "runtime dependency root was visible")
-        transition = _check_probe(acceptance, "dependency_transition")
+        transition = _check_probe(acceptance, "dependency_transition", allowed_paths=allowed_paths)
         _fail(transition["sealed"] and not transition["before_entries"], "dependency root was not sealed from an empty origin")
         _fail(transition["sealed_entries"] == snapshot_tree(Path(acceptance["deps_root"]))["entries"], "dependency transition snapshot mismatch")
         amd_manifest = next(manifest for manifest in data["install_manifests"] if manifest["backend"] == "amd")
@@ -2285,14 +2577,17 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         try:
             canonical_pair = canonicalize_pair(
                 SOURCE4_CONFIG_PATH,
-                {SOURCE4_CONFIG_PATH: amd_config_bytes},
+                _offline_configuration_files(amd_asset, amd_member_path),
                 SOURCE4_CONFIG_PATH,
-                {SOURCE4_CONFIG_PATH: nvidia_config_bytes},
+                _offline_configuration_files(nvidia_asset, SOURCE4_CONFIG_PATH),
                 data["baseline_catalog"]["configuration_mappings"],
+                canonical.get("configuration_include_roots", {}),
             )
         except ValueError as error:
             raise ParityError(f"canonical source4 semantic configuration mismatch: {error}") from error
         _fail(canonical_pair["digest"] == canonical["semantic_configuration_digest"], "canonical source4 semantic digest mismatch")
+        for group, keys in canonical["required_stage_contract"].items():
+            _fail(all(key in canonical_pair["semantic"].get(group, {}) for key in keys), f"canonical source4 stage {group} is incomplete")
         amd_config_artifact = next((artifact for artifact in amd_manifest["artifacts"] if artifact["path"] == canonical["amd_config_artifact_path"]), None)
         _fail(amd_config_artifact is not None and amd_config_artifact["file_type"] == "config" and amd_config_artifact["digest"] == "sha256:" + hashlib.sha256(amd_config_bytes).hexdigest(), "canonical AMD packaged config mismatch")
         _fail(any(item["inventory_id"] == source4["id"] and item["component_id"] == canonical["component_id"] and item["behavior_id"] == canonical["behavior_id"] for item in data["baseline_items"]), "canonical source4 ownership mismatch")
@@ -2314,6 +2609,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             _fail(run["configuration_digest"] == canonical["semantic_configuration_digest"], "canonical AMD configuration mismatch")
             _fail(run["configuration_bytes_digest"] == canonical["amd_configuration_bytes_digest"], "canonical AMD raw configuration mismatch")
             _fail(set(run["source_ids"]) == set(canonical["source_ids"]), "canonical AMD run source mismatch")
+            _check_source4_stage_evidence(run, canonical)
         amd_source4_runs = [
             run for run in component["validation_runs"]
             if run["backend"] == "amd" and run["kind"] == "end-to-end"
@@ -2326,8 +2622,10 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         _fail(bool(amd_source4_runs), "missing canonical AMD source4 end-to-end evidence")
         for run in amd_source4_runs:
             _fail(run["configuration_bytes_digest"] == canonical["amd_configuration_bytes_digest"], "canonical AMD source4 raw config mismatch")
-            execution = _check_execution(run, acceptance["driver_execution"]["execution_id"])
-            _fail(execution["invocation"]["cwd"] == str(Path(amd_manifest["root"]).resolve()), "canonical AMD source4 working directory mismatch")
+            execution = _check_execution(run, acceptance["driver_execution"]["execution_id"], acceptance_run_id=run["acceptance_run_id"])
+            expected_cwd = "/" if run.get("oci_runtime") else str(Path(amd_manifest["root"]).resolve())
+            _fail(execution["invocation"]["container_working_dir"] == expected_cwd if run.get("oci_runtime") else execution["invocation"]["cwd"] == expected_cwd, "canonical AMD source4 working directory mismatch")
+            _check_source4_stage_evidence(run, canonical)
         sanity_runs = [
             run for run in component["validation_runs"]
             if run["backend"] == "nvidia" and run["kind"] == "end-to-end"
@@ -2340,9 +2638,10 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             _fail(run["configuration_digest"] == canonical["semantic_configuration_digest"], "canonical NVIDIA configuration mismatch")
             _fail(run["configuration_bytes_digest"] == canonical["configuration_bytes_digest"], "canonical NVIDIA raw configuration mismatch")
             _fail(set(run["source_ids"]) == set(canonical["source_ids"]), "canonical NVIDIA source mismatch")
-            execution = _check_execution(run, acceptance["driver_execution"]["execution_id"])
+            execution = _check_execution(run, acceptance["driver_execution"]["execution_id"], acceptance_run_id=run["acceptance_run_id"])
             nvidia_manifest = manifests[run["install_manifest_id"]]
             _fail(execution["invocation"]["cwd"] == str(Path(nvidia_manifest["root"]).resolve()), "canonical NVIDIA source4 working directory mismatch")
+            _check_source4_stage_evidence(run, canonical)
         containers = data["container_records"]
         _unique([record["image_id"] for record in containers], "container image IDs")
         expected_images = {record["id"] for record in data["baseline_catalog"]["records"] if record["category"] == "container-image"}
@@ -2357,6 +2656,20 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             _fail(run["backend_input_digests"].get(f"container-context:{record['image_id']}") == record["context_digest"], f"container context mismatch for {record['image_id']}")
             _fail(run["backend_input_digests"].get(f"container-base:{record['image_id']}") == record["base_image_digest"], f"container base mismatch for {record['image_id']}")
             _fail(record["backend"] == "amd", f"container AMD execution required for {record['image_id']}")
+            build = record["build_execution"]
+            build_document = _json_evidence(build["record_path"], "sha256:" + hashlib.sha256(Path(build["record_path"]).read_bytes()).hexdigest(), f"container build for {record['image_id']}")
+            _fail(build_document["record_digest"] == _digest({key: value for key, value in build_document.items() if key != "record_digest"}), f"container build record digest mismatch for {record['image_id']}")
+            _fail(build_document == build, f"container build content mismatch for {record['image_id']}")
+            build_execution = _check_execution({"execution": build["execution"]}, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False)
+            _fail(build_execution["invocation"]["argv"][1] == "build", f"container builder command mismatch for {record['image_id']}")
+            context_identity, context_entries = _tree_identity(Path(build["context_path"]))
+            _fail(context_identity == build["context_digest"] and context_entries == build["context_entries"], f"container build context mismatch for {record['image_id']}")
+            _fail(_file_digest(Path(build["definition_path"])) == build["definition_digest"], f"container build definition mismatch for {record['image_id']}")
+            _fail(_file_digest(Path(build["oci_archive_path"])) == build["oci_archive_digest"], f"container build archive mismatch for {record['image_id']}")
+            _fail(build["oci_layout_path"] == record["oci_layout_path"] and build["image_manifest_digest"] == record["image_digest"] and build["image_config_digest"] == record["config_digest"], f"container build output identity mismatch for {record['image_id']}")
+            _fail(build["layer_digests"] == record["layer_digests"] and build["diff_ids"] == record["diff_ids"], f"container build layer identity mismatch for {record['image_id']}")
+            if "save" in build["runtime_executions"]:
+                _check_execution({"execution": build["runtime_executions"]["save"]}, build["execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False)
             try:
                 context_path = Path(record["context_path"])
                 _fail(_file_digest(context_path) == record["context_digest"], f"container context digest mismatch for {record['image_id']}")
@@ -2390,11 +2703,19 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             _fail(image["config_digest"] == record["config_digest"], f"container OCI config mismatch for {record['image_id']}")
             _fail(image["layer_digests"] == record["layer_digests"] and image["diff_ids"] == record["diff_ids"], f"container OCI layer mismatch for {record['image_id']}")
             _fail(record["package_digest"] == package["package_digest"] == run["package_digest"], f"container package identity mismatch for {record['image_id']}")
-            execution = _check_execution(run, data["acceptance_run"]["driver_execution"]["execution_id"])
+            execution = _check_execution(run, data["acceptance_run"]["driver_execution"]["execution_id"], acceptance_run_id=run["acceptance_run_id"])
             invocation = execution["invocation"]
             _fail(invocation["execution_backend"] == "oci" and invocation["image_manifest_digest"] == image["manifest_digest"] and invocation["image_config_digest"] == image["config_digest"], f"container execution identity mismatch for {record['image_id']}")
-            _fail([*(image["entrypoint"] or []), *(image["cmd"] or [])] == invocation["argv"], f"container entrypoint/command mismatch for {record['image_id']}")
-            _fail(image["environment"].get("GPU_VENDOR") == record["backend"] and image["environment"].get("DEEPSTREAM_PACKAGE_DIGEST") == package["package_digest"], f"container execution environment mismatch for {record['image_id']}")
+            _fail([*(image["entrypoint"] or []), *(image["cmd"] or [])] == invocation["container_argv"], f"container entrypoint/command mismatch for {record['image_id']}")
+            _fail(image["environment"] == invocation["container_environment"], f"container execution environment mismatch for {record['image_id']}")
+            _fail(not any(key.startswith("NVIDIA_") for key in invocation["container_environment"]), f"NVIDIA container tooling present for {record['image_id']}")
+            runtime = run.get("oci_runtime")
+            _fail(runtime is not None and runtime.get("confinement_verified") is True, f"container confinement not verified for {record['image_id']}")
+            _fail(runtime.get("container_exit_code") == 0, f"container execution failed for {record['image_id']}")
+            _fail(runtime.get("cleanup_execution") is not None, f"container cleanup evidence missing for {record['image_id']}")
+            if record["backend"] == "amd":
+                device_paths = {device.get("source") for device in runtime.get("devices", [])}
+                _fail({"/dev/kfd", "/dev/dri"}.issubset(device_paths), f"AMD device exposure missing for {record['image_id']}")
             package_paths = {item["path"] for item in package["payload_entries"]}
             for member in image["native_elf_members"]:
                 if member["path"] in package_paths:

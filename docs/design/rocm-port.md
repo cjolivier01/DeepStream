@@ -229,8 +229,19 @@ classifications come from the same records; supplied metric scalars are not
 evidence. Tracker association uses the pinned IoU protocol and deterministic
 frame matching, with trajectory-level IDF1 assignment and detection association
 for HOTA. Codec/audio comparators implement named elementwise, exact-sequence,
-PSNR, and full-array SSIM algorithms. Raw collections resolve to canonical
-physical JSON files bound to both result digests.
+PSNR, and full-array SSIM algorithms. Specialized comparators cover instance
+AP/PQ, ReID Rank-1, OCR CER/WER, optical-flow endpoint error, and
+reprojection/trajectory error, including class scopes and valid-vector counts.
+PSNR/SSIM policies require a minimum quality value; error and difference
+policies require an upper bound. Raw collections resolve to canonical physical
+JSON files bound to both result digests. Each backend run references a canonical
+raw-result artifact and manifest within its evidence root; the manifest binds
+the artifact bytes, joined collection digest, backend, and actual output-binding
+datatype. A dual-reviewed catalog evaluation manifest pins every record,
+frame/sequence, binding and plane identity, shape, datatype, class, and sample
+count. Validators reconstruct both artifacts byte-for-byte, require exact
+coverage key sets, and independently enforce every overall and per-class
+threshold.
 
 `error` rejects every nonfinite scalar. `classify` accepts only matching NaN or
 matching signed-infinity pairs and reports their counts; mismatched classes or
@@ -1896,8 +1907,11 @@ counted through a stub.
   index/manifest/config descriptors, every layer and uncompressed diff ID,
   final rootfs/whiteouts/links, and native ELF closure. Execution carries the
   selected manifest/config digests and package digest, and its argv and
-  environment match the OCI config. Non-scratch bases resolve to physical OCI
-  layouts rather than mutable tags.
+  environment match the OCI config. Retain each container through startup or
+  post-exit inspection, verify network, mount, capability, privilege, and AMD
+  device confinement, then remove it through a successful execution record
+  parented to the container launch; missing inspection or cleanup evidence fails.
+  Non-scratch bases resolve to physical OCI layouts rather than mutable tags.
 - Exclude NVIDIA release assets from AMD builds under DeepStream Supplement
   §3II. Before using any other asset, record its provenance, AMD-use and
   redistribution permission, and license. Ship an AMD package license plus

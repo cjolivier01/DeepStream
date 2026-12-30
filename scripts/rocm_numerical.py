@@ -27,6 +27,20 @@ _INTEGER_RANGES = {
 }
 _Number = int | float
 _Pair = tuple[_Number, _Number] | None
+_DEFAULT_FIELD_DATATYPES = {
+    "box": "FP32",
+    "score": "FP32",
+    "class_id": "INT64",
+    "track_id": "INT64",
+    "mask": "INT64",
+}
+_FIELD_DATATYPE_ALIASES = {
+    "boxes": "box",
+    "scores": "score",
+    "class": "class_id",
+    "track": "track_id",
+    "masks": "mask",
+}
 
 
 def _fail(condition: bool, message: str) -> None:
@@ -237,6 +251,48 @@ def validate_tensor_datatype(values: Iterable[Any], datatype: str) -> None:
             _fail(math.copysign(1.0, restored) == math.copysign(1.0, value), f"{datatype} signed zero does not round-trip at {path}")
 
 
+def _structured_field_datatypes(policy: dict[str, Any]) -> dict[str, Any]:
+    raw = _mapping(policy.get("field_datatypes", {}), "policy.field_datatypes")
+    datatypes = dict(_DEFAULT_FIELD_DATATYPES)
+    explicit = set()
+    for raw_name, raw_datatype in raw.items():
+        _fail(isinstance(raw_name, str), "policy.field_datatypes keys must be strings")
+        name = _FIELD_DATATYPE_ALIASES.get(raw_name, raw_name)
+        _fail(name in datatypes, f"unsupported structured field datatype {raw_name!r}")
+        datatype = _text(raw_datatype, f"policy.field_datatypes.{raw_name}").upper()
+        validate_tensor_datatype([], datatype)
+        datatypes[name] = datatype
+        explicit.add(name)
+    return {"values": datatypes, "explicit": explicit}
+
+
+def _legacy_fp32_literal(value: float) -> bool:
+    try:
+        restored = struct.unpack("f", struct.pack("f", value))[0]
+    except (OverflowError, struct.error):
+        return False
+    return math.isfinite(restored) and (value == 0 or restored != 0)
+
+
+def _validate_structured_values(values: Iterable[Any], field: str, path: str, fields: dict[str, Any]) -> None:
+    datatype = fields["values"][field]
+    for index, value in enumerate(values):
+        try:
+            validate_tensor_datatype([value], datatype)
+        except ValueError as error:
+            legacy_field = field not in fields["explicit"]
+            if legacy_field and field in {"class_id", "track_id"} and isinstance(value, str) and value:
+                continue
+            if legacy_field and field in {"box", "score"} and isinstance(value, float) and "does not round-trip exactly" in str(error) and _legacy_fp32_literal(value):
+                continue
+            raise ValueError(f"{path}[{index}] does not satisfy {datatype}: {error}") from error
+
+
+def _structured_identifier(value: Any, field: str, path: str, fields: dict[str, Any]) -> str:
+    _validate_structured_values([value], field, path, fields)
+    return _identifier(value, path)
+
+
 def _tolerance(value: Any, path: str) -> float:
     _fail(isinstance(value, (int, float)) and not isinstance(value, bool), f"{path} must be numeric")
     try:
@@ -322,6 +378,9 @@ def _array_record(
         "reference": reference,
         "amd": amd,
         "pairs": _paired_values(reference, amd, path, nan_inf_policy, classifications),
+        "record_index": index,
+        "plane_role": record.get("plane_role", record.get("plane")),
+        "plane_index": record.get("plane_index"),
     }
 
 
@@ -397,23 +456,66 @@ def _finite_pairs(record: dict[str, Any]) -> list[tuple[float, float]]:
     return pairs
 
 
-def _pixel_peak(policy: dict[str, Any], *, image: bool) -> tuple[float, str | None]:
+def _format_policy(policy: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(policy)
+    pixel_format = merged.get("pixel_format")
+    if isinstance(pixel_format, dict):
+        merged.update(pixel_format)
+        name = pixel_format.get("name", pixel_format.get("format"))
+        merged["pixel_format"] = name
+    packed_format = merged.get("packed_format")
+    if isinstance(packed_format, str):
+        merged["pixel_format"] = merged.get("pixel_format") or _text(packed_format, "policy.packed_format")
+        merged["packed_format"] = True
+    elif isinstance(packed_format, dict):
+        merged.update(packed_format)
+        name = packed_format.get("name", packed_format.get("format"))
+        if merged.get("pixel_format") is None and name is not None:
+            merged["pixel_format"] = name
+        merged["packed_format"] = True
+    return merged
+
+
+def _pixel_descriptor(policy: dict[str, Any], *, image: bool) -> dict[str, Any]:
+    policy = _format_policy(policy)
     datatype_value = policy.get("binding_datatype", policy.get("datatype"))
-    datatype = datatype_value.upper() if isinstance(datatype_value, str) else None
+    datatype = _text(datatype_value, "policy.datatype").upper() if datatype_value is not None else None
     pixel_format_value = policy.get("pixel_format")
     pixel_format = _text(pixel_format_value, "policy.pixel_format").upper() if pixel_format_value is not None else None
     if image:
         _fail(pixel_format is not None or datatype is not None, "missing image pixel_format/datatype policy")
     floating = datatype in {"FP16", "FP32"} or pixel_format in {"FP16", "FP32"}
     if floating:
-        return 1.0, datatype or pixel_format
+        floating_datatype = pixel_format if pixel_format in {"FP16", "FP32"} else datatype
+        _fail(datatype is None or pixel_format not in {"FP16", "FP32"} or datatype == pixel_format, "conflicting image pixel_format and datatype")
+        return {"peak": 1.0, "datatype": floating_datatype, "container_bits": None, "significant_bits": None, "significant_shift": None}
     if image:
         _fail(pixel_format is not None, "missing integer image pixel_format policy")
     if datatype_value is not None:
         _fail(datatype in _INTEGER_RANGES, f"unsupported numeric datatype {datatype_value!r}")
     bits = policy.get("significant_bits")
-    _fail(isinstance(bits, int) and not isinstance(bits, bool) and 1 <= bits <= 32, "policy.significant_bits must be an integer from 1 through 32")
-    return float((1 << bits) - 1), datatype
+    _fail(isinstance(bits, int) and not isinstance(bits, bool) and 1 <= bits <= 64, "policy.significant_bits must be an integer from 1 through 64")
+    container_bits = policy.get("container_bits")
+    if container_bits is None and datatype in _INTEGER_RANGES:
+        minimum, maximum = _INTEGER_RANGES[datatype]
+        container_bits = max(abs(minimum), maximum).bit_length()
+    if container_bits is None:
+        container_bits = 16 if pixel_format in {"P010", "P016"} else bits
+    _fail(isinstance(container_bits, int) and not isinstance(container_bits, bool) and bits <= container_bits <= 64, "policy.container_bits must be an integer from significant_bits through 64")
+    shift = policy.get("significant_shift", container_bits - bits)
+    _fail(isinstance(shift, int) and not isinstance(shift, bool) and 0 <= shift <= container_bits - bits, "policy.significant_shift must place significant_bits inside container_bits")
+    return {
+        "peak": float((1 << bits) - 1),
+        "datatype": datatype,
+        "container_bits": container_bits,
+        "significant_bits": bits,
+        "significant_shift": shift,
+    }
+
+
+def _pixel_peak(policy: dict[str, Any], *, image: bool) -> tuple[float, str | None]:
+    descriptor = _pixel_descriptor(policy, image=image)
+    return descriptor["peak"], descriptor["datatype"]
 
 
 def _psnr(record: dict[str, Any], peak: float) -> float:
@@ -452,24 +554,118 @@ def _quality_array_result(
     scope: str,
     classifications: dict[str, dict[str, int]],
     quality_function: Callable[[dict[str, Any], float], float],
-    peak: float,
+    peak: float | dict[str, float],
     detailed_scope: str,
 ) -> dict[str, Any]:
     _fail(scope in {"overall", detailed_scope}, f"unsupported quality scope {scope!r}")
-    values = {record["id"]: quality_function(record, peak) for record in records}
+    values = {record["id"]: quality_function(record, peak[record["id"]] if isinstance(peak, dict) else peak) for record in records}
     value = min(values.values())
     sample_count = sum(len(record["pairs"]) for record in records)
     return _result(value, sample_count, {"overall": value} if scope == "overall" else values, classifications)
 
 
-def _validate_integer_image_values(records: list[dict[str, Any]], peak: float) -> None:
-    for record in records:
-        for side in ("reference", "amd"):
-            for index, value in enumerate(record[side]):
-                if _special_string(value) or (isinstance(value, float) and not math.isfinite(value)):
-                    continue
-                _fail(isinstance(value, int) and not isinstance(value, bool), f"integer image value required at {record['id']}.{side}[{index}]")
-                _fail(0 <= value <= int(peak), f"image value out of range at {record['id']}.{side}[{index}]")
+def _plane_configuration(base: dict[str, Any], configuration: Any) -> dict[str, Any]:
+    merged = dict(base)
+    if isinstance(configuration, str):
+        planes = base.get("planes")
+        if isinstance(planes, dict) and configuration in planes:
+            role_configuration = planes[configuration]
+            _fail(isinstance(role_configuration, dict), f"plane {configuration!r} descriptor must be an object")
+            merged.update(role_configuration)
+        elif isinstance(planes, list):
+            matches = [plane for plane in planes if isinstance(plane, dict) and plane.get("role", plane.get("name")) == configuration]
+            _fail(len(matches) <= 1, f"ambiguous plane role {configuration!r}")
+            if matches:
+                merged.update(matches[0])
+    elif isinstance(configuration, dict):
+        merged.update(configuration)
+    else:
+        raise ValueError("plane roles must be nonempty strings or descriptor objects")
+    return merged
+
+
+def _image_descriptor_pattern(policy: dict[str, Any], record: dict[str, Any]) -> list[dict[str, Any]]:
+    base = _format_policy(policy)
+    role = record["plane_role"]
+    if role is not None:
+        role = _text(role, f"record {record['id']}.plane_role")
+    plane_index = record["plane_index"]
+    _fail(plane_index is None or (isinstance(plane_index, int) and not isinstance(plane_index, bool) and plane_index >= 0), f"record {record['id']}.plane_index must be a nonnegative integer")
+    planes = base.get("planes")
+    roles = base.get("plane_roles")
+    packed = base.get("packed_format", False)
+    _fail(isinstance(packed, bool), "policy.packed_format must be a boolean or descriptor object")
+    _fail(roles is None or isinstance(roles, (list, dict)), "policy.plane_roles must be a list or object")
+    _fail(planes is None or isinstance(planes, (list, dict)), "policy.planes must be a list or object")
+    if packed and isinstance(roles, list) and roles and role is None and plane_index is None:
+        return [_pixel_descriptor(_plane_configuration(base, configuration), image=True) for configuration in roles]
+    configuration: Any = {}
+    if isinstance(planes, dict):
+        if role is not None:
+            _fail(role in planes, f"unknown plane role {role!r} in record {record['id']}")
+            configuration = role
+        elif plane_index is not None or len(planes) > 1:
+            keys = list(planes)
+            index = plane_index if plane_index is not None else record["record_index"]
+            _fail(index < len(keys), f"missing plane descriptor for record {record['id']}")
+            configuration = keys[index]
+        elif len(planes) == 1:
+            configuration = next(iter(planes))
+    elif isinstance(planes, list):
+        _fail(bool(planes), "policy.planes must not be empty")
+        if role is not None:
+            matches = [plane for plane in planes if (isinstance(plane, str) and plane == role) or (isinstance(plane, dict) and plane.get("role", plane.get("name")) == role)]
+            _fail(len(matches) == 1, f"unknown or ambiguous plane role {role!r} in record {record['id']}")
+            configuration = matches[0]
+        else:
+            index = plane_index if plane_index is not None else (record["record_index"] if len(planes) > 1 else 0)
+            _fail(index < len(planes), f"missing plane descriptor for record {record['id']}")
+            configuration = planes[index]
+    if isinstance(roles, dict):
+        role_name = role
+        if role_name is None and isinstance(configuration, str) and configuration in roles:
+            role_name = configuration
+        if role_name is None and plane_index is not None and not configuration:
+            _fail(plane_index < len(roles), f"missing plane role for record {record['id']}")
+            role_name = list(roles)[plane_index]
+        if role_name is None and not configuration and len(roles) == 1:
+            role_name = next(iter(roles))
+        if role_name is not None:
+            _fail(role_name in roles, f"unknown plane role {role_name!r} in record {record['id']}")
+            role_configuration = _mapping(roles[role_name], f"policy.plane_roles.{role_name}")
+            plane_configuration = configuration
+            if isinstance(configuration, str):
+                plane_configuration = planes.get(configuration, {}) if isinstance(planes, dict) else {}
+            _fail(isinstance(plane_configuration, dict), f"plane descriptor for {role_name!r} must be an object")
+            configuration = {**plane_configuration, **role_configuration}
+        elif not configuration and len(roles) > 1:
+            raise ValueError(f"record {record['id']} requires plane_role or plane_index")
+    elif isinstance(roles, list) and not packed:
+        _fail(all(isinstance(item, (str, dict)) for item in roles), "policy.plane_roles entries must be strings or objects")
+        if role is not None:
+            names = [item if isinstance(item, str) else item.get("role", item.get("name")) for item in roles]
+            _fail(role in names, f"unknown plane role {role!r} in record {record['id']}")
+            if not configuration:
+                configuration = roles[names.index(role)]
+        elif plane_index is not None and not configuration:
+            _fail(plane_index < len(roles), f"missing plane role for record {record['id']}")
+            configuration = roles[plane_index]
+    return [_pixel_descriptor(_plane_configuration(base, configuration), image=True)]
+
+
+def _unpack_integer_record(record: dict[str, Any], descriptors: list[dict[str, Any]]) -> None:
+    for side in ("reference", "amd"):
+        unpacked = list(record[side])
+        for index, value in enumerate(unpacked):
+            if _special_string(value) or (isinstance(value, float) and not math.isfinite(value)):
+                continue
+            descriptor = descriptors[index % len(descriptors)]
+            container_bits = descriptor["container_bits"]
+            _fail(isinstance(value, int) and not isinstance(value, bool), f"integer image value required at {record['id']}.{side}[{index}]")
+            _fail(0 <= value < (1 << container_bits), f"image container value out of range at {record['id']}.{side}[{index}]")
+            unpacked[index] = (value >> descriptor["significant_shift"]) & ((1 << descriptor["significant_bits"]) - 1)
+        record[side] = unpacked
+    record["pairs"] = [None if pair is None else (record["reference"][index], record["amd"][index]) for index, pair in enumerate(record["pairs"])]
 
 
 def _image_metric(
@@ -482,16 +678,26 @@ def _image_metric(
     _fail(metric in {"pixel-max-abs-error", "psnr"}, f"unsupported image metric {metric!r}")
     classifications = _classifications()
     arrays = _array_records(records, nan_inf_policy, classifications)
-    peak, datatype = _pixel_peak(policy, image=True)
-    if datatype in {"FP16", "FP32"}:
-        _validate_array_datatypes(arrays, datatype)
-    else:
-        _validate_integer_image_values(arrays, peak)
+    patterns = {record["id"]: _image_descriptor_pattern(policy, record) for record in arrays}
+    descriptors = [descriptor for pattern in patterns.values() for descriptor in pattern]
+    datatypes = {descriptor["datatype"] for descriptor in descriptors}
+    floating = any(datatype in {"FP16", "FP32"} for datatype in datatypes)
+    _fail(not floating or datatypes in ({"FP16"}, {"FP32"}), "image records must use one consistent floating-point datatype")
+    peaks = {}
+    for record in arrays:
+        pattern = patterns[record["id"]]
+        if floating:
+            _validate_array_datatypes([record], next(iter(datatypes)))
+        else:
+            _unpack_integer_record(record, pattern)
+        record_peaks = {descriptor["peak"] for descriptor in pattern}
+        _fail(len(record_peaks) == 1 or metric != "psnr", f"packed PSNR requires one significant range in record {record['id']}")
+        peaks[record["id"]] = pattern[0]["peak"]
     if metric == "psnr":
         _fail(scope in {"overall", "per-plane"}, f"unsupported image PSNR scope {scope!r}")
-        return _quality_array_result(arrays, scope, classifications, _psnr, peak, "per-plane")
+        return _quality_array_result(arrays, scope, classifications, _psnr, peaks, "per-plane")
     detailed_scope = "per-plane" if scope in {"per-plane", "per-plane-per-pixel"} else scope
-    if datatype == "FP32" and policy.get("comparator") == "paired-element-v1":
+    if floating and policy.get("comparator") == "paired-element-v1":
         atol, rtol = _policy_tolerances(policy)
         error_function = lambda pairs, path: _normalized_errors(pairs, atol, rtol, path)
     else:
@@ -505,9 +711,11 @@ def _box(
     side: str | None,
     classifications: dict[str, dict[str, int]],
     nan_inf_policy: str,
+    fields: dict[str, Any],
 ) -> tuple[float, float, float, float]:
     coordinates = _list(value, path)
     _fail(len(coordinates) == 4, f"{path} must contain four xyxy coordinates")
+    _validate_structured_values(coordinates, "box", path, fields)
     box = tuple(
         _structured_number(coordinate, f"{path}[{index}]", side, classifications, nan_inf_policy)
         for index, coordinate in enumerate(coordinates)
@@ -537,12 +745,16 @@ def _prediction(
     side: str,
     classifications: dict[str, dict[str, int]],
     nan_inf_policy: str,
+    fields: dict[str, Any],
 ) -> dict[str, Any]:
     prediction = _mapping(value, path)
+    class_id = _field(prediction, "class_id", path)
+    score = _field(prediction, "score", path)
+    _validate_structured_values([score], "score", f"{path}.score", fields)
     return {
-        "class_id": _identifier(_field(prediction, "class_id", path), f"{path}.class_id"),
-        "score": _structured_number(_field(prediction, "score", path), f"{path}.score", side, classifications, nan_inf_policy),
-        "box": _box(_field(prediction, "box", path), f"{path}.box", side, classifications, nan_inf_policy),
+        "class_id": _structured_identifier(class_id, "class_id", f"{path}.class_id", fields),
+        "score": _structured_number(score, f"{path}.score", side, classifications, nan_inf_policy),
+        "box": _box(_field(prediction, "box", path), f"{path}.box", side, classifications, nan_inf_policy, fields),
     }
 
 
@@ -551,11 +763,12 @@ def _annotation_box(
     path: str,
     classifications: dict[str, dict[str, int]],
     nan_inf_policy: str,
+    fields: dict[str, Any],
 ) -> dict[str, Any]:
     annotation = _mapping(value, path)
     return {
-        "class_id": _identifier(_field(annotation, "class_id", path), f"{path}.class_id"),
-        "box": _box(_field(annotation, "box", path), f"{path}.box", None, classifications, nan_inf_policy),
+        "class_id": _structured_identifier(_field(annotation, "class_id", path), "class_id", f"{path}.class_id", fields),
+        "box": _box(_field(annotation, "box", path), f"{path}.box", None, classifications, nan_inf_policy, fields),
     }
 
 
@@ -571,6 +784,7 @@ def _detector_records(
     records: list[dict[str, Any]],
     classifications: dict[str, dict[str, int]],
     nan_inf_policy: str,
+    fields: dict[str, Any],
 ) -> list[dict[str, Any]]:
     frames = []
     for index, record in enumerate(records):
@@ -579,12 +793,12 @@ def _detector_records(
         for side in ("reference", "amd"):
             predictions = _list(_field(record, side, path), f"{path}.{side}")
             frame[side] = [
-                _prediction(prediction, f"{path}.{side}[{prediction_index}]", side, classifications, nan_inf_policy)
+                _prediction(prediction, f"{path}.{side}[{prediction_index}]", side, classifications, nan_inf_policy, fields)
                 for prediction_index, prediction in enumerate(predictions)
             ]
         annotations = _list(_field(record, "annotation", path), f"{path}.annotation")
         frame["annotation"] = [
-            _annotation_box(annotation, f"{path}.annotation[{annotation_index}]", classifications, nan_inf_policy)
+            _annotation_box(annotation, f"{path}.annotation[{annotation_index}]", classifications, nan_inf_policy, fields)
             for annotation_index, annotation in enumerate(annotations)
         ]
         frames.append(frame)
@@ -645,8 +859,8 @@ def _detector_backend(
             precisions.append(cumulative_tp / (cumulative_tp + cumulative_fp))
         total_tp = sum(true_positives)
         output[class_name] = {
-            "ap": _average_precision(recalls, precisions),
-            "recall": total_tp / ground_truth if ground_truth else 0.0,
+            "ap": _average_precision(recalls, precisions) if ground_truth else None,
+            "recall": total_tp / ground_truth if ground_truth else None,
             "counts": {
                 "ground_truth": ground_truth,
                 "predictions": len(predictions),
@@ -669,7 +883,8 @@ def _detector_metric(
     confidence_threshold = _policy_threshold(policy, ("detector_confidence_threshold", "confidence_threshold"))
     _fail(iou_threshold <= 1, "detector IoU threshold must not exceed one")
     classifications = _classifications()
-    frames = _detector_records(records, classifications, nan_inf_policy)
+    fields = _structured_field_datatypes(policy)
+    frames = _detector_records(records, classifications, nan_inf_policy, fields)
     class_names = sorted({
         item["class_id"]
         for frame in frames
@@ -680,10 +895,21 @@ def _detector_metric(
     reference = _detector_backend(frames, "reference", class_names, iou_threshold, confidence_threshold)
     amd = _detector_backend(frames, "amd", class_names, iou_threshold, confidence_threshold)
     quality_key = "ap" if metric == "mAP" else "recall"
-    differences = {name: 100 * abs(reference[name][quality_key] - amd[name][quality_key]) for name in class_names}
+    differences = {}
+    for name in class_names:
+        ground_truth = reference[name]["counts"]["ground_truth"]
+        if ground_truth == 0:
+            reference_predictions = reference[name]["counts"]["predictions"]
+            amd_predictions = amd[name]["counts"]["predictions"]
+            _fail(reference_predictions == amd_predictions, f"zero-ground-truth detector class {name!r} has unmatched prediction counts")
+            differences[name] = 0.0
+        else:
+            differences[name] = 100 * abs(reference[name][quality_key] - amd[name][quality_key])
+    defined_classes = [name for name in class_names if reference[name]["counts"]["ground_truth"] > 0]
+    _fail(bool(defined_classes), "detector collection has no defined per-class metrics")
     if scope == "overall":
-        reference_macro = math.fsum(reference[name][quality_key] for name in class_names) / len(class_names)
-        amd_macro = math.fsum(amd[name][quality_key] for name in class_names) / len(class_names)
+        reference_macro = math.fsum(reference[name][quality_key] for name in defined_classes) / len(defined_classes)
+        amd_macro = math.fsum(amd[name][quality_key] for name in defined_classes) / len(defined_classes)
         value = 100 * abs(reference_macro - amd_macro)
         scope_values = {"overall": value, **{f"class:{name}": differences[name] for name in class_names}}
         sample_count = len(frames)
@@ -708,11 +934,11 @@ def _detector_metric(
     return _result(value, sample_count, scope_values, classifications, counts)
 
 
-def _top1_class(value: Any, path: str) -> str:
+def _top1_class(value: Any, path: str, fields: dict[str, Any]) -> str:
     if isinstance(value, dict):
         value = _field(value, "class_id", path)
         path = f"{path}.class_id"
-    return _identifier(value, path)
+    return _structured_identifier(value, "class_id", path, fields)
 
 
 def _classifier_metric(
@@ -722,17 +948,19 @@ def _classifier_metric(
     nan_inf_policy: str,
 ) -> dict[str, Any]:
     classifications = _classifications()
+    fields = _structured_field_datatypes(policy)
     parsed = []
     for index, record in enumerate(records):
         path = f"collection.records[{index}]"
         item = {"id": record["id"]}
         for side, field in (("reference", "reference_top1"), ("amd", "amd_top1")):
             prediction = _field(record, field, path)
-            item[side] = _top1_class(prediction, f"{path}.{field}")
+            item[side] = _top1_class(prediction, f"{path}.{field}", fields)
             if isinstance(prediction, dict) and "score" in prediction:
+                _validate_structured_values([prediction["score"]], "score", f"{path}.{field}.score", fields)
                 _structured_number(prediction["score"], f"{path}.{field}.score", side, classifications, nan_inf_policy)
         annotation = _mapping(_field(record, "annotation", path), f"{path}.annotation")
-        item["annotation"] = _identifier(_field(annotation, "class_id", path), f"{path}.annotation.class_id")
+        item["annotation"] = _structured_identifier(_field(annotation, "class_id", path), "class_id", f"{path}.annotation.class_id", fields)
         parsed.append(item)
     class_names = sorted({item["annotation"] for item in parsed})
     _fail(bool(class_names), "classifier collection has no annotation classes")
@@ -763,9 +991,10 @@ def _classifier_metric(
     return _result(value, sample_count, scope_values, classifications, counts)
 
 
-def _mask(record: dict[str, Any], field: str, path: str, expected: int) -> list[int]:
+def _mask(record: dict[str, Any], field: str, path: str, expected: int, fields: dict[str, Any]) -> list[int]:
     values = _list(_field(record, field, path), f"{path}.{field}", nonempty=True)
     _fail(len(values) == expected, f"shape/value count mismatch at {path}.{field}")
+    _validate_structured_values(values, "mask", f"{path}.{field}", fields)
     for index, value in enumerate(values):
         _fail(isinstance(value, int) and not isinstance(value, bool) and value >= 0, f"{path}.{field}[{index}] must be a nonnegative integer class ID")
     return values
@@ -784,20 +1013,22 @@ def _segmentation_counts(frames: list[dict[str, Any]], side: str) -> dict[int, d
     return counts
 
 
-def _segmentation_ious(counts: dict[int, dict[str, int]], class_names: list[int]) -> dict[int, float]:
+def _segmentation_ious(counts: dict[int, dict[str, int]], class_names: list[int]) -> dict[int, float | None]:
     output = {}
     for class_name in class_names:
         values = counts.get(class_name, {"predictions": 0, "ground_truth": 0, "intersection": 0})
         union = values["predictions"] + values["ground_truth"] - values["intersection"]
-        output[class_name] = values["intersection"] / union if union else 0.0
+        output[class_name] = values["intersection"] / union if union else None
     return output
 
 
 def _segmentation_metric(
     scope: str,
     records: list[dict[str, Any]],
+    policy: dict[str, Any],
     nan_inf_policy: str,
 ) -> dict[str, Any]:
+    fields = _structured_field_datatypes(policy)
     frames = []
     sample_count = 0
     for index, record in enumerate(records):
@@ -806,17 +1037,30 @@ def _segmentation_metric(
         expected = math.prod(shape)
         frame = {"id": record["id"]}
         for side in ("reference", "amd", "annotation"):
-            frame[side] = _mask(record, side, path, expected)
+            frame[side] = _mask(record, side, path, expected, fields)
         sample_count += expected
         frames.append(frame)
-    class_names = sorted({class_name for frame in frames for side in ("reference", "amd", "annotation") for class_name in frame[side]})
+    class_names = {class_name for frame in frames for side in ("reference", "amd", "annotation") for class_name in frame[side]}
+    declared_classes = _list(policy.get("numerical_classes", []), "policy.numerical_classes")
+    for index, class_name in enumerate(declared_classes):
+        if isinstance(class_name, str):
+            _fail(class_name.isdigit(), f"policy.numerical_classes[{index}] must be a nonnegative integer class ID")
+            class_name = int(class_name)
+        _fail(isinstance(class_name, int) and not isinstance(class_name, bool) and class_name >= 0, f"policy.numerical_classes[{index}] must be a nonnegative integer class ID")
+        class_names.add(class_name)
+    class_names = sorted(class_names)
     _fail(bool(class_names), "segmentation collection has no classes")
     reference = _segmentation_ious(_segmentation_counts(frames, "reference"), class_names)
     amd = _segmentation_ious(_segmentation_counts(frames, "amd"), class_names)
-    differences = {class_name: 100 * abs(reference[class_name] - amd[class_name]) for class_name in class_names}
+    differences = {}
+    for class_name in class_names:
+        _fail((reference[class_name] is None) == (amd[class_name] is None), f"one-sided empty segmentation union for class {class_name}")
+        differences[class_name] = 0.0 if reference[class_name] is None else 100 * abs(reference[class_name] - amd[class_name])
+    defined_classes = [class_name for class_name in class_names if reference[class_name] is not None]
+    _fail(bool(defined_classes), "segmentation collection has no nonempty class unions")
     if scope == "overall":
-        reference_macro = math.fsum(reference.values()) / len(class_names)
-        amd_macro = math.fsum(amd.values()) / len(class_names)
+        reference_macro = math.fsum(reference[class_name] for class_name in defined_classes) / len(defined_classes)
+        amd_macro = math.fsum(amd[class_name] for class_name in defined_classes) / len(defined_classes)
         value = 100 * abs(reference_macro - amd_macro)
         scope_values = {"overall": value, **{f"class:{class_name}": differences[class_name] for class_name in class_names}}
     else:
@@ -834,11 +1078,12 @@ def _track(
     side: str | None,
     classifications: dict[str, dict[str, int]],
     nan_inf_policy: str,
+    fields: dict[str, Any],
 ) -> dict[str, Any]:
     track = _mapping(value, path)
     return {
-        "track_id": _identifier(_field(track, "track_id", path), f"{path}.track_id"),
-        "box": _box(_field(track, "box", path), f"{path}.box", side, classifications, nan_inf_policy),
+        "track_id": _structured_identifier(_field(track, "track_id", path), "track_id", f"{path}.track_id", fields),
+        "box": _box(_field(track, "box", path), f"{path}.box", side, classifications, nan_inf_policy, fields),
     }
 
 
@@ -858,6 +1103,7 @@ def _tracker_records(
     records: list[dict[str, Any]],
     classifications: dict[str, dict[str, int]],
     nan_inf_policy: str,
+    fields: dict[str, Any],
 ) -> list[dict[str, Any]]:
     frames = []
     frame_ids = set()
@@ -871,7 +1117,7 @@ def _tracker_records(
         for side in ("reference", "amd", "annotation"):
             tracks = _list(_field(record, side, path), f"{path}.{side}")
             frame[side] = [
-                _track(track, f"{path}.{side}[{track_index}]", side if side != "annotation" else None, classifications, nan_inf_policy)
+                _track(track, f"{path}.{side}[{track_index}]", side if side != "annotation" else None, classifications, nan_inf_policy, fields)
                 for track_index, track in enumerate(tracks)
             ]
             identities = [track["track_id"] for track in frame[side]]
@@ -886,35 +1132,34 @@ def _match_frame(
     ground_truth: list[dict[str, Any]],
     predictions: list[dict[str, Any]],
     threshold: float,
+    previous_matches: dict[str, str] | None = None,
 ) -> list[tuple[int, int, float]]:
-    candidates = []
-    for ground_truth_index, ground_truth_track in enumerate(ground_truth):
-        for prediction_index, prediction_track in enumerate(predictions):
+    if not ground_truth or not predictions:
+        return []
+    previous_matches = previous_matches or {}
+    ordered_ground_truth = sorted(enumerate(ground_truth), key=lambda item: (item[1]["track_id"], item[0]))
+    ordered_predictions = sorted(enumerate(predictions), key=lambda item: (item[1]["track_id"], item[0]))
+    size = len(ground_truth) + len(predictions)
+    continuity_bonus = float(size + 1)
+    cost = [[0.0] * size for _ in range(size)]
+    eligible = {}
+    for row, (ground_truth_index, ground_truth_track) in enumerate(ordered_ground_truth):
+        ground_truth_id = ground_truth_track["track_id"]
+        for column, (prediction_index, prediction_track) in enumerate(ordered_predictions):
             overlap = _iou(ground_truth_track["box"], prediction_track["box"])
-            if overlap >= threshold:
-                candidates.append((
-                    -overlap,
-                    ground_truth_track["track_id"],
-                    prediction_track["track_id"],
-                    ground_truth_index,
-                    prediction_index,
-                    overlap,
-                ))
-    candidates.sort(key=lambda item: item[:-1])
-    matched_ground_truth = set()
-    matched_predictions = set()
-    matches = []
-    for _, _, _, ground_truth_index, prediction_index, overlap in candidates:
-        if ground_truth_index in matched_ground_truth or prediction_index in matched_predictions:
-            continue
-        matched_ground_truth.add(ground_truth_index)
-        matched_predictions.add(prediction_index)
-        matches.append((ground_truth_index, prediction_index, overlap))
+            if overlap < threshold:
+                continue
+            prediction_id = prediction_track["track_id"]
+            continuity = previous_matches.get(ground_truth_id) == prediction_id
+            cost[row][column] = -(overlap + (continuity_bonus if continuity else 0.0))
+            eligible[(row, column)] = (ground_truth_index, prediction_index, overlap)
+    assignment = _hungarian(cost)
+    matches = [eligible[(row, column)] for row, column in enumerate(assignment) if (row, column) in eligible]
     matches.sort()
     return matches
 
 
-def _hungarian(cost: list[list[int]]) -> list[int]:
+def _hungarian(cost: list[list[_Number]]) -> list[int]:
     size = len(cost)
     _fail(size > 0 and all(len(row) == size for row in cost), "Hungarian assignment requires a nonempty square matrix")
     u = [0] * (size + 1)
@@ -987,6 +1232,79 @@ def _identity_counts(
     return identity_tp
 
 
+def _hota(
+    frames: list[dict[str, Any]],
+    side: str,
+    ground_truth_occurrences: dict[str, int],
+    prediction_occurrences: dict[str, int],
+) -> float:
+    ground_truth_total = sum(ground_truth_occurrences.values())
+    prediction_total = sum(prediction_occurrences.values())
+    potential_matches = {}
+    for frame in frames:
+        ground_truth = frame["annotation"]
+        predictions = frame[side]
+        similarities = [[_iou(track["box"], prediction["box"]) for prediction in predictions] for track in ground_truth]
+        row_sums = [math.fsum(row) for row in similarities]
+        column_sums = [math.fsum(similarities[row][column] for row in range(len(ground_truth))) for column in range(len(predictions))]
+        for ground_truth_index, ground_truth_track in enumerate(ground_truth):
+            for prediction_index, prediction_track in enumerate(predictions):
+                similarity = similarities[ground_truth_index][prediction_index]
+                denominator = row_sums[ground_truth_index] + column_sums[prediction_index] - similarity
+                if denominator > 0 and similarity > 0:
+                    key = (ground_truth_track["track_id"], prediction_track["track_id"])
+                    potential_matches[key] = potential_matches.get(key, 0.0) + similarity / denominator
+    global_alignment = {}
+    for (ground_truth_id, prediction_id), potential in potential_matches.items():
+        denominator = ground_truth_occurrences[ground_truth_id] + prediction_occurrences[prediction_id] - potential
+        _fail(denominator > 0, "invalid HOTA global alignment denominator")
+        global_alignment[(ground_truth_id, prediction_id)] = potential / denominator
+    matches_by_frame = []
+    for frame in frames:
+        ground_truth = frame["annotation"]
+        predictions = frame[side]
+        if not ground_truth or not predictions:
+            matches_by_frame.append([])
+            continue
+        ordered_ground_truth = sorted(enumerate(ground_truth), key=lambda item: (item[1]["track_id"], item[0]))
+        ordered_predictions = sorted(enumerate(predictions), key=lambda item: (item[1]["track_id"], item[0]))
+        size = len(ground_truth) + len(predictions)
+        cost = [[0.0] * size for _ in range(size)]
+        similarities = {}
+        for row, (ground_truth_index, ground_truth_track) in enumerate(ordered_ground_truth):
+            for column, (prediction_index, prediction_track) in enumerate(ordered_predictions):
+                similarity = _iou(ground_truth_track["box"], prediction_track["box"])
+                key = (ground_truth_track["track_id"], prediction_track["track_id"])
+                cost[row][column] = -global_alignment.get(key, 0.0) * similarity
+                similarities[(row, column)] = (ground_truth_index, prediction_index, similarity)
+        assignment = _hungarian(cost)
+        matches = [similarities[(row, assignment[row])] for row in range(len(ground_truth)) if assignment[row] < len(predictions)]
+        matches_by_frame.append(matches)
+    alpha_values = []
+    for alpha_index in range(5, 100, 5):
+        alpha = alpha_index / 100
+        association_counts = {}
+        matched_total = 0
+        for frame, assignments in zip(frames, matches_by_frame):
+            matches = [match for match in assignments if match[2] >= alpha]
+            matched_total += len(matches)
+            for ground_truth_index, prediction_index, _ in matches:
+                key = (frame["annotation"][ground_truth_index]["track_id"], frame[side][prediction_index]["track_id"])
+                association_counts[key] = association_counts.get(key, 0) + 1
+        misses = ground_truth_total - matched_total
+        false_positives = prediction_total - matched_total
+        detection_denominator = matched_total + misses + false_positives
+        deta = matched_total / detection_denominator if detection_denominator else 0.0
+        association_total = 0.0
+        for (ground_truth_id, prediction_id), true_positive in association_counts.items():
+            denominator = ground_truth_occurrences[ground_truth_id] + prediction_occurrences[prediction_id] - true_positive
+            _fail(denominator > 0, "invalid HOTA association denominator")
+            association_total += true_positive * (true_positive / denominator)
+        assa = association_total / matched_total if matched_total else 0.0
+        alpha_values.append(math.sqrt(deta * assa))
+    return 100 * math.fsum(alpha_values) / len(alpha_values)
+
+
 def _tracker_backend(
     frames: list[dict[str, Any]],
     side: str,
@@ -996,12 +1314,11 @@ def _tracker_backend(
     prediction_total = sum(len(frame[side]) for frame in frames)
     ground_truth_occurrences = {}
     prediction_occurrences = {}
-    association_overlaps = {}
     identity_overlaps = {}
     matched_total = 0
     id_switches = 0
+    previous_matches = {}
     last_matched = {}
-    matches_by_frame = []
     for frame in frames:
         ground_truth = frame["annotation"]
         predictions = frame[side]
@@ -1016,27 +1333,21 @@ def _tracker_backend(
                 if _iou(ground_truth_track["box"], prediction_track["box"]) >= threshold:
                     key = (ground_truth_track["track_id"], prediction_track["track_id"])
                     identity_overlaps[key] = identity_overlaps.get(key, 0) + 1
-        matches = _match_frame(ground_truth, predictions, threshold)
-        matches_by_frame.append(matches)
+        if not ground_truth or not predictions:
+            continue
+        matches = _match_frame(ground_truth, predictions, threshold, previous_matches)
         matched_total += len(matches)
+        current_matches = {}
         for ground_truth_index, prediction_index, _ in matches:
             ground_truth_id = ground_truth[ground_truth_index]["track_id"]
             prediction_id = predictions[prediction_index]["track_id"]
-            key = (ground_truth_id, prediction_id)
-            association_overlaps[key] = association_overlaps.get(key, 0) + 1
             if ground_truth_id in last_matched and last_matched[ground_truth_id] != prediction_id:
                 id_switches += 1
+            current_matches[ground_truth_id] = prediction_id
             last_matched[ground_truth_id] = prediction_id
+        previous_matches = current_matches
     misses = ground_truth_total - matched_total
     false_positives = prediction_total - matched_total
-    association_similarities_by_frame = []
-    for frame, matches in zip(frames, matches_by_frame):
-        for ground_truth_index, prediction_index, _ in matches:
-            ground_truth_id = frame["annotation"][ground_truth_index]["track_id"]
-            prediction_id = frame[side][prediction_index]["track_id"]
-            true_positive = association_overlaps[(ground_truth_id, prediction_id)]
-            denominator = ground_truth_occurrences[ground_truth_id] + prediction_occurrences[prediction_id] - true_positive
-            association_similarities_by_frame.append(math.sqrt(true_positive / denominator))
     ground_truth_ids = sorted(ground_truth_occurrences)
     prediction_ids = sorted(prediction_occurrences)
     identity_tp = _identity_counts(ground_truth_ids, prediction_ids, identity_overlaps)
@@ -1045,10 +1356,7 @@ def _tracker_backend(
     mota = 100 * (1 - (misses + false_positives + id_switches) / ground_truth_total)
     idf1_denominator = 2 * identity_tp + identity_fp + identity_fn
     idf1 = 100 * 2 * identity_tp / idf1_denominator if idf1_denominator else 0.0
-    detection_denominator = matched_total + false_positives + misses
-    deta = matched_total / detection_denominator if detection_denominator else 0.0
-    assa = math.fsum(association_similarities_by_frame) / matched_total if matched_total else 0.0
-    hota = 100 * math.sqrt(deta * assa)
+    hota = _hota(frames, side, ground_truth_occurrences, prediction_occurrences)
     return {
         "MOTA": mota,
         "IDF1": idf1,
@@ -1079,7 +1387,8 @@ def _tracker_metric(
     threshold = _policy_threshold(policy, ("tracker_iou_threshold",))
     _fail(threshold <= 1, "tracker IoU threshold must not exceed one")
     classifications = _classifications()
-    frames = _tracker_records(records, classifications, nan_inf_policy)
+    fields = _structured_field_datatypes(policy)
+    frames = _tracker_records(records, classifications, nan_inf_policy, fields)
     reference = _tracker_backend(frames, "reference", threshold)
     amd = _tracker_backend(frames, "amd", threshold)
     if metric == "ID-switches-relative-increase":
@@ -1149,7 +1458,19 @@ def compute_metric(profile: str, metric: str, scope: str, collection: dict, poli
         return _classifier_metric(scope, records, policy, nan_inf_policy)
     if profile == "segmentation":
         _fail(metric == "mIoU", f"unsupported segmentation metric {metric!r}")
-        return _segmentation_metric(scope, records, nan_inf_policy)
+        return _segmentation_metric(scope, records, policy, nan_inf_policy)
     if profile == "tracker":
         return _tracker_metric(metric, scope, records, policy, nan_inf_policy)
+    if profile == "other" and policy.get("comparator") in {
+        "instance-ap-v1",
+        "instance-pq-v1",
+        "reid-rank1-v1",
+        "ocr-cer-v1",
+        "ocr-wer-v1",
+        "optical-flow-epe-v1",
+        "reprojection-error-v1",
+        "trajectory-error-v1",
+    }:
+        from scripts.rocm_specialized import compute_specialized_metric
+        return compute_specialized_metric(metric, scope, collection, policy)
     return _array_comparator(profile, metric, scope, records, policy, nan_inf_policy)
