@@ -34,6 +34,7 @@ from scripts.validate_rocm_parity import (
     _repository_entries,
     _source_inventory,
     _source_tree_digest,
+    _verify_physical_repository,
     normalized_tensor_error,
     numerical_policy,
     validate_ledger as _validate_ledger,
@@ -4770,6 +4771,47 @@ def test_bare_gitlink_object_mirror_is_supported():
     _refresh_baseline_registry(data)
     _refresh_detached_ledger(data)
     validate_ledger(data, full_parity=True)
+
+
+def test_physical_repository_verifies_materialized_lfs_content():
+    temporary = tempfile.TemporaryDirectory(prefix="parity-lfs-")
+    REPOSITORY_TEMPS.append(temporary)
+    root = Path(temporary.name)
+    _test_git(root, "init", "-q")
+    _test_git(root, "config", "user.name", "Parity Test")
+    _test_git(root, "config", "user.email", "parity@example.invalid")
+    _test_git(root, "lfs", "install", "--local")
+    (root / ".gitattributes").write_text("media.bin filter=lfs diff=lfs merge=lfs -text\n")
+    content = b"materialized LFS payload\x00\xff\n"
+    (root / "media.bin").write_bytes(content)
+    _test_git(root, "add", ".")
+    _test_git(root, "commit", "-q", "-m", "LFS fixture")
+    commit = _test_git(root, "rev-parse", "HEAD")
+    assert _test_git(root, "show", f"{commit}:media.bin").startswith("version https://git-lfs.github.com/spec/v1")
+    assert _verify_physical_repository(root, commit, {}) == set()
+    (root / "media.bin").write_bytes(b"changed LFS payload\x00\xff\n")
+    with pytest.raises(ParityError, match="physical checkout is not clean"):
+        _verify_physical_repository(root, commit, {})
+
+
+@pytest.mark.parametrize("flag", ["--skip-worktree", "--assume-unchanged"])
+def test_acceptance_rejects_hidden_index_flags(flag):
+    data = ledger()
+    make_full_acceptance(data)
+    root = Path(data["acceptance_run"]["repository_root"])
+    (root / "probe.c").write_text("int hidden_change(void) { return 1; }\n")
+    _test_git(root, "update-index", flag, "probe.c")
+    with pytest.raises(ParityError, match="skip-worktree/assume-unchanged"):
+        validate_ledger(data, full_parity=True)
+
+
+def test_acceptance_rejects_dirty_nested_gitlink():
+    data = ledger()
+    make_full_acceptance(data)
+    nested = Path(data["acceptance_run"]["gitlink_roots"]["vendor/probe"])
+    (nested / "probe.c").write_text("int nested_change(void) { return 1; }\n")
+    with pytest.raises(ParityError, match="physical checkout is not clean for vendor/probe/"):
+        validate_ledger(data, full_parity=True)
 
 
 def test_mutable_fetchcontent_revision_is_rejected():

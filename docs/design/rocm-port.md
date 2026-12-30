@@ -120,8 +120,14 @@ configurable load to concrete named records with independent baseline
 dispositions; missing or duplicate resolutions fail acceptance.
 
 Full-parity validation requires a clean checkout at `evaluation_commit` and
-recomputes the complete independent inventory. The populated ledger is detached
-from the checkout and compared byte-for-byte with its canonical JSON form. A
+recomputes the complete independent inventory. Before inventory, physical
+verification rejects `skip-worktree`, `assume-unchanged`, other abnormal index
+flags, dirty or ignored inputs, HEAD drift, wrong executable/symlink modes,
+changed bytes, privilege bits, and LFS size/digest mismatches. Recursive
+materialized gitlinks receive the same checks and exact root coverage; bare
+mirrors instead verify the pinned commit and tree at the Git object level. The
+populated ledger is detached from the checkout and compared byte-for-byte with
+its canonical JSON form. A
 detached generated-file manifest binds other generated evidence without a
 ledger/digest cycle; generated ledger files are not hidden by a directory-wide
 source exclusion. Driver logs, stage state, and packages use external paths

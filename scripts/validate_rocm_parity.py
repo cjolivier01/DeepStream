@@ -8,10 +8,12 @@ import hashlib
 import io
 import json
 import math
+import os
 import posixpath
 import re
 import shutil
 import subprocess
+import stat
 import tarfile
 import tempfile
 import xml.etree.ElementTree as ET
@@ -1749,6 +1751,65 @@ def _source_tree_digest(entries: list[dict[str, Any]]) -> str:
     return "sha256:" + hashlib.sha256(payload).hexdigest()
 
 
+def _verify_physical_repository(
+    repository: Path,
+    commit: str,
+    gitlink_roots: dict[str, str],
+    prefix: str = "",
+    consumed_gitlinks: set[str] | None = None,
+    visited: set[tuple[str, str]] | None = None,
+) -> set[str]:
+    consumed_gitlinks = consumed_gitlinks if consumed_gitlinks is not None else set()
+    visited = visited if visited is not None else set()
+    identity = (str(repository.resolve()), commit)
+    _fail(identity not in visited, f"recursive gitlink cycle at {prefix or repository}")
+    visited.add(identity)
+    bare = _git(repository, "rev-parse", "--is-bare-repository").decode().strip() == "true"
+    _git(repository, "cat-file", "-e", f"{commit}^{{commit}}")
+    if not bare:
+        _fail(_git(repository, "rev-parse", "HEAD").decode().strip() == commit, f"physical checkout HEAD mismatch for {prefix or repository}")
+        _fail(_git(repository, "status", "--porcelain", "--ignored") == b"", f"physical checkout is not clean for {prefix or repository}")
+        flagged = []
+        for raw in _git(repository, "ls-files", "-v", "-z").split(b"\0"):
+            if not raw:
+                continue
+            tag, path = raw.split(b" ", 1)
+            if tag != b"H":
+                flagged.append((tag.decode(errors="replace"), path.decode(errors="replace")))
+        _fail(not flagged, f"skip-worktree/assume-unchanged or invalid index flags for {prefix or repository}: {flagged}")
+    for entry in _repository_entries(repository, commit):
+        relative_path = entry["path"]
+        logical_path = prefix + relative_path
+        if entry["type"] == "commit":
+            nested = gitlink_roots.get(logical_path)
+            _fail(nested is not None and Path(nested).is_dir(), f"materialized gitlink missing for {logical_path}")
+            consumed_gitlinks.add(logical_path)
+            _verify_physical_repository(Path(nested), entry["object"], gitlink_roots, f"{logical_path}/", consumed_gitlinks, visited)
+            continue
+        _fail(entry["type"] == "blob", f"unsupported repository object for {logical_path}")
+        content = _git(repository, "show", f"{commit}:{relative_path}")
+        if bare:
+            continue
+        path = repository / relative_path
+        if entry["mode"] == "120000":
+            _fail(path.is_symlink(), f"symlink mode mismatch for {logical_path}")
+            _fail(os.readlink(os.fsencode(path)) == content, f"symlink target mismatch for {logical_path}")
+            continue
+        _fail(path.is_file() and not path.is_symlink(), f"missing or non-regular source file for {logical_path}")
+        mode = stat.S_IMODE(path.lstat().st_mode)
+        _fail(not mode & 0o7000, f"privilege bits on source file for {logical_path}")
+        _fail(bool(mode & 0o111) == (entry["mode"] == "100755"), f"source executable-mode mismatch for {logical_path}")
+        if content.startswith(b"version https://git-lfs.github.com/spec/v1"):
+            oid = next((line.decode().removeprefix("oid sha256:") for line in content.splitlines() if line.startswith(b"oid sha256:")), None)
+            size = next((int(line.removeprefix(b"size ")) for line in content.splitlines() if line.startswith(b"size ")), None)
+            materialized = path.read_bytes()
+            _fail(oid is not None and size == len(materialized), f"LFS object size mismatch for {logical_path}")
+            _fail("sha256:" + hashlib.sha256(materialized).hexdigest() == f"sha256:{oid}", f"LFS object digest mismatch for {logical_path}")
+        else:
+            _fail(path.read_bytes() == content, f"physical source byte mismatch for {logical_path}")
+    return consumed_gitlinks
+
+
 def _inventory_generator_digest() -> str:
     digest = hashlib.sha256()
     for path in (Path(__file__), Path(__file__).with_name("rocm_binary_evidence.py")):
@@ -2298,6 +2359,8 @@ def _verify_repository_catalog(data: dict[str, Any]) -> None:
     _fail(commit == data["evaluation_commit"], "acceptance checkout commit mismatch")
     _fail(_git(repository, "status", "--porcelain") == b"", "acceptance checkout is not clean")
     _fail(_git(repository, "status", "--porcelain", "--ignored") == b"", "ignored build inputs in acceptance checkout")
+    consumed_gitlinks = _verify_physical_repository(repository, commit, data["acceptance_run"]["gitlink_roots"])
+    _fail(consumed_gitlinks == set(data["acceptance_run"]["gitlink_roots"]), "materialized gitlink coverage mismatch")
     entries = _repository_entries(repository, commit)
     _fail(not any(entry["path"].startswith("docs/design/generated/") for entry in entries), "tracked generated ledger/evidence entries")
     _fail(data["baseline_catalog"]["source_tree_digest"] == _source_tree_digest(entries), "acceptance source tree digest mismatch")
