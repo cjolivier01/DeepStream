@@ -1893,7 +1893,15 @@ counted through a stub.
   `pyservicemaker` while retaining import namespace. Single-source each wheel's
   version through package metadata and `__version__`, preserve Python ABI/platform
   tags, and prove successive CUDA/AMD builds preserve distinct wheels with correct
-  backend-linked RPATHs. Apply the same backend-qualified output roots, PEP 440
+  backend-linked RPATHs. The offline wheelhouse binds each project to an audited
+  manifest wheel and physical cache URI/path/digest. A digest-pinned `packaging`
+  25.0 parser recursively resolves requirements, extras/markers, version
+  specifiers, dist-info identity, filename tags, and host-compatible platform
+  tags; missing or cyclic dependencies fail. Wheelhouse native members use the
+  same ELF closure as installed wheels, never a separate unaudited channel.
+  Declared third-party wheels carry their own reviewed native identity and do
+  not require DeepStream backend notes or symbols. Apply the same
+  backend-qualified output roots, PEP 440
   local versions, single-sourced version, ABI/platform tags, RPATHs, and
   install/remove/coexistence tests to `pyds`, built from an immutable source
   revision. PR0A selects and license-clears the PyDS repository URL and exact

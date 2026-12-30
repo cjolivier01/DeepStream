@@ -18,12 +18,18 @@ import tarfile
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
+from email.parser import Parser
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
 from urllib.parse import urlsplit
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
+from packaging.requirements import Requirement
+from packaging.tags import sys_tags
+from packaging.utils import canonicalize_name, parse_wheel_filename
+from packaging.version import Version
+import packaging
 
 from scripts.rocm_binary_evidence import debian_ar_members, inspect_archive, inspect_elf_bytes, inspect_wheel, snapshot_tree
 from scripts.rocm_config import canonicalize_configuration, canonicalize_pair, canonicalizer_digest
@@ -1228,7 +1234,6 @@ def _check_binary_artifact(manifest: dict[str, Any], artifact: dict[str, Any]) -
         wheel = inspect_wheel(path)
     except ValueError as error:
         raise ParityError(f"invalid physical wheel {artifact['path']}: {error}") from error
-    from email.parser import Parser
     metadata = Parser().parsestr(wheel["metadata_text"])
     wheel_metadata = Parser().parsestr(wheel["wheel_text"])
     version = metadata.get("Version", "")
@@ -1254,17 +1259,23 @@ def _check_binary_artifact(manifest: dict[str, Any], artifact: dict[str, Any]) -
     if native_members:
         _fail(wheel_metadata.get("Root-Is-Purelib", "").lower() == "false" and "py3-none-any" not in tags, f"native wheel tagged as pure Python for {artifact['path']}")
     actual_members = {}
+    declared_members = {member["path"]: member for member in artifact.get("native_members", [])}
+    origin = artifact.get("origin", "deepstream")
     for member in native_members:
         inspection = member["inspection"]
-        expected_symbol = f"ds_gpu_backend_{backend}"
-        _fail(inspection["backend_notes"] == [backend] and expected_symbol in inspection["exported_symbols"], f"physical native wheel backend mismatch for {artifact['path']}:{member['path']}")
+        declared = declared_members.get(member["path"], {})
+        expected_note = backend if origin == "deepstream" else declared.get("backend_note")
+        expected_symbol = f"ds_gpu_backend_{backend}" if origin == "deepstream" else declared.get("backend_symbol")
+        _fail(inspection["backend_notes"] == ([] if expected_note is None else [expected_note]), f"physical native wheel backend note mismatch for {artifact['path']}:{member['path']}")
+        _fail(expected_symbol is None or expected_symbol in inspection["exported_symbols"], f"physical native wheel backend symbol mismatch for {artifact['path']}:{member['path']}")
         actual_members[member["path"]] = member
-    declared_members = {member["path"]: member for member in artifact.get("native_members", [])}
     _fail(len(declared_members) == len(artifact.get("native_members", [])) and set(declared_members) == set(actual_members), f"native wheel member coverage mismatch for {artifact['path']}")
     for member_path, actual in actual_members.items():
         declared = declared_members[member_path]
         inspection = actual["inspection"]
-        _fail(declared["digest"] == actual["digest"] and declared.get("backend_note") == backend and declared.get("backend_symbol") == f"ds_gpu_backend_{backend}", f"native wheel member identity mismatch for {artifact['path']}:{member_path}")
+        expected_note = backend if origin == "deepstream" else declared.get("backend_note")
+        expected_symbol = f"ds_gpu_backend_{backend}" if origin == "deepstream" else declared.get("backend_symbol")
+        _fail(declared["digest"] == actual["digest"] and declared.get("backend_note") == expected_note and declared.get("backend_symbol") == expected_symbol, f"native wheel member identity mismatch for {artifact['path']}:{member_path}")
         for field, physical_field in (("elf_needed", "needed"), ("rpath", "rpath"), ("runpath", "runpath")):
             _fail(declared.get(field, []) == inspection[physical_field], f"native wheel {physical_field} mismatch for {artifact['path']}:{member_path}")
     return {"wheel": wheel, "native_elf_members": native_members}
@@ -1398,6 +1409,80 @@ def _check_replacement_physical_evidence(replacement: dict[str, Any], acceptance
         _fail(evidence["version_output"].split()[-1] == replacement["version"], f"build tool version mismatch for {replacement['to']}")
 
 
+def _check_wheelhouse(data: dict[str, Any], manifests: dict[str, dict[str, Any]], manifest_artifacts: dict[tuple[str, str], Any]) -> None:
+    acceptance = data["acceptance_run"]
+    declarations = acceptance.get("wheelhouse", {})
+    requirements = [requirement for artifact in manifest_artifacts.values() for requirement in artifact.get("requires_dist", [])]
+    if not declarations and not requirements:
+        return
+    parser = acceptance.get("wheelhouse_parser", {})
+    _fail(parser.get("name") == "packaging" and parser.get("version") == packaging.__version__ == "25.0", "wheelhouse parser identity mismatch")
+    _fail(_file_digest(Path(packaging.requirements.__file__)) == parser.get("digest"), "wheelhouse parser digest mismatch")
+    registry = {}
+    for name, evidence in declarations.items():
+        _fail(canonicalize_name(name) == name, f"noncanonical wheelhouse name {name}")
+        key = (evidence["backend"], name)
+        artifact = manifest_artifacts.get((evidence["backend"], evidence["artifact_path"]))
+        _fail(artifact is not None and artifact["file_type"] == "wheel" and canonicalize_name(artifact["wheel_name"]) == name, f"wheelhouse manifest identity mismatch for {name}")
+        physical = Path(manifests[evidence["backend"]]["root"]) / evidence["artifact_path"]
+        _fail(Path(evidence["path"]).is_absolute() and Path(evidence["path"]).resolve() == physical.resolve(), f"wheelhouse physical path mismatch for {name}")
+        _fail(_file_digest(physical) == evidence["digest"] == artifact["digest"], f"wheelhouse digest mismatch for {name}")
+        _fail(key not in registry, f"duplicate wheelhouse backend entry for {name}")
+        registry[key] = physical
+
+    supported_tags = {str(tag) for tag in sys_tags()}
+    inspections = {}
+
+    def inspect(backend: str, name: str) -> tuple[Any, Any]:
+        key = (backend, name)
+        if key in inspections:
+            return inspections[key]
+        path = registry[key]
+        try:
+            wheel = inspect_wheel(path)
+            metadata = Parser().parsestr(wheel["metadata_text"])
+            wheel_metadata = Parser().parsestr(wheel["wheel_text"])
+            filename_name, filename_version, _, filename_tags = parse_wheel_filename(path.name)
+            declared_tags = set(wheel_metadata.get_all("Tag") or [])
+            _fail(canonicalize_name(filename_name) == name == canonicalize_name(metadata.get("Name", "")), f"wheelhouse filename/name mismatch for {name}")
+            _fail(str(filename_version) == metadata.get("Version"), f"wheelhouse filename/version mismatch for {name}")
+            _fail({str(tag) for tag in filename_tags} == declared_tags, f"wheelhouse filename/tag mismatch for {name}")
+            _fail(bool({str(tag) for tag in filename_tags}.intersection(supported_tags)), f"wheelhouse platform incompatibility for {name}")
+            _fail(declared_tags and not (wheel["native_elf_members"] and "py3-none-any" in declared_tags), f"native wheel tagged as pure Python for {name}")
+        except (OSError, ValueError) as error:
+            raise ParityError(f"invalid wheelhouse wheel for {name}: {error}") from error
+        inspections[key] = (metadata, wheel_metadata)
+        return inspections[key]
+
+    def applicable(requirement: Requirement, extras: set[str]) -> bool:
+        if requirement.marker is None:
+            return True
+        from packaging.markers import default_environment
+        return any(requirement.marker.evaluate({**default_environment(), "extra": extra}) for extra in extras or {""})
+
+    def resolve(requirement: Requirement, backend: str, chain: tuple[str, ...]) -> None:
+        _fail(requirement.url is None, f"direct URL Python dependency is not offline wheelhouse evidence for {requirement.name}")
+        name = canonicalize_name(requirement.name)
+        _fail(name not in chain, f"Python dependency cycle for {' -> '.join([*chain, name])}")
+        key = (backend, name)
+        _fail(key in registry, f"missing wheelhouse dependency {name} for {backend}")
+        metadata, _ = inspect(backend, name)
+        version = Version(metadata.get("Version", ""))
+        _fail(version in requirement.specifier, f"wheelhouse version mismatch for {name}: {version} does not satisfy {requirement.specifier}")
+        for dependency_text in metadata.get_all("Requires-Dist") or []:
+            dependency = Requirement(dependency_text)
+            if applicable(dependency, set(requirement.extras)):
+                resolve(dependency, backend, (*chain, name))
+
+    for (backend, _), artifact in manifest_artifacts.items():
+        if artifact["file_type"] != "wheel":
+            continue
+        for requirement_text in artifact.get("requires_dist", []):
+            requirement = Requirement(requirement_text)
+            if applicable(requirement, set()):
+                resolve(requirement, backend, ())
+
+
 def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], assets: dict[str, Any], baseline_backends: dict[str, set[str]], full_parity: bool) -> None:
     manifests = {manifest["backend"]: manifest for manifest in data["install_manifests"]}
     _fail(len(manifests) == 2 and set(manifests) == {"amd", "nvidia"}, "install manifests must be backend unique")
@@ -1490,7 +1575,10 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
             if artifact is not None and artifact["file_type"] == "wheel":
                 for member in artifact.get("native_members", []):
                     owner = f"{path}:{member['path']}"
-                    _fail(member["backend_note"] == record["backend"] and member["backend_symbol"] == f"ds_gpu_backend_{record['backend']}", f"native wheel backend identity mismatch for {owner}")
+                    origin = artifact.get("origin", "deepstream")
+                    expected_note = record["backend"] if origin == "deepstream" else member.get("backend_note")
+                    expected_symbol = f"ds_gpu_backend_{record['backend']}" if origin == "deepstream" else member.get("backend_symbol")
+                    _fail(member.get("backend_note") == expected_note and member.get("backend_symbol") == expected_symbol, f"native wheel backend identity mismatch for {owner}")
                     _fail(owner in scanned or owner in free, f"missing native wheel dependency audit for {owner}")
         for dependency in record["elf_dependencies"]:
             _relative_path(dependency["artifact_path"], "ELF owner")
@@ -1543,6 +1631,7 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
             for path, digest in run["artifact_digests"].items():
                 artifact = manifest_artifacts.get((run["backend"], path))
                 _fail(artifact is not None and artifact["digest"] == digest, f"artifact digest mismatch for {run['backend']}:{path}")
+    _check_wheelhouse(data, manifests, manifest_artifacts)
     expected_debian = {"amd": set(), "nvidia": set()}
     for record in data["build_records"]:
         package = packages.get(record["backend"])
@@ -2708,9 +2797,17 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             replacement["package_evidence" if replacement["disposition"] == "debian" else "tool_evidence"]["uri"]
             for replacement in physical_replacements
         }
-        expected_cache_urls = set(acceptance["offline_assets"]) | {lock["repository"] for lock in dependency_locks} | replacement_urls
+        wheelhouse_urls = {evidence["uri"] for evidence in acceptance.get("wheelhouse", {}).values()}
+        expected_cache_urls = set(acceptance["offline_assets"]) | {lock["repository"] for lock in dependency_locks} | replacement_urls | wheelhouse_urls
         _fail({entry["url"] for entry in cache_entries} == expected_cache_urls and len(cache_entries) == len(expected_cache_urls), "offline cache URL coverage mismatch")
         for entry in cache_entries:
+            if entry.get("kind") == "wheel":
+                candidates = [evidence for evidence in acceptance.get("wheelhouse", {}).values() if evidence["uri"] == entry["url"]]
+                _fail(len(candidates) == 1, f"offline wheel identity mismatch for {entry['url']}")
+                evidence = candidates[0]
+                _fail(entry["path"] == evidence["path"] and entry["digest"] == evidence["digest"], f"offline wheel binding mismatch for {entry['url']}")
+                _fail(_file_digest(Path(entry["path"])) == entry["digest"], f"offline wheel payload mismatch for {entry['url']}")
+                continue
             if entry.get("kind") in {"debian", "build-tool"}:
                 disposition = "debian" if entry["kind"] == "debian" else "build-only"
                 field = "package_evidence" if disposition == "debian" else "tool_evidence"

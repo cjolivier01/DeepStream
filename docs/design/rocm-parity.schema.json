@@ -585,6 +585,33 @@
           "type": "object",
           "additionalProperties": { "type": "string", "pattern": "^https?://" }
         },
+        "wheelhouse_parser": {
+          "type": "object",
+          "required": ["name", "version", "digest"],
+          "properties": {
+            "name": { "const": "packaging" },
+            "version": { "const": "25.0" },
+            "digest": { "$ref": "#/$defs/digest" }
+          },
+          "additionalProperties": false
+        },
+        "wheelhouse": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["backend", "artifact_path", "path", "digest", "uri", "license", "reviewer"],
+            "properties": {
+              "backend": { "type": "string", "enum": ["amd", "nvidia"] },
+              "artifact_path": { "type": "string", "minLength": 1 },
+              "path": { "type": "string", "minLength": 1 },
+              "digest": { "$ref": "#/$defs/digest" },
+              "uri": { "type": "string", "minLength": 1 },
+              "license": { "type": "string", "minLength": 1 },
+              "reviewer": { "type": "string", "minLength": 1 }
+            },
+            "additionalProperties": false
+          }
+        },
         "baseline_registry_path": { "type": "string", "minLength": 1 },
         "baseline_registry_digest": { "$ref": "#/$defs/digest" },
         "runtime_inventory_path": { "type": "string", "minLength": 1 },
@@ -1158,7 +1185,7 @@
                 "type": "array",
                 "items": {
                   "type": "object",
-                  "required": ["path", "digest", "backend_note", "backend_symbol"],
+                  "required": ["path", "digest"],
                   "properties": {
                     "path": { "type": "string", "minLength": 1 },
                     "digest": { "$ref": "#/$defs/digest" },

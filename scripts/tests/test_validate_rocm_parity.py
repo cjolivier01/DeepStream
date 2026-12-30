@@ -16,9 +16,10 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+import packaging
 import pytest
 
-from scripts.rocm_binary_evidence import inspect_archive, inspect_elf_bytes, snapshot_tree
+from scripts.rocm_binary_evidence import inspect_archive, inspect_elf_bytes, inspect_wheel, snapshot_tree
 from scripts.rocm_config import canonicalize_configuration, canonicalize_pair, canonicalizer_digest
 from scripts.rocm_execution import execute
 from scripts.rocm_oci_runtime import build_image_classic, run_container, run_host_driver_confinement
@@ -887,8 +888,9 @@ def _refresh_elf_scans(data):
         for owner in record["dependency_free_artifacts"]:
             root_path = Path(record["root"]) / owner.split(":", 1)[0]
             if root_path.suffix == ".whl":
-                inspection = inspect_elf_bytes(_elf_fixture(backend), owner)
-                record["dependency_free_evidence"][owner] = _digest(inspection)
+                member_path = owner.split(":", 1)[1]
+                member = next(item for item in inspect_wheel(root_path)["native_elf_members"] if item["path"] == member_path)
+                record["dependency_free_evidence"][owner] = _digest(member["inspection"])
             elif root_path.is_file():
                 inspection = inspect_elf_bytes(root_path.read_bytes(), owner)
                 record["dependency_free_evidence"][owner] = _digest(inspection)
@@ -1359,6 +1361,14 @@ def _refresh_runtime_inventory(data):
 
 def _refresh_replacement_evidence(data):
     root = _evidence_root(data)
+    acceptance = data["acceptance_run"]
+    acceptance["wheelhouse_parser"] = {
+        "name": "packaging",
+        "version": packaging.__version__,
+        "digest": "sha256:" + hashlib.sha256(Path(packaging.requirements.__file__).read_bytes()).hexdigest(),
+    }
+    for evidence in acceptance.get("wheelhouse", {}).values():
+        evidence["digest"] = "sha256:" + hashlib.sha256(Path(evidence["path"]).read_bytes()).hexdigest()
     for record in data["build_records"]:
         for replacement in record["dependency_replacements"]:
             if replacement["disposition"] == "debian":
@@ -1431,6 +1441,8 @@ def _refresh_confinement(data):
             "tree_id": lock["tree_id"],
             "checkout_digest": lock["checkout_digest"],
         })
+    for evidence in acceptance.get("wheelhouse", {}).values():
+        cache_entries.append({"url": evidence["uri"], "path": evidence["path"], "digest": evidence["digest"], "kind": "wheel"})
     for record in data["build_records"]:
         for replacement in record["dependency_replacements"]:
             if replacement["disposition"] not in {"debian", "build-only"}:
@@ -2561,6 +2573,25 @@ def _audit_elf_fixture(backend):
             check=True,
             capture_output=True,
         )
+        ELF_FIXTURES[key] = output.read_bytes()
+    return ELF_FIXTURES[key]
+
+
+def _third_party_elf_fixture():
+    key = ("third-party", "native")
+    if key not in ELF_FIXTURES:
+        temporary = tempfile.TemporaryDirectory(prefix="parity-third-party-elf-")
+        REPOSITORY_TEMPS.append(temporary)
+        root = Path(temporary.name)
+        source = root / "third-party.s"
+        output = root / "libext.so"
+        source.write_text(
+            ".section .text\n"
+            ".globl third_party_entry\n"
+            ".type third_party_entry,@function\n"
+            "third_party_entry:\nxor %eax, %eax\nret\n"
+        )
+        subprocess.run(["cc", "-shared", "-nostdlib", "-Wl,-soname,libext.so", "-x", "assembler", str(source), "-o", str(output)], check=True, capture_output=True)
         ELF_FIXTURES[key] = output.read_bytes()
     return ELF_FIXTURES[key]
 
@@ -3782,17 +3813,19 @@ def test_passed_component_can_depend_on_group_evidence():
     validate_ledger(data)
 
 
-def _wheel_fixture(backend, native=False):
-    version = f"1+{backend}"
-    tag = "cp312-cp312-linux_x86_64" if native else "py3-none-any"
-    dist_info = f"py-{version}.dist-info"
+def _wheel_fixture(backend, native=False, requires=(), name="py", version=None, tag=None, native_content=None):
+    version = version or f"1+{backend}"
+    tag = tag or ("cp312-cp312-linux_x86_64" if native else "py3-none-any")
+    distribution = re.sub(r"[-_.]+", "_", name)
+    dist_info = f"{distribution}-{version}.dist-info"
+    requirement_metadata = "".join(f"Requires-Dist: {requirement}\n" for requirement in requires)
     members = {
-        "py/__init__.py": b"",
-        f"{dist_info}/METADATA": f"Metadata-Version: 2.1\nName: py\nVersion: {version}\n".encode(),
+        f"{distribution}/__init__.py": b"",
+        f"{dist_info}/METADATA": f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n{requirement_metadata}".encode(),
         f"{dist_info}/WHEEL": f"Wheel-Version: 1.0\nGenerator: parity-fixture\nRoot-Is-Purelib: {'false' if native else 'true'}\nTag: {tag}\n".encode(),
     }
     if native:
-        members["lib/ext.so"] = _elf_fixture(backend)
+        members["lib/ext.so"] = native_content if native_content is not None else _elf_fixture(backend)
     record_path = f"{dist_info}/RECORD"
     rows = []
     for path, content in members.items():
@@ -3805,6 +3838,47 @@ def _wheel_fixture(backend, native=False):
         for path, content in members.items():
             archive.writestr(path, content)
     return buffer.getvalue()
+
+
+def add_wheelhouse_wheel(data, name, version, requires=(), native=False):
+    backend = "amd"
+    distribution = re.sub(r"[-_.]+", "_", name)
+    tag = "cp312-cp312-linux_x86_64" if native else "py3-none-any"
+    artifact_path = f"{distribution}-{version}-{tag}.whl"
+    manifest = next(item for item in data["install_manifests"] if item["backend"] == backend)
+    path = Path(manifest["root"]) / artifact_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(_wheel_fixture(backend, native=native, requires=requires, name=name, version=version, tag=tag))
+    digest = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    data["components"][0]["installed_artifacts"][backend].append(artifact_path)
+    artifact = {
+        "path": artifact_path,
+        "digest": digest,
+        "component_id": "probe",
+        "file_type": "wheel",
+        "origin": "third-party",
+        "wheel_name": name,
+        "wheel_version": version,
+        "wheel_tags": [tag],
+        "requires_dist": list(requires),
+        "native_members": [],
+    }
+    manifest["artifacts"].append(artifact)
+    build = next(record for record in data["build_records"] if record["backend"] == backend)
+    build["artifact_digests"][artifact_path] = digest
+    package = next(record for record in data["package_records"] if record["backend"] == backend)
+    package["artifacts"].append({"path": artifact_path, "digest": digest, "component_id": "probe"})
+    package["payload_entries"].append({"path": artifact_path, "digest": digest})
+    data["acceptance_run"].setdefault("wheelhouse", {})[name] = {
+        "backend": backend,
+        "artifact_path": artifact_path,
+        "path": str(path),
+        "digest": digest,
+        "uri": f"https://example.invalid/{artifact_path}",
+        "license": "MIT",
+        "reviewer": "test",
+    }
+    return artifact
 
 
 def rename_backend_artifact(data, backend, old_path, new_path, native_wheel=False):
@@ -3948,6 +4022,57 @@ def metric_oracle(profile, metric, scope, item, sample=None):
         oracle["tracker_counts"] = computed["counts"]
     oracle.pop("relaxation_approval", None)
     return oracle
+
+
+def test_recursive_physical_wheelhouse_closure_passes():
+    data = ledger()
+    make_full_acceptance(data)
+    add_wheelhouse_wheel(data, "leaf", "2+amd")
+    add_wheelhouse_wheel(data, "dep", "1+amd", ["leaf==2+amd"])
+    add_wheelhouse_wheel(data, "py", "1+amd", ["dep==1+amd"])
+    refresh_acceptance(data)
+    _materialize_container_manifests(data)
+    _refresh_repository_metadata(data)
+    validate_ledger(data, full_parity=True)
+    del data["acceptance_run"]["wheelhouse"]["leaf"]
+    with pytest.raises(ParityError, match="missing wheelhouse dependency leaf"):
+        validate_ledger(data, full_parity=True)
+
+
+def test_third_party_native_wheel_does_not_require_deepstream_notes():
+    data = ledger()
+    make_full_acceptance(data)
+    backend = "amd"
+    wheel_path = "py-1+amd-cp312-cp312-linux_x86_64.whl"
+    rename_backend_artifact(data, backend, "libprobe.so", wheel_path, native_wheel=True)
+    manifest = next(item for item in data["install_manifests"] if item["backend"] == backend)
+    artifact = next(item for item in manifest["artifacts"] if item["path"] == wheel_path)
+    artifact["origin"] = "third-party"
+    artifact["native_members"][0].pop("backend_note")
+    artifact["native_members"][0].pop("backend_symbol")
+    native_content = _third_party_elf_fixture()
+    artifact["native_members"][0]["digest"] = "sha256:" + hashlib.sha256(native_content).hexdigest()
+    content = _wheel_fixture(backend, native=True, native_content=native_content)
+    path = Path(manifest["root"]) / wheel_path
+    path.write_bytes(content)
+    digest = "sha256:" + hashlib.sha256(content).hexdigest()
+    artifact["digest"] = digest
+    build = next(record for record in data["build_records"] if record["backend"] == backend)
+    build["artifact_digests"][wheel_path] = digest
+    for component in _iter_leaves(data["components"]):
+        for run in component["validation_runs"]:
+            if run["backend"] == backend and wheel_path in run["artifact_digests"]:
+                run["artifact_digests"][wheel_path] = digest
+    package = next(record for record in data["package_records"] if record["backend"] == backend)
+    for collection in (package["artifacts"], package["payload_entries"]):
+        for item in collection:
+            if item["path"] == wheel_path:
+                item["digest"] = digest
+    _refresh_archive(data, backend)
+    refresh_acceptance(data)
+    _materialize_container_manifests(data)
+    _refresh_repository_metadata(data)
+    validate_ledger(data, full_parity=True)
 
 
 def test_backend_specific_wheel_filenames_pass_full_parity():
