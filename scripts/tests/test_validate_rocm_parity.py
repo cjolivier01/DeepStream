@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import math
+import os
 import re
 import shlex
 import shutil
@@ -1023,6 +1024,127 @@ def _iter_leaves(nodes):
             yield from _iter_leaves(node["children"])
 
 
+def _normalize_driver_output_permissions(data):
+    evidence = _evidence_root(data)
+    evidence.chmod(0o777)
+    for pattern in ("*.cid", "rocm-production.json"):
+        for path in evidence.glob(pattern):
+            path.unlink()
+    roots = [item["root"] for item in data["install_manifests"]]
+    roots.extend(item["package_staging_root"] for item in data["acceptance_run"]["backend_environments"].values())
+    for root in roots:
+        root = Path(root)
+        for path in (root, *root.rglob("*")):
+            if path.is_symlink():
+                continue
+            if path.is_dir():
+                path.chmod(0o777)
+            elif path.is_file():
+                path.chmod(path.stat().st_mode | 0o666)
+
+
+def _production_manifest(data):
+    acceptance = data["acceptance_run"]
+    repository = Path(acceptance["repository_root"])
+    if not repository.is_dir():
+        acceptance.pop("production_manifest_path", None)
+        acceptance.pop("production_manifest_digest", None)
+        return None
+    root = _evidence_root(data)
+    for manifest in data["install_manifests"]:
+        _refresh_archive(data, manifest["backend"])
+    methods = []
+    for manifest in data["install_manifests"]:
+        backend = manifest["backend"]
+        build = next(record for record in data["build_records"] if record["backend"] == backend)
+        package = next(record for record in data["package_records"] if record["backend"] == backend)
+        environment = data["acceptance_run"]["backend_environments"][backend]
+        execution_environment = {
+            "PATH": "/usr/bin:/bin",
+            "GPU_VENDOR": backend,
+            "ROCM_PATH": environment["rocm_path"],
+            "CUDA_PATH": environment["cuda_path"],
+            "DS_ROOT": environment["ds_root"],
+            "DEPS_ROOT": environment["deps_root"],
+            "PACKAGE_STAGING_ROOT": environment["package_staging_root"],
+        }
+        compile_methods = [
+            (
+                f"compile-{backend}-libprobe",
+                ["/bin/sh", "-c", shlex.join(["/usr/bin/cc", "-shared", "-nostdlib", "-Wl,-soname,libprobe.so", "-x", "assembler", str(repository / f"src/probe_{backend}.s"), "-o", str(Path(manifest["root"]) / "libprobe.so")]) + " && /usr/bin/strip --strip-unneeded " + shlex.quote(str(Path(manifest["root"]) / "libprobe.so")) + " && /bin/chmod 777 " + shlex.quote(str(Path(manifest["root"]) / "libprobe.so"))],
+                {"libprobe.so": build["artifact_digests"]["libprobe.so"]},
+                [],
+            ),
+            (
+                f"compile-{backend}-source4-app",
+                ["/bin/sh", "-c", shlex.join(["/usr/bin/cc", "-static-pie", "-nostdlib", "-Wl,--export-dynamic", "-x", "assembler", str(repository / f"src/app_{backend}.s"), "-o", str(Path(manifest["root"]) / SOURCE4_APP_PATH)]) + " && /usr/bin/strip --strip-unneeded " + shlex.quote(str(Path(manifest["root"]) / SOURCE4_APP_PATH)) + " && /bin/chmod 777 " + shlex.quote(str(Path(manifest["root"]) / SOURCE4_APP_PATH))],
+                {SOURCE4_APP_PATH: build["artifact_digests"][SOURCE4_APP_PATH]},
+                [f"compile-{backend}-libprobe"],
+            ),
+            (
+                f"copy-{backend}-source4-config",
+                ["/bin/sh", "-c", shlex.join(["/bin/cp", f"configs/source4-{backend}.txt", str(Path(manifest["root"]) / SOURCE4_CONFIG_PATH)]) + " && /bin/chmod 666 " + shlex.quote(str(Path(manifest["root"]) / SOURCE4_CONFIG_PATH))],
+                {SOURCE4_CONFIG_PATH: build["artifact_digests"][SOURCE4_CONFIG_PATH]},
+                [f"compile-{backend}-source4-app"],
+            ),
+        ]
+        for method_id, argv, outputs, depends_on in compile_methods:
+            methods.append({
+                "id": method_id,
+                "kind": "build",
+                "depends_on": depends_on,
+                "root": manifest["root"],
+                "cwd": manifest["root"] if method_id.startswith("compile-") else str(repository),
+                "environment": execution_environment,
+                "argv": argv,
+                "outputs": outputs,
+                "links": {},
+            })
+        build["production_method_ids"] = [method[0] for method in compile_methods]
+        spec_path = root / f"package-{backend}-spec.json"
+        spec = {"backend": backend, "install_root": manifest["root"], "outputs": package["outputs"]}
+        spec_path.write_bytes(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode())
+        spec_path.chmod(0o644)
+        method_id = f"package-{backend}"
+        methods.append({
+            "id": method_id,
+            "kind": "package",
+            "depends_on": [f"copy-{backend}-source4-config"],
+            "root": environment["package_staging_root"],
+            "cwd": str(repository),
+            "environment": execution_environment,
+            "argv": ["/usr/bin/python3", str(repository / "build/fixture_package_worker.py"), str(spec_path)],
+            "outputs": {Path(output["archive_path"]).name: output["archive_digest"] for output in package["outputs"]},
+            "links": {},
+        })
+        package["production_method_ids"] = [method_id]
+    document = {
+        "schema": "deepstream-rocm-acceptance-production-v1",
+        "evaluation_commit": data["evaluation_commit"],
+        "source_tree_digest": data["baseline_catalog"]["source_tree_digest"],
+        "acceptance_run_id": acceptance["id"],
+        "parent_execution_id": "driver",
+        "repository_root": str(repository),
+        "evidence_root": str(root),
+        "production_path": str(root / "rocm-production.json"),
+        "methods": methods,
+    }
+    path = root / "acceptance-production-input.json"
+    path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+    path.chmod(0o644)
+    acceptance["production_manifest_path"] = str(path)
+    acceptance["production_manifest_digest"] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    output_roots = [item["root"] for item in data["install_manifests"]]
+    output_roots.extend(item["package_staging_root"] for item in acceptance["backend_environments"].values())
+    for output_root in output_roots:
+        output_path = Path(output_root)
+        if output_path.exists():
+            shutil.rmtree(output_path)
+        output_path.mkdir(parents=True, exist_ok=True)
+        output_path.chmod(0o777)
+    return path
+
+
 def _refresh_execution_evidence(data):
     root = _evidence_root(data)
     acceptance = data["acceptance_run"]
@@ -1041,6 +1163,10 @@ def _refresh_execution_evidence(data):
     environment = {"PATH": f"{command_root}:/usr/bin:/bin"}
     repository = Path(acceptance["repository_root"])
     cwd = repository if repository.is_dir() else root
+    container = next((item for item in data["container_records"] if item.get("build_execution")), None)
+    if container:
+        _normalize_driver_output_permissions(data)
+    production_manifest = _production_manifest(data)
     driver_environment = {
         **environment,
         "GPU_VENDOR": "amd",
@@ -1051,8 +1177,9 @@ def _refresh_execution_evidence(data):
         "STAGE_STATE_DIR": str(root / "stage-state"),
         "PACKAGE_STAGING_ROOT": acceptance["backend_environments"]["amd"]["package_staging_root"],
     }
+    if production_manifest is not None:
+        driver_environment["ACCEPTANCE_PRODUCTION_MANIFEST"] = str(production_manifest)
     acceptance["driver_environment"] = driver_environment
-    container = next((item for item in data["container_records"] if item.get("build_execution")), None)
     if container:
         driver_environment["DEEPSTREAM_PACKAGE_DIGEST"] = container["package_digest"]
         network_source = (
@@ -1081,33 +1208,39 @@ def _refresh_execution_evidence(data):
                 "exit \"$status\""
             )
             package_commands[manager] = ["/bin/sh", "-c", script]
+        driver_image = acceptance["driver_image"]
         confinement = run_host_driver_confinement(
-            image=container["image_reference"],
+            image=driver_image["image_reference"],
             driver_command=["bash", "build/build.sh", *acceptance["driver_options"]],
             network_probe_command=["/usr/bin/python3", "-c", network_source],
             package_manager_probes=package_commands,
             sealed_dependencies=[{"source": acceptance["deps_root"], "target": acceptance["deps_root"], "read_only": True}],
             allowlisted_tools=[
-                *[
-                    {"source": str(_prepare_host_tools(data) / source), "target": target, "read_only": True}
-                    for source, target in (
-                        ("bin", "/bin"),
-                        ("usr/bin", "/usr/bin"),
-                        ("lib", "/lib"),
-                        ("lib64", "/lib64"),
-                        ("usr/lib/python3.12", "/usr/lib/python3.12"),
-                        ("usr/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu"),
-                    )
-                ],
                 {"source": str(repository), "target": "/workspace", "read_only": True},
+                {"source": str(repository), "target": str(repository), "read_only": True},
+            ],
+            writable_mounts=[
+                *[
+                    {"source": str(root), "target": str(root), "read_only": False},
+                    *[
+                        {"source": str(manifest["root"]), "target": str(manifest["root"]), "read_only": False}
+                        for manifest in data["install_manifests"]
+                    ],
+                    *[
+                        {"source": str(environment["package_staging_root"]), "target": str(environment["package_staging_root"]), "read_only": False}
+                        for environment in acceptance["backend_environments"].values()
+                    ],
+                ],
             ],
             evidence_root=root,
             execution_id="driver",
             acceptance_run_id=acceptance["id"],
-            image_manifest_digest=container["image_digest"],
-            image_config_digest=container["config_digest"],
+            image_manifest_digest=driver_image["image_manifest_digest"],
+            image_config_digest=driver_image["image_config_digest"],
+            image_archive=Path(driver_image["oci_archive_path"]),
             container_environment=driver_environment,
             working_dir="/workspace",
+            user=f"{os.getuid()}:{os.getgid()}",
             rocm_devices=True,
             environment=driver_environment,
             source_commit=data["evaluation_commit"],
@@ -1208,16 +1341,26 @@ def _refresh_execution_evidence(data):
                 )
                 stdout_path = root / (hashlib.sha256(test["execution"]["execution_id"].encode()).hexdigest()[:24] + ".stdout")
                 run["result_digests"][test["test_id"]] = "sha256:" + hashlib.sha256(stdout_path.read_bytes()).hexdigest()
+    production_methods = {}
+    if production_manifest is not None:
+        production_document = json.loads(Path(acceptance["production_manifest_path"]).with_name("rocm-production.json").read_text())
+        production_methods = {method["id"]: method for method in production_document["methods"]}
     for index, record in enumerate([*data["build_records"], *data["package_records"]]):
-        record["execution"] = execute(
-            shlex.split(record["command"]),
-            cwd=cwd,
-            evidence_root=root,
-            execution_id=f"command-{index}-{record['backend']}",
-            acceptance_run_id=acceptance["id"],
-            parent_execution_id="driver",
-            environment=environment,
-        )
+        method_ids = record.get("production_method_ids", [])
+        if method_ids:
+            method = production_methods[method_ids[-1]]
+            record["execution"] = method["execution"]
+            record["command"] = json.loads(Path(method["execution"]["terminal_path"]).read_text())["command"]
+        else:
+            record["execution"] = execute(
+                shlex.split(record["command"]),
+                cwd=cwd,
+                evidence_root=root,
+                execution_id=f"command-{index}-{record['backend']}",
+                acceptance_run_id=acceptance["id"],
+                parent_execution_id="driver",
+                environment=environment,
+            )
 
 
 def _refresh_configurations(data):
@@ -1471,7 +1614,7 @@ def _refresh_confinement(data):
         path.write_text("#!/bin/sh\nexit 1\n")
         path.chmod(0o755)
     executable_paths = {
-        "/usr/bin/bash", "/usr/bin/cc", "/usr/bin/docker", acceptance["inventory_frontend"]["path"],
+        "/usr/bin/bash", "/bin/sh", "/usr/bin/cc", "/usr/bin/docker", "/usr/bin/python3", "/bin/cp", "/usr/bin/strip", "/bin/chmod", "/usr/bin/as", "/usr/bin/ld", acceptance["inventory_frontend"]["path"],
         *(str(root / "commands" / name) for name in ("run", "make", "deepstream-app", "runtime-inventory")),
         *(str(root / "commands" / f"deny-{manager}") for manager in shim_managers),
         *dynamic_paths,
@@ -1682,11 +1825,11 @@ def _prepare_host_tools(data):
     if root.is_dir():
         return root
     root.parent.chmod(0o755)
-    for directory in ("bin", "usr/bin", "lib", "lib64", "usr/lib/python3.12", "usr/lib/x86_64-linux-gnu"):
+    for directory in ("bin", "usr/bin", "lib", "lib64", "usr/lib/python3.12", "usr/lib/x86_64-linux-gnu", "usr/lib/gcc"):
         (root / directory).mkdir(parents=True, exist_ok=True)
-    for directory in (root, root / "usr", *(root / name for name in ("bin", "usr/bin", "lib", "lib64", "usr/lib/python3.12", "usr/lib/x86_64-linux-gnu"))):
+    for directory in (root, root / "usr", *(root / name for name in ("bin", "usr/bin", "lib", "lib64", "usr/lib/python3.12", "usr/lib/x86_64-linux-gnu", "usr/lib/gcc"))):
         directory.chmod(0o755)
-    for binary in ("/bin/bash", "/bin/sh", "/usr/bin/python3", "/usr/bin/make"):
+    for binary in ("/bin/bash", "/bin/sh", "/usr/bin/python3", "/usr/bin/make", "/bin/cp", "/usr/bin/strip", "/bin/chmod", "/usr/bin/cc", "/usr/bin/as", "/usr/bin/ld"):
         result = subprocess.run(["ldd", binary], check=True, capture_output=True, text=True).stdout
         sources = [binary, *re.findall(r"=>\s*(/[^\s]+)", result), *re.findall(r"^\s*(/[^\s]+)", result, re.MULTILINE)]
         for alias, target in re.findall(r"^\s*(\S+)\s*=>\s*(/[^\s]+)", result, re.MULTILINE):
@@ -1698,6 +1841,7 @@ def _prepare_host_tools(data):
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(resolved, destination)
     shutil.copytree("/usr/lib/python3.12", root / "usr/lib/python3.12", dirs_exist_ok=True)
+    shutil.copytree("/usr/lib/gcc", root / "usr/lib/gcc", dirs_exist_ok=True)
     for directory in (root, *(path for path in root.rglob("*") if path.is_dir() and not path.is_symlink())):
         directory.chmod(0o755)
     return root
@@ -2551,6 +2695,7 @@ def _elf_fixture(backend, soname="libprobe.so"):
             check=True,
             capture_output=True,
         )
+        subprocess.run(["strip", "--strip-unneeded", str(output)], check=True, capture_output=True)
         ELF_FIXTURES[key] = output.read_bytes()
     return ELF_FIXTURES[key]
 
@@ -2763,6 +2908,7 @@ def _static_app_fixture(backend):
             check=True,
             capture_output=True,
         )
+        subprocess.run(["strip", "--strip-unneeded", str(output)], check=True, capture_output=True)
         ELF_FIXTURES[key] = output.read_bytes()
     return ELF_FIXTURES[key]
 
@@ -2788,8 +2934,10 @@ def _materialize_installs(data):
             path.parent.mkdir(parents=True, exist_ok=True)
             content = _static_app_fixture(backend) if artifact["path"] == SOURCE4_APP_PATH else _elf_fixture(backend) if artifact["file_type"] == "elf" else source4_config(backend) if artifact["path"] == SOURCE4_CONFIG_PATH else b"probe payload\n"
             path.write_bytes(content)
-            if artifact["path"] == SOURCE4_APP_PATH:
-                path.chmod(0o755)
+            if artifact["file_type"] == "elf":
+                path.chmod(0o777)
+            elif artifact["file_type"] == "config":
+                path.chmod(0o666)
             digest = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
             artifact["digest"] = digest
             for record in data["build_records"]:
@@ -2943,6 +3091,40 @@ def image_definition(package):
     ).encode()
 
 
+def _materialize_driver_image(data):
+    acceptance = data["acceptance_run"]
+    evidence = _evidence_root(data)
+    context = evidence / "driver-image-context"
+    archive = evidence / "driver-image.tar"
+    layout = evidence / "driver-image-layout"
+    for path in (context, archive, layout):
+        if path.is_dir():
+            shutil.rmtree(path)
+        elif path.exists():
+            path.unlink()
+    context.mkdir()
+    shutil.copytree(_prepare_host_tools(data), context, dirs_exist_ok=True)
+    definition = b"FROM scratch\nCOPY . /\nENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
+    (context / "Dockerfile").write_bytes(definition)
+    image_reference = f"parity-driver-tools:{hashlib.sha256(str(evidence).encode()).hexdigest()[:16]}"
+    build = build_image_classic(
+        context_path=context,
+        definition_path=context / "Dockerfile",
+        output_archive=archive,
+        output_layout=layout,
+        evidence_root=evidence,
+        execution_id="driver-tools-build",
+        acceptance_run_id=acceptance["id"],
+        parent_execution_id="driver",
+        environment={"PATH": "/usr/bin:/bin"},
+        image_reference=image_reference,
+        image_id="driver-tools",
+        source_commit=data["evaluation_commit"],
+        source_tree_digest=data["baseline_catalog"]["source_tree_digest"],
+    )
+    acceptance["driver_image"] = build
+
+
 def _materialize_container_manifests(data):
     evidence = _evidence_root(data)
     package = next(item for item in data["package_records"] if item["backend"] == "amd")
@@ -3014,6 +3196,7 @@ def _materialize_container_manifests(data):
         )
         container.pop("base_oci_layout_path", None)
         container.pop("oci_manifest_path", None)
+    _materialize_driver_image(data)
 
 
 def _new_repository(data):
@@ -3024,10 +3207,43 @@ def _new_repository(data):
     _test_git(root, "init", "-q")
     _test_git(root, "config", "user.name", "Parity Test")
     _test_git(root, "config", "user.email", "parity@example.invalid")
-    for directory in ("includes", "example_prompts", "src/apps/probe", "build", "src", "configs"):
+    for directory in ("includes", "example_prompts", "src/apps/probe", "build", "src", "configs", "scripts"):
         (root / directory).mkdir(parents=True, exist_ok=True)
     (root / "probe.c").write_text("int probe(void) { return 0; }\n")
-    (root / "build/build.sh").write_text("#!/bin/sh\nset -eu\nprintf 'fixture acceptance driver\\n'\n")
+    (root / "build/build.sh").write_text(
+        "#!/bin/sh\nset -eu\nexport PYTHONPATH=\"$PWD\"\nexport PYTHONDONTWRITEBYTECODE=1\n"
+        "exec /usr/bin/python3 \"$PWD/scripts/rocm_acceptance.py\" \"$ACCEPTANCE_PRODUCTION_MANIFEST\"\n"
+    )
+    for name in ("rocm_acceptance.py", "rocm_execution.py", "rocm_binary_evidence.py"):
+        (root / "scripts" / name).write_bytes(Path(__file__).parents[1].joinpath(name).read_bytes())
+    (root / "build/fixture_package_worker.py").write_bytes(Path(__file__).with_name("fixture_package_worker.py").read_bytes())
+    for backend in ("amd", "nvidia"):
+        (root / f"src/probe_{backend}.s").write_text(
+            '.section .note.deepstream,"a",@note\n.balign 4\n'
+            f'.long 11\n.long {len(backend)}\n.long 1\n'
+            '.ascii "DEEPSTREAM\\0"\n.byte 0\n'
+            f'.ascii "{backend}"\n.balign 4\n'
+            '.section .text\n'
+            f'.globl ds_gpu_backend_{backend}\n.type ds_gpu_backend_{backend},@function\n'
+            f'ds_gpu_backend_{backend}:\nxor %eax, %eax\nret\n'
+            f'.size ds_gpu_backend_{backend}, .-ds_gpu_backend_{backend}\n'
+        )
+        (root / f"src/app_{backend}.s").write_text(
+            '.section .note.deepstream,"a",@note\n.balign 4\n'
+            f'.long 11\n.long {len(backend)}\n.long 1\n'
+            '.ascii "DEEPSTREAM\\0"\n.byte 0\n'
+            f'.ascii "{backend}"\n.balign 4\n'
+            '.section .text\n'
+            f'.globl ds_gpu_backend_{backend}\n.type ds_gpu_backend_{backend},@function\n'
+            f'ds_gpu_backend_{backend}:\nxor %eax, %eax\nret\n'
+            '.globl _start\n_start:\n'
+            'mov $1, %rax\nmov $1, %rdi\nlea message(%rip), %rsi\nmov $12, %rdx\nsyscall\n'
+            'mov $35, %rax\nlea duration(%rip), %rdi\nxor %rsi, %rsi\nsyscall\n'
+            'mov $60, %rax\nxor %rdi, %rdi\nsyscall\n'
+            'message: .ascii "source4-ok\\n"\n'
+            'duration: .quad 0, 500000000\n'
+        )
+        (root / f"configs/source4-{backend}.txt").write_bytes(source4_config(backend))
     (root / "includes/probe.h").write_text(
         "#define NVDSINFER_MAX_DIMS 8\n"
         "struct NvDsInferDims { int numDims; int d[NVDSINFER_MAX_DIMS]; };\n"
@@ -3418,6 +3634,21 @@ def test_valid_full_parity():
     data = ledger()
     make_full_acceptance(data)
     validate_ledger(data, full_parity=True)
+
+
+def test_noop_driver_cannot_use_pre_materialized_artifacts():
+    data = ledger()
+    make_full_acceptance(data)
+    repository = Path(data["acceptance_run"]["repository_root"])
+    driver_path = repository / "build/build.sh"
+    original_driver = driver_path.read_bytes()
+    driver_path.write_text("#!/bin/sh\nexit 0\n")
+    subprocess.run(["bash", "build/build.sh"], cwd=repository, check=True)
+    driver_path.write_bytes(original_driver)
+    input_document = json.loads(Path(data["acceptance_run"]["production_manifest_path"]).read_text())
+    Path(input_document["production_path"]).unlink()
+    with pytest.raises(ParityError, match="missing evidence file"):
+        validate_ledger(data, full_parity=True)
 
 
 def test_portable_exclusion_requires_typed_reviewed_evidence():

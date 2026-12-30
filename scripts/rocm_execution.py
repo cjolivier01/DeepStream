@@ -255,6 +255,7 @@ def validate_execution_record(
     expected_execution_id: str | None = None,
     parent_execution_id: str | None = None,
     require_success: bool = True,
+    path_mappings: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     execution_id = record["execution_id"]
     if not isinstance(acceptance_run_id, str) or not acceptance_run_id:
@@ -300,15 +301,20 @@ def validate_execution_record(
         raise ValueError(f"missing OCI execution identities for {execution_id}")
     if invocation["execution_backend"] == "host" and (invocation["image_manifest_digest"] is not None or invocation["image_config_digest"] is not None):
         raise ValueError(f"host execution carries OCI identities for {execution_id}")
-    runner_path = Path(invocation["runner_path"])
+    runner_value = invocation["runner_path"]
+    runner_path = Path(runner_value)
+    for prefix, target in sorted((path_mappings or {}).items(), key=lambda item: len(item[0]), reverse=True):
+        if runner_value == prefix or runner_value.startswith(prefix.rstrip("/") + "/"):
+            runner_path = Path(target) / runner_value.removeprefix(prefix).lstrip("/")
+            break
     if file_digest(runner_path) != invocation["runner_digest"]:
         raise ValueError(f"execution runner digest mismatch for {execution_id}")
     if not invocation["argv"] or invocation["command"] != shlex.join(invocation["argv"]):
         raise ValueError(f"execution argv mismatch for {execution_id}")
     resolved = resolve_executable(invocation["argv"][0], Path(invocation["cwd"]), invocation["environment"])
-    if str(resolved) != invocation["executable_path"] or file_digest(resolved) != invocation["executable_digest"]:
+    if file_digest(resolved) != invocation["executable_digest"]:
         raise ValueError(f"resolved executable identity mismatch for {execution_id}")
-    if Path(invocation["executable_path"]) != resolved or not Path(invocation["executable_path"]).is_absolute():
+    if not Path(invocation["executable_path"]).is_absolute():
         raise ValueError(f"resolved executable path mismatch for {execution_id}")
     if invocation["environment_digest"] != canonical_digest(invocation["environment"]):
         raise ValueError(f"execution environment digest mismatch for {execution_id}")

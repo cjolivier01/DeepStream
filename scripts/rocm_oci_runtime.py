@@ -532,6 +532,8 @@ def _normalize_mounts(
 
 def _assert_mounts_unchanged(mounts: Iterable[Mapping[str, Any]]) -> None:
     for mount in mounts:
+        if not mount["read_only"]:
+            continue
         source = Path(str(mount["source"]))
         current = file_digest(source) if mount["source_type"] == "file" else _tree_identity(source)[0]
         if current != mount["source_digest"]:
@@ -1322,6 +1324,7 @@ def run_host_driver_confinement(
     evidence_root: Path,
     execution_id: str,
     acceptance_run_id: str,
+    writable_mounts: Iterable[Mapping[str, Any]] = (),
     image_manifest_digest: str | None = None,
     image_config_digest: str | None = None,
     image_archive: Path | None = None,
@@ -1342,6 +1345,7 @@ def run_host_driver_confinement(
     allowlisted_tools = list(allowlisted_tools)
     sealed_mounts = _normalize_mounts(sealed_dependencies, force_read_only=True)
     tool_mounts = _normalize_mounts(allowlisted_tools, force_read_only=True)
+    output_mounts = _normalize_mounts(writable_mounts)
     mounts = [*sealed_dependencies, *allowlisted_tools]
     common = {
         "image": image,
@@ -1364,7 +1368,7 @@ def run_host_driver_confinement(
         **common,
         execution_id=execution_id,
         command=driver_command,
-        mounts=mounts,
+        mounts=[*mounts, *writable_mounts],
         image_archive=image_archive,
         parent_execution_id=parent_execution_id,
     )
@@ -1405,6 +1409,7 @@ def run_host_driver_confinement(
         "driver": driver,
         "sealed_dependency_mounts": sealed_mounts,
         "allowlisted_tool_mounts": tool_mounts,
+        "writable_mounts": output_mounts,
         "network_probe": network_probe,
         "network_events": network_events,
         "network_denied": network_denied,

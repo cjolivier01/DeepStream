@@ -487,7 +487,7 @@ def _check_junit(evidence_root: str, test: dict[str, Any], component_id: str, ba
     _fail(expected - failed - unverified == test["passed"], f"JUnit passed count mismatch for {test['test_id']}")
 
 
-def _check_execution(record: dict[str, Any], parent_execution_id: str | None = None, require_success: bool = True, acceptance_run_id: str | None = None, check_command: bool = True) -> dict[str, Any]:
+def _check_execution(record: dict[str, Any], parent_execution_id: str | None = None, require_success: bool = True, acceptance_run_id: str | None = None, check_command: bool = True, path_mappings: dict[str, str] | None = None) -> dict[str, Any]:
     _fail(acceptance_run_id is not None, "missing expected execution acceptance identity")
     execution = record["execution"]
     try:
@@ -497,6 +497,7 @@ def _check_execution(record: dict[str, Any], parent_execution_id: str | None = N
             expected_execution_id=execution["execution_id"],
             parent_execution_id=parent_execution_id,
             require_success=require_success,
+            path_mappings=path_mappings,
         )
     except (KeyError, OSError, ValueError) as error:
         raise ParityError(f"invalid execution evidence for {execution.get('execution_id', 'unknown')}: {error}") from error
@@ -1610,7 +1611,7 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
         environment = environments[record["backend"]]
         _fail(record["root"] == environment["ds_root"] and record["sysroot"] == environment["deps_root"], f"build environment mismatch for {record['backend']}")
         _fail(record["source_commit"] == data["evaluation_commit"] and record["acceptance_run_id"] == acceptance["id"], "stale/unbound build record")
-        _check_execution(record, data["acceptance_run"]["driver_execution"]["execution_id"], acceptance_run_id=data["acceptance_run"]["id"])
+        _check_execution(record, data["acceptance_run"]["driver_execution"]["execution_id"], acceptance_run_id=data["acceptance_run"]["id"], path_mappings={"/workspace": str(Path(data["acceptance_run"]["repository_root"]).resolve())})
         _fail(record["source_digest"] == data["baseline_catalog"]["source_tree_digest"], "build source digest mismatch")
         for component_id in record["component_ids"]:
             _fail(component_id in index and index[component_id]["node_type"] == "leaf", f"invalid build component {component_id}")
@@ -1744,7 +1745,7 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
     for record in data["package_records"]:
         backend = record["backend"]
         _fail(record["source_commit"] == data["evaluation_commit"], "stale package record")
-        _check_execution(record, data["acceptance_run"]["driver_execution"]["execution_id"], acceptance_run_id=data["acceptance_run"]["id"])
+        _check_execution(record, data["acceptance_run"]["driver_execution"]["execution_id"], acceptance_run_id=data["acceptance_run"]["id"], path_mappings={"/workspace": str(Path(data["acceptance_run"]["repository_root"]).resolve())})
         manifest = next((item for item in data["install_manifests"] if item["id"] == record["install_manifest_id"]), None)
         _fail(manifest is not None and manifest["backend"] == backend, "package manifest/backend mismatch")
         for field in ("digest", "runtime_name", "runtime_version", "gpu_architecture", "toolchain"):
@@ -2655,6 +2656,70 @@ def _check_source4_stage_evidence(run: dict[str, Any], canonical: dict[str, Any]
     _fail(document.get("tiled", {}).get("frames", 0) > 0, f"source4 tiled-output evidence missing for {run['run_id']}")
 
 
+def _check_acceptance_production(data: dict[str, Any]) -> None:
+    acceptance = data["acceptance_run"]
+    input_document = _json_evidence(acceptance["production_manifest_path"], acceptance["production_manifest_digest"], "acceptance production input")
+    production_path = Path(input_document["production_path"])
+    production = _json_evidence(production_path, _file_digest(production_path), "acceptance production")
+    _fail(production.get("record_digest") == _digest({key: value for key, value in production.items() if key != "record_digest"}), "acceptance production content digest mismatch")
+    _fail(production.get("schema") == "deepstream-rocm-acceptance-production-v1", "acceptance production schema mismatch")
+    for key in ("evaluation_commit", "source_tree_digest", "acceptance_run_id", "parent_execution_id", "repository_root", "evidence_root"):
+        _fail(production.get(key) == input_document.get(key), f"acceptance production identity mismatch for {key}")
+    _fail(production["evaluation_commit"] == data["evaluation_commit"] and production["source_tree_digest"] == data["baseline_catalog"]["source_tree_digest"], "acceptance production source identity mismatch")
+    repository = Path(acceptance["repository_root"]).resolve()
+    tracked_paths = {entry["path"] for entry in _repository_entries(repository, data["evaluation_commit"])}
+    for generator in production["generator"]:
+        generator_path = generator["path"]
+        if generator_path == "/workspace" or generator_path.startswith("/workspace/"):
+            generator_path = str(repository / generator_path.removeprefix("/workspace").lstrip("/"))
+        path = Path(generator_path).resolve()
+        _fail(path.is_relative_to(repository) and path.relative_to(repository).as_posix() in tracked_paths, "acceptance generator is outside the evaluation commit")
+        _fail(_file_digest(path) == generator["digest"], "acceptance generator digest mismatch")
+    input_methods = input_document["methods"]
+    production_methods = {method["id"]: method for method in production["methods"]}
+    _fail(set(production_methods) == {method["id"] for method in input_methods} and len(production_methods) == len(input_methods), "acceptance production method coverage mismatch")
+    envelopes = {}
+    root_snapshots = {}
+    for method in input_methods:
+        method_id = method["id"]
+        record = production_methods[method_id]
+        _fail(record.get("record_digest") == _digest({key: value for key, value in record.items() if key != "record_digest"}), f"acceptance method digest mismatch for {method_id}")
+        for key in ("kind", "depends_on", "root", "outputs", "links"):
+            _fail(record.get(key) == method.get(key), f"acceptance method identity mismatch for {method_id}:{key}")
+        evidence = _check_execution({"execution": record["execution"]}, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False, path_mappings={"/workspace": str(repository)})
+        invocation = evidence["invocation"]
+        _fail(invocation["argv"] == method["argv"] and invocation["environment"] == method["environment"], f"acceptance method argv/environment mismatch for {method_id}")
+        _fail(invocation["cwd"] == method["cwd"], f"acceptance method cwd mismatch for {method_id}")
+        _fail(invocation["record_digest"] == record["invocation_digest"] and evidence["terminal"]["record_digest"] == record["terminal_digest"], f"acceptance method envelope binding mismatch for {method_id}")
+        for dependency in method.get("depends_on", []):
+            _fail(dependency in envelopes, f"acceptance method executed before prerequisite {method_id}:{dependency}")
+            _fail(envelopes[dependency]["terminal"]["ended_monotonic_ns"] <= invocation["started_monotonic_ns"], f"acceptance prerequisite did not finish before {method_id}:{dependency}")
+        expected_before = root_snapshots.get(record["root"], [])
+        _fail(record["before_entries"] == expected_before, f"acceptance method before snapshot mismatch for {method_id}")
+        root_snapshots[record["root"]] = record["after_entries"]
+        after_files = {entry["path"]: entry["digest"] for entry in record["after_entries"] if entry["type"] == "file"}
+        _fail(all(after_files.get(path) == digest for path, digest in record["outputs"].items()), f"acceptance method output snapshot mismatch for {method_id}")
+        before_files = {entry["path"]: entry["digest"] for entry in record["before_entries"] if entry["type"] == "file"}
+        _fail(all(before_files.get(path) != digest for path, digest in record["outputs"].items()), f"acceptance method did not change its declared outputs for {method_id}")
+        envelopes[method_id] = evidence
+    for record in data["build_records"]:
+        method_ids = record.get("production_method_ids", [])
+        _fail(bool(method_ids) and all(method_id in production_methods and production_methods[method_id]["kind"] == "build" for method_id in method_ids), f"build production method mismatch for {record['backend']}")
+        outputs = {path: digest for method_id in method_ids for path, digest in production_methods[method_id]["outputs"].items()}
+        _fail(outputs == record["artifact_digests"], f"build production output mismatch for {record['backend']}")
+    for record in data["package_records"]:
+        method_ids = record.get("production_method_ids", [])
+        _fail(len(method_ids) == 1 and production_methods[method_ids[0]]["kind"] == "package", f"package production method mismatch for {record['backend']}")
+        outputs = production_methods[method_ids[0]]["outputs"]
+        _fail(outputs == {Path(output["archive_path"]).name: output["archive_digest"] for output in record["outputs"]}, f"package production output mismatch for {record['backend']}")
+    driver = _check_execution({"execution": acceptance["driver_execution"]}, acceptance_run_id=acceptance["id"], check_command=False)
+    try:
+        summary = json.loads(Path(driver["terminal"]["stdout_path"]).read_text())
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise ParityError(f"invalid acceptance driver production output: {error}") from error
+    _fail(summary == {"path": str(production_path), "digest": _file_digest(production_path), "methods": [method["id"] for method in input_methods]}, "acceptance driver production output mismatch")
+
+
 def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path: Path = SCHEMA_PATH) -> None:
     _check_finite(data)
     schema = json.loads(schema_path.read_text())
@@ -2788,8 +2853,16 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             confinement = acceptance["driver_confinement"]
             _fail(driver["invocation"]["container_argv"] == ["bash", "build/build.sh", *acceptance["driver_options"]], "acceptance driver container argv mismatch")
             _fail(driver["invocation"]["container_working_dir"] == "/workspace", "acceptance driver container working directory mismatch")
+            _fail(driver["invocation"]["image_manifest_digest"] == acceptance["driver_image"]["image_manifest_digest"] and driver["invocation"]["image_config_digest"] == acceptance["driver_image"]["image_config_digest"], "acceptance driver tools image mismatch")
             _fail(confinement["driver"]["confinement_verified"] and confinement["network_denied"] and confinement["package_managers_denied"], "acceptance driver confinement was not verified")
             _fail(all(mount["read_only"] for mount in [*confinement["sealed_dependency_mounts"], *confinement["allowlisted_tool_mounts"]]), "acceptance confinement mounts are not read-only")
+            expected_writable = {
+                str(Path(acceptance["driver_environment"]["BUILD_LOG"]).parent.resolve()),
+                *[str(Path(manifest["root"]).resolve()) for manifest in data["install_manifests"]],
+                *[str(Path(environment["package_staging_root"]).resolve()) for environment in acceptance["backend_environments"].values()],
+            }
+            actual_writable = {mount["target"] for mount in confinement.get("writable_mounts", []) if mount["read_only"] is False and mount["source"] == mount["target"]}
+            _fail(actual_writable == expected_writable and len(confinement.get("writable_mounts", [])) == len(expected_writable), "acceptance writable mount scope mismatch")
         else:
             _fail(driver["invocation"]["argv"] == ["bash", "build/build.sh", *acceptance["driver_options"]], "acceptance driver argv mismatch")
             _fail(driver["invocation"]["cwd"] == str(Path(acceptance["repository_root"]).resolve()), "acceptance driver working directory mismatch")
@@ -2802,13 +2875,19 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             _fail(output_path.is_absolute() and not output_path.resolve().is_relative_to(Path(acceptance["repository_root"]).resolve()), f"acceptance {key} is inside the checkout")
         _fail(acceptance["driver_environment"]["PACKAGE_STAGING_ROOT"] == acceptance["backend_environments"]["amd"]["package_staging_root"], "acceptance package staging environment mismatch")
         _fail(acceptance["driver_environment"]["DS_ROOT"] == acceptance["ds_root"] and acceptance["driver_environment"]["DEPS_ROOT"] == acceptance["deps_root"], "acceptance driver root environment mismatch")
+        _check_acceptance_production(data)
         confined_runs = []
         if "driver_confinement" in acceptance:
             confinement = acceptance["driver_confinement"]
             confined_runs.extend([confinement["driver"], confinement["network_probe"], *[probe["run"] for probe in confinement["package_manager_probes"]]])
         if "runtime_probe_result" in acceptance:
             confined_runs.append(acceptance["runtime_probe_result"])
-        execution_records = [*data["baseline_runs"], *data["build_records"], *data["package_records"]]
+        execution_records = [*data["baseline_runs"]]
+        production_input = _json_evidence(acceptance["production_manifest_path"], acceptance["production_manifest_digest"], "acceptance production methods")
+        production_output_path = Path(production_input["production_path"])
+        production_document = _json_evidence(production_output_path, _file_digest(production_output_path), "acceptance production executions")
+        execution_records.extend(production_document["methods"])
+        execution_records.extend(record for record in [*data["build_records"], *data["package_records"]] if not record.get("production_method_ids"))
         execution_records.extend(record["dynamic_scan"] for record in data["build_records"] if "dynamic_scan" in record)
         execution_records.extend(
             {"command": f"{replacement['tool_evidence']['path']} --version", "execution": replacement["tool_evidence"]["execution"]}
@@ -2820,6 +2899,9 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             execution_records.append({"execution": container["build_execution"]["execution"]})
             if "save" in container["build_execution"]["runtime_executions"]:
                 execution_records.append({"execution": container["build_execution"]["runtime_executions"]["save"]})
+        if "driver_image" in acceptance:
+            execution_records.append({"execution": acceptance["driver_image"]["execution"]})
+            execution_records.append({"execution": acceptance["driver_image"]["runtime_executions"]["save"]})
         execution_records.append({"execution": acceptance["runtime_inventory_execution"]})
         for prefix in ("empty_root_proof", "network_probe", "package_manager_probe", "runtime_probe", "dependency_transition"):
             execution_records.extend(_json_evidence(acceptance[f"{prefix}_path"], acceptance[f"{prefix}_digest"], prefix)["executions"])
@@ -2893,15 +2975,22 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         _check_allowed_executable(runtime_execution, allowed_paths)
         for confined_run in confined_runs:
             _check_container_cleanup(confined_run, acceptance["id"], allowed_paths)
+        for method in production_document["methods"]:
+            execution = _check_execution({"execution": method["execution"]}, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False, path_mappings={"/workspace": str(Path(acceptance["repository_root"]).resolve())})
+            _check_allowed_executable(execution, allowed_paths)
         for container in data["container_records"]:
             build = container["build_execution"]
             _check_allowed_executable(_check_execution({"execution": build["execution"]}, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False), allowed_paths)
             if "save" in build["runtime_executions"]:
                 _check_allowed_executable(_check_execution({"execution": build["runtime_executions"]["save"]}, build["execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False), allowed_paths)
+        if "driver_image" in acceptance:
+            image_build = acceptance["driver_image"]
+            _check_allowed_executable(_check_execution({"execution": image_build["execution"]}, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False), allowed_paths)
+            _check_allowed_executable(_check_execution({"execution": image_build["runtime_executions"]["save"]}, image_build["execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False), allowed_paths)
         for record in data["baseline_runs"]:
             _check_allowed_executable(_check_execution(record, acceptance_run_id="baseline-registry"), allowed_paths)
         for record in [*data["build_records"], *data["package_records"]]:
-            _check_allowed_executable(_check_execution(record, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"]), allowed_paths)
+            _check_allowed_executable(_check_execution(record, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], path_mappings={"/workspace": str(Path(acceptance["repository_root"]).resolve())}), allowed_paths)
             if "dynamic_scan" in record:
                 _check_allowed_executable(_check_execution(record["dynamic_scan"], acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"]), allowed_paths)
             for replacement in record.get("dependency_replacements", []):

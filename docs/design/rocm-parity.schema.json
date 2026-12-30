@@ -541,6 +541,9 @@
         },
         "driver_execution": { "$ref": "#/$defs/execution_record" },
         "driver_confinement": { "type": "object" },
+        "driver_image": { "type": "object" },
+        "production_manifest_path": { "type": "string", "minLength": 1 },
+        "production_manifest_digest": { "$ref": "#/$defs/digest" },
         "runtime_probe_result": { "type": "object" },
         "driver_environment": {
           "type": "object", "minProperties": 1,
@@ -1237,6 +1240,10 @@
         "sysroot": { "type": "string", "minLength": 1 },
         "source_digest": { "$ref": "#/$defs/digest" },
         "install_digest": { "$ref": "#/$defs/digest" },
+        "production_method_ids": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }, "uniqueItems": true
+        },
         "artifact_digests": {
           "type": "object",
           "additionalProperties": { "$ref": "#/$defs/digest" }
@@ -1464,6 +1471,10 @@
           "items": { "$ref": "#/$defs/package_output" }
         },
         "execution": { "$ref": "#/$defs/execution_record" },
+        "production_method_ids": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }, "uniqueItems": true
+        },
         "artifacts": {
           "type": "array",
           "items": {

@@ -2131,6 +2131,18 @@ GPU_VENDOR=amd ROCM_PATH=/path/to/rocm DS_ROOT=/path/to/amd-root \
   bash build/build.sh --stage-only --skip-deps --skip-artifacts --package
 ```
 
+`rocm_acceptance.py` executes a content-addressed production manifest of typed
+build/package methods. Every method has exact argv, cwd, sanitized environment,
+prerequisites, root, and declared output digests/links, and runs as a separate
+child execution. It captures before/after physical root snapshots, permits only
+declared new outputs, forbids modification of earlier outputs, and requires
+prerequisite terminal timestamps before each dependent start. The production
+record binds every method envelope, output, and dependency to its build/package
+ledger record, while generator files must be tracked in `evaluation_commit`.
+A no-op driver with pre-materialized artifacts fails. The confined driver uses
+a separately built tools image containing its Python/compiler toolchain, with
+repository paths mapped explicitly between container and host for validation.
+
 Full parity requires a typed `acceptance_run` record containing this exact
 driver/options, the clean repository root and commit/tree digests, newly empty
 `DS_ROOT` and package-staging proof, and the sealed, populated `DEPS_ROOT`
