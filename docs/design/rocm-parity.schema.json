@@ -17,7 +17,7 @@
       "type": "array", "minItems": 2, "maxItems": 2,
       "items": {
         "type": "object",
-        "required": ["id", "backend", "architecture", "gpu", "os", "driver", "hardware_config_digest", "toolchain_digest"],
+        "required": ["id", "backend", "architecture", "gpu", "os", "driver", "host", "hardware_config_digest", "toolchain_digest"],
         "properties": {
           "id": { "$ref": "#/$defs/id" },
           "backend": { "type": "string", "enum": ["amd", "nvidia"] },
@@ -25,6 +25,7 @@
           "gpu": { "type": "string", "minLength": 1 },
           "os": { "type": "string", "minLength": 1 },
           "driver": { "type": "string", "minLength": 1 },
+          "host": { "type": "string", "minLength": 1 },
           "hardware_config_digest": { "$ref": "#/$defs/digest" },
           "toolchain_digest": { "$ref": "#/$defs/digest" }
         },
@@ -177,7 +178,7 @@
                 "type": "string",
                 "enum": [
                   "target", "gitlink", "release", "symbol", "factory", "api",
-                  "sample", "workflow", "url", "container"
+                  "sample", "workflow", "url", "container", "dynamic"
                 ]
               },
               "origin": { "type": "string", "minLength": 1 },
@@ -221,6 +222,15 @@
               },
               "pixel_format": { "type": "string", "minLength": 1 },
               "significant_bits": { "type": "integer", "minimum": 1, "maximum": 32 },
+              "nan_inf_policy": { "type": "string", "enum": ["error", "propagate", "classify"] },
+              "tensor_metrics": {
+                "type": "array", "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "enum": ["elementwise-error", "scale", "zero-point", "calibration-scale"]
+                },
+                "uniqueItems": true
+              },
               "specialized_oracles": {
                 "type": "array",
                 "items": {
@@ -271,6 +281,7 @@
           "type": "object",
           "required": [
             "component_id", "behavior_id", "workload_digest", "semantic_configuration_digest",
+            "configuration_bytes_digest", "source4_inventory_id", "command",
             "source_ids", "nvidia_sanity_test_id", "policy_id", "reviewers"
           ],
           "properties": {
@@ -278,6 +289,9 @@
             "behavior_id": { "$ref": "#/$defs/id" },
             "workload_digest": { "$ref": "#/$defs/digest" },
             "semantic_configuration_digest": { "$ref": "#/$defs/digest" },
+            "configuration_bytes_digest": { "$ref": "#/$defs/digest" },
+            "source4_inventory_id": { "$ref": "#/$defs/id" },
+            "command": { "type": "string", "minLength": 1 },
             "source_ids": {
               "type": "array", "minItems": 4, "maxItems": 4,
               "items": { "type": "string", "minLength": 1 }, "uniqueItems": true
@@ -319,11 +333,24 @@
       },
       "additionalProperties": false
     },
+    "backend_environment": {
+      "type": "object",
+      "required": ["gpu_vendor", "rocm_path", "ds_root", "deps_root", "package_staging_root", "toolchain_digest"],
+      "properties": {
+        "gpu_vendor": { "type": "string", "enum": ["amd", "nvidia"] },
+        "rocm_path": { "type": "string" },
+        "ds_root": { "type": "string", "minLength": 1 },
+        "deps_root": { "type": "string", "minLength": 1 },
+        "package_staging_root": { "type": "string", "minLength": 1 },
+        "toolchain_digest": { "$ref": "#/$defs/digest" }
+      },
+      "additionalProperties": false
+    },
     "acceptance_run": {
       "type": "object",
       "required": [
         "id", "source_commit", "command", "driver_options", "repository_root", "gitlink_roots",
-        "ds_root", "deps_root", "empty_roots", "offline_cache_digest", "host_allowlist_digest",
+        "backend_environments", "ds_root", "deps_root", "empty_roots", "offline_cache_digest", "host_allowlist_digest",
         "failure_shims_digest", "schedule_digest", "package_closure_digest",
         "runtime_closure_digest", "network_disabled", "package_managers_disabled",
         "runtime_closure_without_deps"
@@ -340,6 +367,15 @@
         "gitlink_roots": {
           "type": "object",
           "additionalProperties": { "type": "string", "minLength": 1 }
+        },
+        "backend_environments": {
+          "type": "object",
+          "required": ["amd", "nvidia"],
+          "properties": {
+            "amd": { "$ref": "#/$defs/backend_environment" },
+            "nvidia": { "$ref": "#/$defs/backend_environment" }
+          },
+          "additionalProperties": false
         },
         "ds_root": { "type": "string", "minLength": 1 },
         "deps_root": { "type": "string", "minLength": 1 },
@@ -359,12 +395,13 @@
     "container_record": {
       "type": "object",
       "required": [
-        "image_id", "context_digest", "base_image_digest", "image_digest",
+        "image_id", "context_digest", "definition_digest", "base_image_digest", "image_digest",
         "validation_run_id", "backend"
       ],
       "properties": {
         "image_id": { "$ref": "#/$defs/id" },
         "context_digest": { "$ref": "#/$defs/digest" },
+        "definition_digest": { "$ref": "#/$defs/digest" },
         "base_image_digest": { "$ref": "#/$defs/digest" },
         "image_digest": { "$ref": "#/$defs/digest" },
         "validation_run_id": { "type": "string", "minLength": 1 },
@@ -441,7 +478,8 @@
       "required": [
         "restart_frame_deltas", "max_quiescence_seconds", "final_live_object_budget",
         "final_fd_budget", "plateau_start_restart", "plateau_max_growth",
-        "max_growth_slopes_per_hour", "max_progress_interval_seconds"
+        "max_growth_slopes_per_hour", "growth_warmup_restarts", "peak_resource_limits",
+        "max_progress_interval_seconds"
       ],
       "properties": {
         "restart_frame_deltas": {
@@ -454,6 +492,8 @@
         "plateau_start_restart": { "type": "integer", "minimum": 1, "maximum": 50 },
         "plateau_max_growth": { "$ref": "#/$defs/resource_limits" },
         "max_growth_slopes_per_hour": { "$ref": "#/$defs/resource_rates" },
+        "growth_warmup_restarts": { "type": "integer", "minimum": 0, "maximum": 49 },
+        "peak_resource_limits": { "$ref": "#/$defs/resource_limits" },
         "max_progress_interval_seconds": { "type": "number", "exclusiveMinimum": 0 }
       },
       "additionalProperties": false
@@ -598,12 +638,12 @@
           "type": "array",
           "items": {
             "type": "object",
-            "required": ["path", "digest", "component_id", "file_type", "backend_note", "backend_symbol"],
+            "required": ["path", "digest", "component_id", "file_type"],
             "properties": {
               "path": { "type": "string", "minLength": 1 },
               "digest": { "$ref": "#/$defs/digest" },
               "component_id": { "$ref": "#/$defs/id" },
-              "file_type": { "const": "file" },
+              "file_type": { "type": "string", "enum": ["elf", "wheel", "header", "config", "script", "data", "package-metadata"] },
               "backend_note": { "type": "string", "enum": ["amd", "nvidia"] },
               "backend_symbol": { "type": "string", "pattern": "^ds_gpu_backend_(amd|nvidia)$" }
             },
@@ -659,7 +699,7 @@
               "artifact_path": { "type": "string", "minLength": 1 },
               "needed": { "type": "string", "minLength": 1 },
               "resolved_path": { "type": "string", "minLength": 1 },
-              "relationship": { "type": "string", "enum": ["direct", "transitive"] }
+              "relationship": { "type": "string", "enum": ["direct", "transitive", "dynamic"] }
             },
             "additionalProperties": false
           }
@@ -747,7 +787,8 @@
             "properties": {
               "asset_id": { "$ref": "#/$defs/id" },
               "path": { "type": "string", "minLength": 1 },
-              "digest": { "$ref": "#/$defs/digest" }
+              "digest": { "$ref": "#/$defs/digest" },
+              "source_digest": { "$ref": "#/$defs/digest" }
             },
             "additionalProperties": false
           }
@@ -756,11 +797,12 @@
           "type": "array",
           "items": {
             "type": "object",
-            "required": ["path", "digest", "reviewer"],
+            "required": ["path", "digest", "reviewer", "file_type"],
             "properties": {
               "path": { "type": "string", "minLength": 1 },
               "digest": { "$ref": "#/$defs/digest" },
-              "reviewer": { "type": "string", "minLength": 1 }
+              "reviewer": { "type": "string", "minLength": 1 },
+              "file_type": { "const": "package-metadata" }
             },
             "additionalProperties": false
           }
@@ -880,7 +922,8 @@
         "license": { "type": "string", "minLength": 1 },
         "license_evidence": { "$ref": "#/$defs/digest" },
         "amd_use": { "$ref": "#/$defs/permission" },
-        "redistribution": { "$ref": "#/$defs/permission" }
+        "redistribution": { "$ref": "#/$defs/permission" },
+        "extraction_map_digest": { "$ref": "#/$defs/digest" }
       },
       "additionalProperties": false
     },
@@ -1244,7 +1287,8 @@
         "duration_seconds", "dynamic_cycles", "restarts", "source_progress",
         "checkpoints", "cycle_records", "restart_records", "restart_frame_deltas",
         "max_quiescence_seconds", "final_live_object_budget", "final_fd_budget",
-        "plateau_start_restart", "plateau_max_growth", "max_growth_slopes_per_hour", "outcome"
+        "plateau_start_restart", "plateau_max_growth", "max_growth_slopes_per_hour",
+        "growth_warmup_restarts", "peak_resource_limits", "outcome"
       ],
       "properties": {
         "duration_seconds": { "type": "number", "minimum": 0 },
@@ -1355,6 +1399,8 @@
           },
           "additionalProperties": false
         },
+        "growth_warmup_restarts": { "type": "integer", "minimum": 0, "maximum": 49 },
+        "peak_resource_limits": { "$ref": "#/$defs/resource_limits" },
         "outcome": { "type": "string", "enum": ["passed", "failed", "unverified"] }
       },
       "additionalProperties": false

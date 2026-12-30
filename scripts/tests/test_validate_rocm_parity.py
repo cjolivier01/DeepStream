@@ -172,6 +172,9 @@ def catalog():
             "behavior_id": "probe/artifact",
             "workload_digest": DIGEST,
             "semantic_configuration_digest": DIGEST,
+            "configuration_bytes_digest": DIGEST,
+            "source4_inventory_id": "sample/configs/source4_1080p_dec_infer-resnet_tracker_sgie_tiled_display.txt",
+            "command": "deepstream-app -c configs/source4_1080p_dec_infer-resnet_tracker_sgie_tiled_display.txt",
             "source_ids": [f"source{index}" for index in range(4)],
             "nvidia_sanity_test_id": "source4-nvidia-sanity",
             "policy_id": "policy-probe",
@@ -201,6 +204,8 @@ def catalog():
                     "plateau_start_restart": 50,
                     "plateau_max_growth": {"host_bytes": 0, "device_bytes": 0, "live_pools": 0, "mappings": 0},
                     "max_growth_slopes_per_hour": {"host_bytes": 1, "device_bytes": 1, "live_pools": 1, "mappings": 1},
+                    "growth_warmup_restarts": 10,
+                    "peak_resource_limits": {"host_bytes": 1000, "device_bytes": 1000, "live_pools": 100, "mappings": 100},
                     "max_progress_interval_seconds": 100,
                 },
                 "reviewers": ["reviewer-a", "reviewer-b"],
@@ -249,8 +254,8 @@ def ledger():
         "schema_version": 3,
         "evaluation_commit": COMMIT,
         "evaluation_platforms": [
-            {"id": "amd-test", "backend": "amd", "architecture": "x86_64", "gpu": "gfx1200", "os": "linux", "driver": "amdgpu"},
-            {"id": "nvidia-test", "backend": "nvidia", "architecture": "x86_64", "gpu": "sm_86", "os": "linux", "driver": "nvidia"},
+            {"id": "amd-test", "backend": "amd", "architecture": "x86_64", "gpu": "gfx1200", "os": "linux", "driver": "amdgpu", "host": "amd-host"},
+            {"id": "nvidia-test", "backend": "nvidia", "architecture": "x86_64", "gpu": "sm_86", "os": "linux", "driver": "nvidia", "host": "nvidia-host"},
         ],
         "baseline_catalog": catalog_record,
         "acceptance_run": {
@@ -260,6 +265,24 @@ def ledger():
             "driver_options": ["--stage-only", "--skip-deps", "--skip-artifacts", "--package"],
             "repository_root": "/nonexistent",
             "gitlink_roots": {},
+            "backend_environments": {
+                "amd": {
+                    "gpu_vendor": "amd",
+                    "rocm_path": "/opt/rocm",
+                    "ds_root": "/tmp/amd",
+                    "deps_root": "/tmp/deps",
+                    "package_staging_root": "/tmp/amd-package",
+                    "toolchain_digest": DIGEST,
+                },
+                "nvidia": {
+                    "gpu_vendor": "nvidia",
+                    "rocm_path": "",
+                    "ds_root": "/tmp/nvidia",
+                    "deps_root": "/tmp/nvidia-deps",
+                    "package_staging_root": "/tmp/nvidia-package",
+                    "toolchain_digest": DIGEST,
+                },
+            },
             "ds_root": "/tmp/amd",
             "deps_root": "/tmp/deps",
             "empty_roots": True,
@@ -277,6 +300,7 @@ def ledger():
             {
                 "image_id": "inventory/container",
                 "context_digest": DIGEST,
+                "definition_digest": DIGEST,
                 "base_image_digest": DIGEST,
                 "image_digest": DIGEST,
                 "validation_run_id": "amd-end-to-end",
@@ -314,7 +338,7 @@ def ledger():
                 "digest": DIGEST,
                 **toolchain("nvidia"),
                 "artifacts": [
-                    {"path": "libprobe.so", "digest": DIGEST, "component_id": "probe", "file_type": "file", "backend_note": "nvidia", "backend_symbol": "ds_gpu_backend_nvidia"}
+                    {"path": "libprobe.so", "digest": DIGEST, "component_id": "probe", "file_type": "elf", "backend_note": "nvidia", "backend_symbol": "ds_gpu_backend_nvidia"}
                 ],
                 "symlinks": [],
             },
@@ -398,7 +422,7 @@ def validation_run(kind="unit", outcome="passed"):
         "platform_id": "amd-test",
         "command": f"run {kind}",
         "commit": COMMIT,
-        "host": "test",
+        "host": "amd-host",
         "gpu": "gfx1200",
         "acceptance_run_id": "acceptance",
         "source_ids": [f"source{index}" for index in range(4)],
@@ -470,6 +494,8 @@ def validation_run(kind="unit", outcome="passed"):
             "plateau_start_restart": 50,
             "plateau_max_growth": {"host_bytes": 0, "device_bytes": 0, "live_pools": 0, "mappings": 0},
             "max_growth_slopes_per_hour": {"host_bytes": 1, "device_bytes": 1, "live_pools": 1, "mappings": 1},
+            "growth_warmup_restarts": 10,
+            "peak_resource_limits": {"host_bytes": 1000, "device_bytes": 1000, "live_pools": 100, "mappings": 100},
             "outcome": outcome,
         }
     if kind == "performance":
@@ -544,7 +570,7 @@ def refresh_acceptance(data):
     platforms = {platform["backend"]: platform for platform in data["evaluation_platforms"]}
     for platform in platforms.values():
         platform["hardware_config_digest"] = _digest(
-            {key: platform[key] for key in ("architecture", "gpu", "os", "driver")}
+            {key: platform[key] for key in ("architecture", "gpu", "os", "driver", "host")}
         )
     manifests = {manifest["backend"]: manifest for manifest in data["install_manifests"]}
     for backend, manifest in manifests.items():
@@ -552,6 +578,7 @@ def refresh_acceptance(data):
         manifest["hardware_config_digest"] = platform["hardware_config_digest"]
         manifest["toolchain_digest"] = _digest(manifest["toolchain"])
         platform["toolchain_digest"] = manifest["toolchain_digest"]
+        data["acceptance_run"]["backend_environments"][backend]["toolchain_digest"] = manifest["toolchain_digest"]
         manifest["digest"] = _digest({key: value for key, value in manifest.items() if key != "digest"})
     for record in data["build_records"]:
         record["install_digest"] = manifests[record["backend"]]["digest"]
@@ -592,7 +619,7 @@ def mark_passing(data, kind="unit", outcome="passed"):
     amd_manifest = next(manifest for manifest in data["install_manifests"] if manifest["backend"] == "amd")
     if not amd_manifest["artifacts"]:
         amd_manifest["artifacts"].append(
-            {"path": "libprobe.so", "digest": DIGEST, "component_id": "probe", "file_type": "file", "backend_note": "amd", "backend_symbol": "ds_gpu_backend_amd"}
+            {"path": "libprobe.so", "digest": DIGEST, "component_id": "probe", "file_type": "elf", "backend_note": "amd", "backend_symbol": "ds_gpu_backend_amd"}
         )
     package = data["package_records"][0]
     package["artifacts"] = [{"path": "libprobe.so", "digest": DIGEST, "component_id": "probe"}]
@@ -613,6 +640,7 @@ def mark_passing(data, kind="unit", outcome="passed"):
         nvidia_run["run_id"] = nvidia_run["run_id"].replace("amd-", "nvidia-", 1)
         nvidia_run["platform_id"] = "nvidia-test"
         nvidia_run["gpu"] = "sm_86"
+        nvidia_run["host"] = "nvidia-host"
         nvidia_run["install_manifest_id"] = "nvidia-manifest"
         del nvidia_run["rocm"]
         nvidia_run["cuda"] = "13.2"
@@ -636,6 +664,7 @@ def add_nvidia_package(data):
         build = copy.deepcopy(data["build_records"][0])
         build["backend"] = "nvidia"
         build["root"] = "/tmp/nvidia"
+        build["sysroot"] = "/tmp/nvidia-deps"
         data["build_records"].append(build)
     refresh_acceptance(data)
 
@@ -920,15 +949,18 @@ def _refresh_repository_metadata(data):
     for record in data["build_records"]:
         record["source_digest"] = data["baseline_catalog"]["source_tree_digest"]
     if data["container_records"]:
-        image_digest = data["container_records"][0]["image_digest"]
-        for reference in data["baseline_runs"]:
-            reference["input_digests"]["container-image"] = image_digest
-            reference["input_digests"]["container-context"] = image_digest
-        for component in data["components"]:
-            if component["node_type"] == "leaf":
-                for run in component["validation_runs"]:
-                    run["input_digests"]["container-image"] = image_digest
-                    run["input_digests"]["container-context"] = image_digest
+        for container in data["container_records"]:
+            image_id = container["image_id"]
+            for reference in data["baseline_runs"]:
+                reference["input_digests"][f"container-image:{image_id}"] = container["image_digest"]
+                reference["input_digests"][f"container-context:{image_id}"] = container["context_digest"]
+                reference["input_digests"][f"container-base:{image_id}"] = container["base_image_digest"]
+            for component in data["components"]:
+                if component["node_type"] == "leaf":
+                    for run in component["validation_runs"]:
+                        run["input_digests"][f"container-image:{image_id}"] = container["image_digest"]
+                        run["input_digests"][f"container-context:{image_id}"] = container["context_digest"]
+                        run["input_digests"][f"container-base:{image_id}"] = container["base_image_digest"]
     for reference in data["baseline_runs"]:
         refresh_baseline(reference)
     refresh_acceptance(data)
@@ -942,7 +974,7 @@ def _new_repository(data):
     _test_git(root, "init", "-q")
     _test_git(root, "config", "user.name", "Parity Test")
     _test_git(root, "config", "user.email", "parity@example.invalid")
-    for directory in ("includes", "example_prompts", "src/apps/probe", "build", "src"):
+    for directory in ("includes", "example_prompts", "src/apps/probe", "build", "src", "configs"):
         (root / directory).mkdir(parents=True, exist_ok=True)
     (root / "probe.c").write_text("int probe(void) { return 0; }\n")
     (root / "includes/probe.h").write_text("int probe(void);\n")
@@ -950,15 +982,23 @@ def _new_repository(data):
     (root / "example_prompts/probe.md").write_text("probe workflow\n")
     (root / "src/apps/probe/Makefile").write_text("all:\n\ttrue\n")
     (root / "src/factory.c").write_text("GST_ELEMENT_REGISTER(probe);\n")
+    (root / "src/dynamic.c").write_text("dlopen(\"libprobe.so\", 0);\n")
     (root / "build/models.txt").write_text("https://example.invalid/probe.deb\n")
+    config_path = "configs/source4_1080p_dec_infer-resnet_tracker_sgie_tiled_display.txt"
+    (root / config_path).write_text("source4 fixture configuration\n")
     _test_git(root, "add", ".")
     _test_git(root, "commit", "-q", "-m", "base")
     gitlink_commit = _test_git(root, "rev-parse", "HEAD")
+    nested_temporary = tempfile.TemporaryDirectory(prefix="parity-nested-")
+    REPOSITORY_TEMPS.append(nested_temporary)
+    nested = Path(nested_temporary.name)
+    _test_git(root, "clone", "-q", str(root), str(nested))
     for record in data["baseline_catalog"]["prs"]:
-        record["integration_commit"] = gitlink_commit
+        _test_git(root, "commit", "--allow-empty", "-q", "-m", f"merge {record['id']}")
+        record["integration_commit"] = _test_git(root, "rev-parse", "HEAD")
     _test_git(root, "update-index", "--add", "--cacheinfo", f"160000,{gitlink_commit},vendor/probe")
     data["acceptance_run"]["repository_root"] = str(root)
-    data["acceptance_run"]["gitlink_roots"] = {"vendor/probe": str(root)}
+    data["acceptance_run"]["gitlink_roots"] = {"vendor/probe": str(nested)}
     _write_catalog_template(data, root)
     _test_git(root, "add", CATALOG_RELPATH)
     _test_git(root, "commit", "-q", "-m", "catalog scaffold")
@@ -977,12 +1017,15 @@ def _new_repository(data):
         }
         for record in records
     ]
+    source4 = next(record for record in records if record["id"] == data["baseline_catalog"]["canonical_acceptance"]["source4_inventory_id"])
+    data["baseline_catalog"]["canonical_acceptance"]["configuration_bytes_digest"] = source4["digest"]
     data["container_records"] = [
         {
             "image_id": record["id"],
             "context_digest": record["digest"],
+            "definition_digest": record["digest"],
             "base_image_digest": DIGEST,
-            "image_digest": record["digest"],
+            "image_digest": "sha256:" + "1" * 64,
             "validation_run_id": "amd-end-to-end",
             "backend": "amd",
         }
@@ -1149,6 +1192,7 @@ def make_full_acceptance(data):
                 run["run_id"] = run["run_id"].replace("amd-", "nvidia-", 1)
                 run["platform_id"] = "nvidia-test"
                 run["gpu"] = "sm_86"
+                run["host"] = "nvidia-host"
                 run["install_manifest_id"] = "nvidia-manifest"
                 del run["rocm"]
                 run["cuda"] = "13.2"
@@ -1159,6 +1203,8 @@ def make_full_acceptance(data):
                 baseline["throughput"] = 30
                 reference = next(item for item in data["baseline_runs"] if item["run_id"] == baseline["run_id"])
                 baseline["digest"] = reference["performance_digest"]
+            if kind == "end-to-end":
+                run["command"] = data["baseline_catalog"]["canonical_acceptance"]["command"]
             if backend == "nvidia" and kind == "end-to-end":
                 run["test_results"][0]["test_id"] = "source4-nvidia-sanity"
                 run["result_digests"] = {"source4-nvidia-sanity": DIGEST}
@@ -1397,7 +1443,7 @@ def test_stress_growth_is_derived_from_checkpoints():
     mark_passing(data, "stress")
     stress = data["components"][0]["validation_runs"][0]["stress"]
     stress["checkpoints"][-1]["host_bytes"] = 10000
-    with pytest.raises(ParityError, match="resource growth"):
+    with pytest.raises(ParityError, match="resource growth|peak resource budget"):
         validate_ledger(data)
 
 
@@ -1573,6 +1619,7 @@ def rename_backend_artifact(data, backend, old_path, new_path):
     for artifact in manifest["artifacts"]:
         if artifact["path"] == old_path:
             artifact["path"] = new_path
+            artifact["file_type"] = "wheel" if new_path.endswith(".whl") else "elf"
     for record in data["build_records"]:
         if record["backend"] == backend and old_path in record["artifact_digests"]:
             record["artifact_digests"][new_path] = record["artifact_digests"].pop(old_path)
@@ -1618,8 +1665,10 @@ def add_header_leaf(data, name):
 
 
 def metric_oracle(profile, metric, scope, value, item):
-    policy = numerical_policy(profile, metric, "FP32", item)
+    datatype = "UINT8" if profile == "image" else "FP32"
+    policy = numerical_policy(profile, metric, datatype, item)
     oracle = make_oracle(policy["threshold"])
+    oracle["binding_datatype"] = datatype
     oracle.update(
         metric=metric,
         scope=scope,
@@ -2218,7 +2267,7 @@ def test_external_dependency_cannot_substitute_asset_bytes():
             "asset_id": "asset",
             "digest": replacement_digest,
             "destination": "external/libfoo.so",
-            "external_evidence": {"digest": replacement_digest, "location": "external", "license": "MIT"},
+            "external_evidence": {"digest": replacement_digest, "location": "libfoo.so", "license": "MIT"},
             "license": "MIT",
             "consumer": "probe",
         }
