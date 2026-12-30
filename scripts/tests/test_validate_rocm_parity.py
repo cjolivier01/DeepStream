@@ -23,6 +23,7 @@ from scripts.rocm_config import canonicalize_configuration, canonicalize_pair, c
 from scripts.rocm_execution import execute
 from scripts.rocm_oci_runtime import build_image_classic, run_container, run_host_driver_confinement
 from scripts.rocm_numerical import compute_metric
+from scripts.rocm_loader import loader_dependencies, resolve_library
 from scripts.rocm_results import build_result_artifact, build_result_manifest, validate_class_scopes, validate_coverage, validate_result_manifest
 from scripts.validate_rocm_parity import (
     CATALOG_RELPATH,
@@ -48,6 +49,7 @@ AMD_TEST_RESULT_DIGEST = "sha256:" + hashlib.sha256(b"test\n").hexdigest()
 REPOSITORY_TEMPS = []
 EXECUTION_EVIDENCE_ROOTS = {}
 ELF_FIXTURES = {}
+ELF_FIXTURE_ROOTS = {}
 FRONTEND_DIGESTS = {}
 
 
@@ -869,8 +871,15 @@ def _refresh_elf_scans(data):
         for dependency in record["elf_dependencies"]:
             resolved = dependency["resolved_path"]
             if resolved not in objects:
-                path = _evidence_root(data) / f"dependency-{backend}-{len(objects)}.so"
-                path.write_bytes(_elf_fixture(backend, Path(resolved).name))
+                if resolved == "libfoo.so":
+                    _linked_elf_fixture(backend)
+                    path = ELF_FIXTURE_ROOTS[(backend, "linked")] / resolved
+                elif resolved == "libaudit.so":
+                    _audit_elf_fixture(backend)
+                    path = ELF_FIXTURE_ROOTS[(backend, "audit")] / resolved
+                else:
+                    path = _evidence_root(data) / f"dependency-{backend}-{len(objects)}.so"
+                    path.write_bytes(_elf_fixture(backend, Path(resolved).name))
                 objects[resolved] = {
                     "path": str(path),
                     "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(),
@@ -2428,6 +2437,7 @@ def _linked_elf_fixture(backend):
         temporary = tempfile.TemporaryDirectory(prefix=f"parity-linked-{backend}-")
         REPOSITORY_TEMPS.append(temporary)
         root = Path(temporary.name)
+        ELF_FIXTURE_ROOTS[key] = root
         (root / "libfoo.so").write_bytes(dependency)
         source = root / "linked.s"
         source.write_text(
@@ -2441,12 +2451,114 @@ def _linked_elf_fixture(backend):
         )
         output = root / "libprobe.so"
         subprocess.run(
-            ["cc", "-shared", "-nostdlib", str(source), "-Wl,--no-as-needed,-soname,libprobe.so", f"-L{root}", "-l:libfoo.so", "-o", str(output)],
+            ["cc", "-shared", "-nostdlib", str(source), "-Wl,--no-as-needed,-soname,libprobe.so", f"-Wl,-rpath,{root}", f"-L{root}", "-l:libfoo.so", "-o", str(output)],
             check=True,
             capture_output=True,
         )
         ELF_FIXTURES[key] = output.read_bytes()
     return ELF_FIXTURES[key]
+
+
+def _audit_elf_fixture(backend):
+    key = (backend, "audit")
+    if key not in ELF_FIXTURES:
+        temporary = tempfile.TemporaryDirectory(prefix=f"parity-audit-{backend}-")
+        REPOSITORY_TEMPS.append(temporary)
+        root = Path(temporary.name)
+        ELF_FIXTURE_ROOTS[key] = root
+        (root / "libaudit.so").write_bytes(_elf_fixture(backend, "libaudit.so"))
+        source = root / "probe.s"
+        source.write_text(
+            '.section .note.deepstream,"a",@note\n.balign 4\n'
+            f'.long 11\n.long {len(backend)}\n.long 1\n'
+            '.ascii "DEEPSTREAM\\0"\n.byte 0\n'
+            f'.ascii "{backend}"\n.balign 4\n'
+            '.section .text\n'
+            f'.globl ds_gpu_backend_{backend}\n.type ds_gpu_backend_{backend},@function\n'
+            f'ds_gpu_backend_{backend}:\nxor %eax, %eax\nret\n'
+        )
+        output = root / "libprobe.so"
+        subprocess.run(
+            ["cc", "-shared", "-nostdlib", str(source), "-Wl,--no-as-needed,-soname,libprobe.so", f"-Wl,--audit,{root / 'libaudit.so'}", "-o", str(output)],
+            check=True,
+            capture_output=True,
+        )
+        ELF_FIXTURES[key] = output.read_bytes()
+    return ELF_FIXTURES[key]
+
+
+def loader_fixture():
+    temporary = tempfile.TemporaryDirectory(prefix="parity-loader-")
+    REPOSITORY_TEMPS.append(temporary)
+    root = Path(temporary.name)
+    consumer = root / "bin" / "consumer.so"
+    consumer.parent.mkdir()
+    consumer.write_bytes(b"consumer")
+    objects = {}
+    for name in ("rpath", "runpath", "environment", "cache"):
+        directory = root / name
+        directory.mkdir()
+        path = directory / "libfoo.so"
+        path.write_bytes(name.encode())
+        objects[name] = (path, {"soname": "libfoo.so"})
+    return root, consumer, objects
+
+
+def test_rpath_origin_precedes_library_path():
+    root, consumer, objects = loader_fixture()
+    selected = resolve_library(
+        "libfoo.so",
+        consumer=consumer,
+        inspection={"rpath": ["$ORIGIN/../rpath"], "runpath": []},
+        objects=objects,
+        library_path=[str(root / "environment")],
+    )
+    assert selected == "rpath"
+
+
+def test_runpath_follows_library_path_and_ignores_rpath():
+    root, consumer, objects = loader_fixture()
+    selected = resolve_library(
+        "libfoo.so",
+        consumer=consumer,
+        inspection={"rpath": ["$ORIGIN/../rpath"], "runpath": ["$ORIGIN/../runpath"]},
+        objects=objects,
+        library_path=[str(root / "environment")],
+    )
+    assert selected == "environment"
+
+
+def test_cache_entry_precedes_default_paths():
+    root, consumer, objects = loader_fixture()
+    assert resolve_library("libfoo.so", consumer=consumer, inspection={}, objects=objects, cache_entries=[str(root / "cache")]) == "cache"
+
+
+def test_loader_rejects_unexplained_soname_alias():
+    root, consumer, objects = loader_fixture()
+    path, _ = objects["cache"]
+    objects["cache"] = (path, {"soname": "libcuda.so.1"})
+    with pytest.raises(ValueError, match="loader alias mismatch"):
+        resolve_library("libfoo.so", consumer=consumer, inspection={}, objects=objects, cache_entries=[str(root / "cache")])
+
+
+def test_loader_supports_direct_paths_and_tag_inventory():
+    root, consumer, objects = loader_fixture()
+    direct = root / "cache" / "libfoo.so"
+    assert resolve_library(str(direct), consumer=consumer, inspection={}, objects=objects) == "cache"
+    tags = loader_dependencies({
+        "pt_interp": "/lib64/ld-linux-x86-64.so.2",
+        "dt_audit": ["libaudit.so"],
+        "dt_depaudit": ["libdepaudit.so"],
+        "dt_auxiliary": ["libaux.so"],
+        "dt_filter": ["libfilter.so"],
+    })
+    assert tags == [
+        ("interpreter", "/lib64/ld-linux-x86-64.so.2"),
+        ("audit", "libaudit.so"),
+        ("audit", "libdepaudit.so"),
+        ("filter", "libaux.so"),
+        ("filter", "libfilter.so"),
+    ]
 
 
 def _replace_artifact_bytes(data, backend, artifact_path, content):
@@ -2456,8 +2568,11 @@ def _replace_artifact_bytes(data, backend, artifact_path, content):
     digest = "sha256:" + hashlib.sha256(content).hexdigest()
     for artifact in manifest["artifacts"]:
         if artifact["path"] == artifact_path:
+            inspection = inspect_elf_bytes(content, artifact_path)
             artifact["digest"] = digest
-            artifact["elf_needed"] = inspect_elf_bytes(content, artifact_path)["needed"]
+            artifact["elf_needed"] = inspection["needed"]
+            artifact["rpath"] = inspection["rpath"]
+            artifact["runpath"] = inspection["runpath"]
     for record in data["build_records"]:
         if record["backend"] == backend and artifact_path in record["artifact_digests"]:
             record["artifact_digests"][artifact_path] = digest
@@ -4855,6 +4970,71 @@ def test_physical_linked_elf_closure_passes():
     _materialize_container_manifests(data)
     _refresh_repository_metadata(data)
     validate_ledger(data, full_parity=True)
+
+
+def test_audit_dependency_closure_passes():
+    data = ledger()
+    make_full_acceptance(data)
+    backend = "amd"
+    _replace_artifact_bytes(data, backend, "libprobe.so", _audit_elf_fixture(backend))
+    build = next(record for record in data["build_records"] if record["backend"] == backend)
+    build["dependency_free_artifacts"].remove("libprobe.so")
+    build["dependency_free_evidence"].pop("libprobe.so", None)
+    audit_path = ELF_FIXTURE_ROOTS[(backend, "audit")] / "libaudit.so"
+    dependency_digest = "sha256:" + hashlib.sha256(audit_path.read_bytes()).hexdigest()
+    build["elf_dependencies"] = [
+        {"artifact_path": "libprobe.so", "needed": str(audit_path), "resolved_path": "libaudit.so", "relationship": "audit"},
+    ]
+    build["dependency_replacements"] = [{
+        "from": str(audit_path),
+        "to": str(audit_path),
+        "disposition": "external-runtime",
+        "version": "1",
+        "revision": "v1",
+        "destination": "libaudit.so",
+        "digest": dependency_digest,
+        "external_evidence": {"digest": dependency_digest, "location": "libaudit.so", "license": "MIT"},
+        "license": "MIT",
+        "consumer": "probe",
+    }]
+    _materialize_container_manifests(data)
+    _refresh_repository_metadata(data)
+    validate_ledger(data, full_parity=True)
+
+
+def test_loader_rejects_canonical_nvidia_alias_target():
+    data = ledger()
+    make_full_acceptance(data)
+    backend = "amd"
+    _replace_artifact_bytes(data, backend, "libprobe.so", _linked_elf_fixture(backend))
+    build = next(record for record in data["build_records"] if record["backend"] == backend)
+    build["dependency_free_artifacts"].remove("libprobe.so")
+    build["dependency_free_evidence"].pop("libprobe.so", None)
+    dependency_digest = "sha256:" + hashlib.sha256(_elf_fixture(backend, "libfoo.so")).hexdigest()
+    build["elf_dependencies"] = [
+        {"artifact_path": "libprobe.so", "needed": "libfoo.so", "resolved_path": "libfoo.so", "relationship": "direct"},
+    ]
+    build["dependency_replacements"] = [{
+        "from": "libfoo.so",
+        "to": "libfoo.so",
+        "disposition": "external-runtime",
+        "version": "1",
+        "revision": "v1",
+        "destination": "libfoo.so",
+        "digest": dependency_digest,
+        "external_evidence": {"digest": dependency_digest, "location": "libfoo.so", "license": "MIT"},
+        "license": "MIT",
+        "consumer": "probe",
+    }]
+    _materialize_container_manifests(data)
+    _refresh_repository_metadata(data)
+    dependency = ELF_FIXTURE_ROOTS[(backend, "linked")] / "libfoo.so"
+    target = dependency.with_name("libcuda.so.1")
+    target.write_bytes(dependency.read_bytes())
+    dependency.unlink()
+    dependency.symlink_to(target.name)
+    with pytest.raises(ParityError, match="NVIDIA physical dependency alias"):
+        validate_ledger(data, full_parity=True)
 
 
 def test_nvidia_glvnd_dependency_is_rejected():

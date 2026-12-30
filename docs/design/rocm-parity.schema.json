@@ -1221,7 +1221,7 @@
               "needed": { "type": "string", "minLength": 1 },
               "resolved_path": { "type": "string", "minLength": 1 },
               "via": { "type": "string", "minLength": 1 },
-              "relationship": { "type": "string", "enum": ["direct", "transitive", "dynamic"] }
+              "relationship": { "type": "string", "enum": ["direct", "transitive", "dynamic", "interpreter", "audit", "filter"] }
             },
             "additionalProperties": false
           }
@@ -1237,6 +1237,14 @@
             },
             "additionalProperties": false
           }
+        },
+        "ld_library_path": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "loader_cache": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
         },
         "elf_scan_path": { "type": "string", "minLength": 1 },
         "elf_scan_digest": { "$ref": "#/$defs/digest" },

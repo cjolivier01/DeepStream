@@ -29,6 +29,7 @@ from scripts.rocm_binary_evidence import debian_ar_members, inspect_archive, ins
 from scripts.rocm_config import canonicalize_configuration, canonicalize_pair, canonicalizer_digest
 from scripts.rocm_execution import validate_execution_record
 from scripts.rocm_numerical import compute_metric, normalized_elementwise_error, validate_tensor_datatype
+from scripts.rocm_loader import loader_dependencies, resolve_library
 from scripts.rocm_oci_evidence import inspect_oci_layout
 from scripts.rocm_oci_runtime import _tree_identity
 from scripts.rocm_results import validate_class_scopes, validate_coverage, validate_result_manifest
@@ -1643,7 +1644,7 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
                 physical_by_owner[(backend, f"{path}:{member['path']}")] = member["inspection"]
         for record in data["build_records"]:
             backend = record["backend"]
-            scanned = {dependency["artifact_path"] for dependency in record["elf_dependencies"] if dependency["relationship"] in {"direct", "dynamic"}}
+            scanned = {dependency["artifact_path"] for dependency in record["elf_dependencies"] if dependency["relationship"] in {"direct", "dynamic", "interpreter", "audit", "filter"}}
             free = set(record["dependency_free_artifacts"])
             expected_elves = {
                 path for (item_backend, path) in physical_by_owner
@@ -1651,39 +1652,59 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
             }
             _fail(scanned | free == expected_elves and not scanned & free, f"physical ELF audit coverage mismatch for {backend}")
             dynamic_owners = {dependency["artifact_path"] for dependency in record["elf_dependencies"] if dependency["relationship"] == "dynamic"}
-            _fail(free == {path for path in expected_elves if path not in dynamic_owners and not physical_by_owner[(backend, path)]["needed"]}, f"dependency-free physical ELF mismatch for {backend}")
+            _fail(free == {path for path in expected_elves if path not in dynamic_owners and not physical_by_owner[(backend, path)]["needed"] and not loader_dependencies(physical_by_owner[(backend, path)])}, f"dependency-free physical ELF mismatch for {backend}")
             actual_direct = {(path, needed) for path in expected_elves for needed in physical_by_owner[(backend, path)]["needed"]}
             recorded_direct = {(dependency["artifact_path"], dependency["needed"]) for dependency in record["elf_dependencies"] if dependency["relationship"] == "direct"}
             _fail(recorded_direct == actual_direct, f"physical DT_NEEDED mismatch for {backend}")
             objects = {}
+            object_files = {}
             for resolved, evidence in record["dependency_objects"].items():
                 _relative_path(resolved, "dependency object")
                 path = Path(evidence["path"])
                 _fail(_file_digest(path) == evidence["digest"], f"dependency object digest mismatch for {backend}:{resolved}")
                 try:
                     objects[resolved] = inspect_elf_bytes(path.read_bytes(), resolved)
+                    object_files[resolved] = (path, objects[resolved])
                 except ValueError as error:
                     raise ParityError(f"invalid dependency object {backend}:{resolved}: {error}") from error
+                if backend == "amd":
+                    identity = f"{resolved} {path.resolve()} {objects[resolved]['soname']}".lower()
+                    _fail(not any(token in identity for token in AMD_FORBIDDEN_LIBRARIES), f"NVIDIA physical dependency alias for {backend}:{resolved}")
             for owner in free:
                 inspection = physical_by_owner.get((backend, owner))
                 if inspection is not None:
                     _fail(record["dependency_free_evidence"].get(owner) == _digest(inspection), f"dependency-free scan digest mismatch for {backend}:{owner}")
 
-            def candidates(needed):
-                return [
-                    path for path, inspection in objects.items()
-                    if posixpath.basename(path) == needed or inspection["soname"] == needed
-                ]
+            def resolve(owner, needed):
+                if (backend, owner) in physical_by_owner:
+                    inspection = physical_by_owner[(backend, owner)]
+                    consumer = Path(record["root"]) / owner.split(":", 1)[-1]
+                else:
+                    inspection = objects[owner]
+                    consumer = object_files[owner][0]
+                try:
+                    return resolve_library(
+                        needed,
+                        consumer=consumer,
+                        inspection=inspection,
+                        objects=object_files,
+                        library_path=record.get("ld_library_path", []),
+                        cache_entries=record.get("loader_cache", []),
+                        working_directory=Path(record["root"]),
+                    )
+                except ValueError as error:
+                    raise ParityError(f"loader resolution failed for {backend}:{owner}:{needed}: {error}") from error
 
+            loader_edges = [dependency for dependency in record["elf_dependencies"] if dependency["relationship"] in {"interpreter", "audit", "filter"}]
             direct_edges = [dependency for dependency in record["elf_dependencies"] if dependency["relationship"] == "direct"]
             for dependency in direct_edges:
                 _fail("via" not in dependency, f"direct dependency has an intermediate owner for {backend}:{dependency['needed']}")
-                matches = candidates(dependency["needed"])
-                _fail(len(matches) == 1 and dependency["resolved_path"] == matches[0], f"direct dependency resolution mismatch for {backend}:{dependency['needed']}")
+                resolved = resolve(dependency["artifact_path"], dependency["needed"])
+                _fail(dependency["resolved_path"] == resolved, f"direct dependency resolution mismatch for {backend}:{dependency['needed']}")
             dynamic_edges = [dependency for dependency in record["elf_dependencies"] if dependency["relationship"] == "dynamic"]
             for dependency in dynamic_edges:
-                matches = candidates(dependency["needed"])
-                _fail(len(matches) == 1 and dependency["resolved_path"] == matches[0], f"dynamic dependency resolution mismatch for {backend}:{dependency['needed']}")
+                resolved = resolve(dependency["artifact_path"], dependency["needed"])
+                _fail(dependency["resolved_path"] == resolved, f"dynamic dependency resolution mismatch for {backend}:{dependency['needed']}")
             if dynamic_edges:
                 dynamic_scan = record["dynamic_scan"]
                 execution = _check_execution(dynamic_scan, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"])
@@ -1695,7 +1716,7 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
                     raise ParityError(f"invalid dynamic scanner output for {backend}") from error
                 _fail(dynamic_output == {"edges": dynamic_edges}, f"dynamic scanner output mismatch for {backend}")
                 _fail(output_path.read_bytes() == Path(execution["invocation"]["stdout_path"]).read_bytes(), f"dynamic scanner stdout mismatch for {backend}")
-            reachable = {dependency["resolved_path"] for dependency in [*direct_edges, *dynamic_edges]}
+            reachable = {dependency["resolved_path"] for dependency in [*direct_edges, *dynamic_edges, *loader_edges]}
             pending = list(reachable)
             while pending:
                 via = pending.pop()
@@ -1705,17 +1726,29 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
                         pending.append(dependency["resolved_path"])
             _fail(reachable == set(objects), f"unreachable or undeclared dependency object for {backend}")
             actual_edges = {
-                (dependency["artifact_path"], dependency.get("via", dependency["artifact_path"]), dependency["needed"], dependency["resolved_path"])
+                (dependency["artifact_path"], dependency.get("via", dependency["artifact_path"]), dependency["relationship"], dependency["needed"], dependency["resolved_path"])
                 for dependency in record["elf_dependencies"] if dependency["relationship"] != "dynamic"
             }
             for via in objects:
-                via_edges = [dependency for dependency in record["elf_dependencies"] if dependency.get("via") == via]
+                via_edges = [dependency for dependency in record["elf_dependencies"] if dependency.get("via") == via and dependency["relationship"] == "transitive"]
                 _fail(bool(via_edges) or not objects[via]["needed"], f"missing transitive dependency edges for {backend}:{via}")
                 _fail({dependency["needed"] for dependency in via_edges} == set(objects[via]["needed"]), f"transitive DT_NEEDED mismatch for {backend}:{via}")
                 for dependency in via_edges:
                     _fail(dependency["relationship"] == "transitive" and dependency["resolved_path"] in objects, f"invalid transitive dependency edge for {backend}:{via}")
-                    matches = candidates(dependency["needed"])
-                    _fail(len(matches) == 1 and dependency["resolved_path"] == matches[0], f"transitive dependency resolution mismatch for {backend}:{via}")
+                    resolved = resolve(via, dependency["needed"])
+                    _fail(dependency["resolved_path"] == resolved, f"transitive dependency resolution mismatch for {backend}:{via}")
+            expected_loader = set()
+            for owner in expected_elves:
+                for relationship, needed in loader_dependencies(physical_by_owner[(backend, owner)]):
+                    expected_loader.add((owner, owner, relationship, needed, resolve(owner, needed)))
+            for via, inspection in objects.items():
+                for relationship, needed in loader_dependencies(inspection):
+                    expected_loader.add((via, via, relationship, needed, resolve(via, needed)))
+            actual_loader = {
+                (dependency["artifact_path"], dependency.get("via", dependency["artifact_path"]), dependency["relationship"], dependency["needed"], dependency["resolved_path"])
+                for dependency in loader_edges
+            }
+            _fail(actual_loader == expected_loader and len(actual_loader) == len(loader_edges), f"interpreter/audit/filter dependency coverage mismatch for {backend}")
             for owner in {dependency["artifact_path"] for dependency in direct_edges}:
                 owner_edges = {dependency["needed"] for dependency in direct_edges if dependency["artifact_path"] == owner}
                 _fail(owner_edges == set(physical_by_owner[(backend, owner)]["needed"]), f"direct dependency edge coverage mismatch for {backend}:{owner}")

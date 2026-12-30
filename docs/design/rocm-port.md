@@ -981,8 +981,16 @@ system preload files and unapproved payloads, then executes validated payloads;
 real executables and public entry points use private launcher-only locations.
 Before `exec`, validate the executable, `PT_INTERP`, complete `DT_NEEDED`
 closure, RPATH/RUNPATH resolution, and ELF audit entries against the immutable
-backend manifest, explicitly including native Python extensions such as
-`_pydeepstream` and their closures. Repository DSOs are constructor-free for
+backend manifest. `PT_INTERP`, `DT_AUDIT`, `DT_DEPAUDIT`, `DT_AUXILIARY`, and
+`DT_FILTER` are typed dependency edges, not optional metadata. Resolve each
+consumer independently with `$ORIGIN` expansion, RPATH before `LD_LIBRARY_PATH`
+only when RUNPATH is absent, `LD_LIBRARY_PATH` before RUNPATH otherwise,
+explicit cache entries, and architecture default paths; unsupported expansions
+fail closed. Bind every result to its canonical physical path and SONAME, reject
+undeclared or unexplained aliases and NVIDIA targets, and recursively require
+nonempty outgoing edges for every physical dependency. Explicitly include native
+Python extensions such as `_pydeepstream` and their closures. Repository DSOs
+are constructor-free for
 backend selection and route every `dlopen`/ctypes load through one checked
 loader with transitive dependency validation. The launcher preflights every DSO
 in trusted GStreamer paths and its dependency closure before process start, then
