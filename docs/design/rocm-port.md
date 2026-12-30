@@ -252,6 +252,13 @@ declared binding datatype. Exact-match PSNR uses the comparator's documented
 1,000,000 dB saturation value, with zero pixel error as the exactness check.
 Threshold relaxations require two distinct reviewers and distribution evidence,
 but do not alter the fixed normalization used to compute the reported error.
+Each relaxation resolves a canonical physical document in a content-addressed
+registry. It binds the component/behavior, workload, both runs and execution
+IDs, raw collection and result artifacts, dataset/annotations, evaluation
+manifest, policy, metric/scope/datatype, old and new thresholds, and reviewers.
+The validator reconstructs its ordered observations from the raw collection,
+recomputes count/min/max/mean/nearest-rank-P95, and requires the distribution to
+satisfy the relaxed bound; an unresolved digest or self-authored statistic fails.
 
 Retain per-backend raw configuration digests and separately recomputed semantic
 digests. `input_digests` contains only identical portable inputs, including the

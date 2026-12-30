@@ -6,6 +6,7 @@ import copy
 import hashlib
 import io
 import json
+import math
 import re
 import shlex
 import shutil
@@ -1765,7 +1766,78 @@ def _write_raw_result_binding(record, behavior_id, profile, sample, backend):
     return artifact
 
 
+def _refresh_distribution_evidence(data, component, behavior, catalog_behavior, oracle, reference, run, sample):
+    approval = oracle.get("relaxation_approval")
+    if not approval or len(set(approval.get("reviewers", []))) != 2:
+        return
+    profile = behavior["numerical_profile"]
+    if profile in {"codec", "audio", "other"}:
+        spec = next(
+            record for record in catalog_behavior.get("specialized_oracles", [])
+            if (record["metric"], record["scope"]) == (oracle["metric"], oracle["scope"])
+        )
+        policy = spec
+    else:
+        policy = numerical_policy(profile, oracle["metric"], oracle["binding_datatype"], behavior)
+    comparator_policy = {
+        **behavior,
+        **policy,
+        **policy.get("comparison_protocol", {}),
+        "binding_datatype": oracle["binding_datatype"],
+        "nan_inf_policy": oracle["nan_inf_policy"],
+    }
+    computed = compute_metric(profile, oracle["metric"], oracle["scope"], sample, comparator_policy)
+    observations = [{"key": key, "value": computed["scope_values"][key]} for key in sorted(computed["scope_values"])]
+    values = [record["value"] for record in observations]
+    ordered = sorted(values)
+    raw_digest = oracle["measured"]["raw_digest"]
+    behavior_directory = re.sub(r"[^A-Za-z0-9_.-]+", "-", behavior["id"])
+    metric_directory = re.sub(r"[^A-Za-z0-9_.-]+", "-", f"{oracle['metric']}-{oracle['scope']}")
+    evidence_path = f"distributions/{behavior_directory}/{metric_directory}-{raw_digest.removeprefix('sha256:')[:20]}.json"
+    document = {
+        "schema": "deepstream-rocm-distribution-evidence-v1",
+        "evidence_path": evidence_path,
+        "component_id": component["id"],
+        "behavior_id": behavior["id"],
+        "reference_run_id": reference["run_id"],
+        "validation_run_id": run["run_id"],
+        "test_id": oracle["measured"]["test_id"],
+        "reference_execution_id": reference["execution"]["execution_id"],
+        "amd_execution_id": run["execution"]["execution_id"],
+        "workload_digest": run["workload_digests"][behavior["id"]],
+        "raw_digest": raw_digest,
+        "reference_result_digest": oracle["reference_raw_result_digest"],
+        "amd_result_digest": oracle["measured"]["raw_result_digest"],
+        "dataset_digest": sample["dataset_digest"],
+        "annotation_digest": sample["annotation_digest"],
+        "evaluation_manifest_digest": oracle["coverage"]["manifest_digest"],
+        "policy_digest": oracle["policy"]["digest"],
+        "metric": oracle["metric"],
+        "scope": oracle["scope"],
+        "binding_datatype": oracle["binding_datatype"],
+        "policy_threshold": copy.deepcopy(oracle["policy_threshold"]),
+        "threshold": copy.deepcopy(oracle["threshold"]),
+        "sample_count": computed["sample_count"],
+        "observations": observations,
+        "statistics": {
+            "count": len(values),
+            "min": min(values),
+            "max": max(values),
+            "mean": math.fsum(values) / len(values),
+            "p95": ordered[max(0, math.ceil(0.95 * len(ordered)) - 1)],
+        },
+        "reviewers": copy.deepcopy(approval["reviewers"]),
+    }
+    digest = _digest(document)
+    data.setdefault("distribution_evidence", {})[digest] = document
+    path = _evidence_root(data) / evidence_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+    approval["distributional_evidence"] = digest
+
+
 def _refresh_numerical_bindings(data):
+    data.setdefault("distribution_evidence", {})
     baselines = {record["run_id"]: record for record in data["baseline_runs"]}
     runs = {
         run["run_id"]: run
@@ -1821,6 +1893,7 @@ def _refresh_numerical_bindings(data):
                 updated_samples[new_digest] = sample
                 _write_raw_result_binding(reference, behavior["id"], profile, sample, "reference")
                 _write_raw_result_binding(run, behavior["id"], profile, sample, "amd")
+                _refresh_distribution_evidence(data, component, behavior, catalog_behavior, oracle, reference, run, sample)
                 refresh_baseline(reference)
     for digest, sample in samples.items():
         if digest not in superseded:
@@ -3144,6 +3217,38 @@ def test_numerical_relaxation_requires_distinct_reviewers():
     item["oracles"] = [make_oracle({"atol": 0.01})]
     item["oracles"][0]["relaxation_approval"]["reviewers"] = ["same", "same"]
     with pytest.raises(ParityError):
+        validate_ledger(data)
+
+
+def relaxed_tensor_ledger():
+    data = ledger()
+    mark_passing(data)
+    set_numerical_profile(data, "tensor")
+    item = data["components"][0]["behaviors"][0]
+    item["oracles"] = [make_oracle({"atol": 0.01})]
+    refresh_acceptance(data)
+    return data
+
+
+def test_relaxation_requires_physical_distribution_document():
+    data = relaxed_tensor_ledger()
+    data["distribution_evidence"] = {}
+    with pytest.raises(ParityError, match="unresolved raw evidence for relaxation distribution"):
+        validate_ledger(data)
+
+
+def test_relaxation_distribution_statistics_are_recomputed():
+    data = relaxed_tensor_ledger()
+    oracle = data["components"][0]["behaviors"][0]["oracles"][0]
+    approval = oracle["relaxation_approval"]
+    document = copy.deepcopy(data["distribution_evidence"][approval["distributional_evidence"]])
+    document["statistics"]["max"] += 1
+    digest = _digest(document)
+    data["distribution_evidence"][digest] = document
+    approval["distributional_evidence"] = digest
+    path = Path(data["components"][0]["validation_runs"][0]["evidence_root"]) / document["evidence_path"]
+    path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+    with pytest.raises(ParityError, match="distribution statistic max mismatch"):
         validate_ledger(data)
 
 

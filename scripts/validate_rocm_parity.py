@@ -701,7 +701,67 @@ def _check_raw_result_binding(record: dict[str, Any], behavior_id: str, profile:
     return manifest
 
 
-def _check_numerical(component: dict[str, Any], behavior: dict[str, Any], catalog_record: dict[str, Any], baseline_runs: dict[str, Any], current_runs: dict[str, Any], numerical_samples: dict[str, Any]) -> None:
+def _check_relaxation_distribution(
+    approval: dict[str, Any],
+    component: dict[str, Any],
+    behavior: dict[str, Any],
+    oracle: dict[str, Any],
+    reference: dict[str, Any],
+    run: dict[str, Any],
+    sample: dict[str, Any],
+    computed: dict[str, Any],
+    registry: dict[str, Any],
+) -> None:
+    behavior_id = behavior["id"]
+    evidence = _resolve_raw_document(registry, approval["distributional_evidence"], run["evidence_root"], f"relaxation distribution for {behavior_id}")
+    expected_observations = [{"key": key, "value": computed["scope_values"][key]} for key in sorted(computed["scope_values"])]
+    values = [record["value"] for record in expected_observations]
+    expected_statistics = {
+        "count": len(values),
+        "min": min(values),
+        "max": max(values),
+        "mean": math.fsum(values) / len(values),
+        "p95": _nearest_rank(values, 0.95),
+    }
+    expected_identity = {
+        "schema": "deepstream-rocm-distribution-evidence-v1",
+        "component_id": component["id"],
+        "behavior_id": behavior_id,
+        "reference_run_id": reference["run_id"],
+        "validation_run_id": run["run_id"],
+        "test_id": oracle["measured"]["test_id"],
+        "reference_execution_id": reference["execution"]["execution_id"],
+        "amd_execution_id": run["execution"]["execution_id"],
+        "workload_digest": run["workload_digests"][behavior_id],
+        "raw_digest": oracle["measured"]["raw_digest"],
+        "reference_result_digest": oracle["reference_raw_result_digest"],
+        "amd_result_digest": oracle["measured"]["raw_result_digest"],
+        "dataset_digest": sample["dataset_digest"],
+        "annotation_digest": sample["annotation_digest"],
+        "evaluation_manifest_digest": oracle["coverage"]["manifest_digest"],
+        "policy_digest": oracle["policy"]["digest"],
+        "metric": oracle["metric"],
+        "scope": oracle["scope"],
+        "binding_datatype": oracle["binding_datatype"],
+        "policy_threshold": oracle["policy_threshold"],
+        "threshold": oracle["threshold"],
+        "sample_count": computed["sample_count"],
+    }
+    _fail(all(evidence.get(key) == value for key, value in expected_identity.items()), f"distribution evidence identity mismatch for {behavior_id}")
+    _fail(evidence.get("observations") == expected_observations, f"distribution observations mismatch for {behavior_id}")
+    statistics = evidence.get("statistics", {})
+    _fail(statistics.get("count") == expected_statistics["count"], f"distribution sample count mismatch for {behavior_id}")
+    for key in ("min", "max", "mean", "p95"):
+        _fail(isinstance(statistics.get(key), (int, float)) and not isinstance(statistics.get(key), bool) and math.isclose(statistics[key], expected_statistics[key], rel_tol=1e-9, abs_tol=1e-12), f"distribution statistic {key} mismatch for {behavior_id}")
+    _fail(len(set(approval["reviewers"])) == 2 and evidence.get("reviewers") == approval["reviewers"], f"distribution reviewer mismatch for {behavior_id}")
+    for key in ("max_error", "max_normalized_error", "max_value"):
+        if key in oracle["threshold"]:
+            _fail(expected_statistics["max"] <= oracle["threshold"][key], f"distribution exceeds relaxed {key} for {behavior_id}")
+    if "min_value" in oracle["threshold"]:
+        _fail(expected_statistics["min"] >= oracle["threshold"]["min_value"], f"distribution falls below relaxed minimum for {behavior_id}")
+
+
+def _check_numerical(component: dict[str, Any], behavior: dict[str, Any], catalog_record: dict[str, Any], baseline_runs: dict[str, Any], current_runs: dict[str, Any], numerical_samples: dict[str, Any], distribution_evidence: dict[str, Any]) -> None:
     oracles = behavior.get("oracles", [])
     actual = [(oracle["metric"], oracle["scope"]) for oracle in oracles]
     _fail(len(actual) == len(set(actual)), f"duplicate numerical oracle for {behavior['id']}")
@@ -792,6 +852,8 @@ def _check_numerical(component: dict[str, Any], behavior: dict[str, Any], catalo
         _fail(measured.get("classifications") == expected["classifications"], f"{profile} nonfinite classification mismatch for {behavior['id']}")
         value = measured["value"]
         _fail(math.isclose(value, expected["value"], rel_tol=1e-9, abs_tol=1e-12), f"{profile} comparator mismatch for {behavior['id']}")
+        if _requires_relaxation(oracle["policy_threshold"], threshold):
+            _check_relaxation_distribution(approval, component, behavior, oracle, reference, run, sample, expected, distribution_evidence)
         if oracle["metric"] == "ID-switches-relative-increase":
             counts = oracle.get("tracker_counts")
             _fail(counts is not None and counts == expected["counts"], f"tracker count evidence mismatch for {behavior['id']}")
@@ -969,7 +1031,7 @@ def _check_stress(component: dict[str, Any], behavior: dict[str, Any], run: dict
     _fail(covered_bytes[0][0] == 0 and covered_bytes[-1][1] == len(output) and all(covered_bytes[index][1] == covered_bytes[index + 1][0] for index in range(len(covered_bytes) - 1)), f"stress output stream coverage mismatch for {behavior_id}")
 
 
-def _check_behavior(component: dict[str, Any], behavior: dict[str, Any], assets: dict[str, Any], baseline_backends: dict[str, set[str]], baseline_runs: dict[str, Any], current_runs: dict[str, Any], catalog_record: dict[str, Any], policies: list[dict[str, Any]], numerical_samples: dict[str, Any], performance_samples: dict[str, Any], memory_evidence: dict[str, Any], stress_evidence: dict[str, Any]) -> None:
+def _check_behavior(component: dict[str, Any], behavior: dict[str, Any], assets: dict[str, Any], baseline_backends: dict[str, set[str]], baseline_runs: dict[str, Any], current_runs: dict[str, Any], catalog_record: dict[str, Any], policies: list[dict[str, Any]], numerical_samples: dict[str, Any], distribution_evidence: dict[str, Any], performance_samples: dict[str, Any], memory_evidence: dict[str, Any], stress_evidence: dict[str, Any]) -> None:
     behavior_id = f"{component['id']}:{behavior['id']}"
     for asset_id in behavior["required_asset_ids"]:
         _fail(asset_id in assets, f"unknown asset {asset_id} for {behavior_id}")
@@ -1017,7 +1079,7 @@ def _check_behavior(component: dict[str, Any], behavior: dict[str, Any], assets:
             for asset_id in behavior["required_asset_ids"]:
                 _fail(run["input_digests"].get(asset_id) == assets[asset_id]["digest"], f"validation input asset mismatch for {behavior_id}:{asset_id}")
     if behavior["numerical_profile"] != "non-numerical":
-        _check_numerical(component, behavior, catalog_record, baseline_runs, current_runs, numerical_samples)
+        _check_numerical(component, behavior, catalog_record, baseline_runs, current_runs, numerical_samples, distribution_evidence)
     for run in component["validation_runs"]:
         if not any(behavior["id"] in test["behavior_ids"] for test in run["test_results"]):
             continue
@@ -2379,7 +2441,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             for run in component["validation_runs"]:
                 _fail(all(test["outcome"] == "passed" for test in run["test_results"]), f"failed current evidence for {component['id']}")
         for behavior in component["behaviors"]:
-            _check_behavior(component, behavior, assets, baseline_backends, baseline_runs, current_runs, behavior_map[(component["id"], behavior["id"])], data["baseline_catalog"]["workload_policies"], data["numerical_samples"], data["performance_samples"], data["memory_evidence"], data["stress_evidence"])
+            _check_behavior(component, behavior, assets, baseline_backends, baseline_runs, current_runs, behavior_map[(component["id"], behavior["id"])], data["baseline_catalog"]["workload_policies"], data["numerical_samples"], data["distribution_evidence"], data["performance_samples"], data["memory_evidence"], data["stress_evidence"])
         if component["portability"] == "nvidia-only":
             negative_ids = set(component["applicability_evidence"]["negative_test_ids"])
             _fail(negative_ids and negative_ids.issubset(_passing_test_ids(component["validation_runs"], "amd", evidence_role="negative")), f"missing NVIDIA-only negative evidence for {component['id']}")

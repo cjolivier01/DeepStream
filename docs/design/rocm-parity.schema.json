@@ -7,7 +7,7 @@
   "required": [
     "schema_version", "evaluation_commit", "evaluation_platforms", "baseline_catalog",
     "acceptance_run", "asset_documents", "container_records", "baseline_items", "baseline_runs",
-    "numerical_samples", "performance_samples", "memory_evidence", "stress_evidence", "install_manifests", "build_records",
+    "numerical_samples", "distribution_evidence", "performance_samples", "memory_evidence", "stress_evidence", "install_manifests", "build_records",
     "package_records", "components"
   ],
   "properties": {
@@ -52,6 +52,10 @@
     "numerical_samples": {
       "type": "object",
       "additionalProperties": { "$ref": "#/$defs/raw_collection" }
+    },
+    "distribution_evidence": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/distribution_document" }
     },
     "performance_samples": {
       "type": "object",
@@ -749,6 +753,66 @@
       "properties": {
         "path": { "type": "string", "minLength": 1 },
         "digest": { "$ref": "#/$defs/digest" }
+      },
+      "additionalProperties": false
+    },
+    "distribution_document": {
+      "type": "object",
+      "required": [
+        "schema", "evidence_path", "component_id", "behavior_id", "reference_run_id", "validation_run_id", "test_id",
+        "reference_execution_id", "amd_execution_id", "workload_digest", "raw_digest", "reference_result_digest", "amd_result_digest",
+        "dataset_digest", "annotation_digest", "evaluation_manifest_digest", "policy_digest", "metric", "scope", "binding_datatype",
+        "policy_threshold", "threshold", "sample_count", "observations", "statistics", "reviewers"
+      ],
+      "properties": {
+        "schema": { "const": "deepstream-rocm-distribution-evidence-v1" },
+        "evidence_path": { "type": "string", "minLength": 1 },
+        "component_id": { "$ref": "#/$defs/id" },
+        "behavior_id": { "$ref": "#/$defs/id" },
+        "reference_run_id": { "type": "string", "minLength": 1 },
+        "validation_run_id": { "type": "string", "minLength": 1 },
+        "test_id": { "type": "string", "minLength": 1 },
+        "reference_execution_id": { "type": "string", "minLength": 1 },
+        "amd_execution_id": { "type": "string", "minLength": 1 },
+        "workload_digest": { "$ref": "#/$defs/digest" },
+        "raw_digest": { "$ref": "#/$defs/digest" },
+        "reference_result_digest": { "$ref": "#/$defs/digest" },
+        "amd_result_digest": { "$ref": "#/$defs/digest" },
+        "dataset_digest": { "$ref": "#/$defs/digest" },
+        "annotation_digest": { "$ref": "#/$defs/digest" },
+        "evaluation_manifest_digest": { "$ref": "#/$defs/digest" },
+        "policy_digest": { "$ref": "#/$defs/digest" },
+        "metric": { "type": "string", "minLength": 1 },
+        "scope": { "type": "string", "minLength": 1 },
+        "binding_datatype": { "type": "string", "minLength": 1 },
+        "policy_threshold": { "$ref": "#/$defs/threshold" },
+        "threshold": { "$ref": "#/$defs/threshold" },
+        "sample_count": { "type": "integer", "minimum": 1 },
+        "observations": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["key", "value"],
+            "properties": {
+              "key": { "type": "string", "minLength": 1 },
+              "value": { "type": "number" }
+            },
+            "additionalProperties": false
+          }
+        },
+        "statistics": {
+          "type": "object",
+          "required": ["count", "min", "max", "mean", "p95"],
+          "properties": {
+            "count": { "type": "integer", "minimum": 1 },
+            "min": { "type": "number" },
+            "max": { "type": "number" },
+            "mean": { "type": "number" },
+            "p95": { "type": "number" }
+          },
+          "additionalProperties": false
+        },
+        "reviewers": { "$ref": "#/$defs/reviewers" }
       },
       "additionalProperties": false
     },
