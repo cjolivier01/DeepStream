@@ -101,38 +101,43 @@ The machine-readable contract is [`rocm-parity.schema.json`](rocm-parity.schema.
 validated by `scripts/validate_rocm_parity.py` before PR0A ledger population.
 The validator has negative fixtures for contradictory status/evidence,
 dependencies, assets, manifests, and numerical/performance/stress records.
-Version 3 requires typed per-backend evaluation platforms and artifact maps,
-CUDA/AMD install manifests, `evaluation_commit`, successful content-addressed
-baseline runs, and component mappings. PR1 independently generates and commits
+Version 4 requires typed per-backend evaluation platforms and artifact maps,
+physical toolchain identities, successful content-addressed baseline runs, and
+component mappings. PR1 independently generates and commits
 `docs/design/rocm-baseline.catalog.json` from tracked targets, recursive
-gitlinks, release manifests, exported/dynamic symbols, factories, public APIs,
-samples, workflows, URLs, containers, and the reviewed behavior/PR catalog.
-Full-parity validation requires a clean checkout at `evaluation_commit`, checks
-the actual Git tree digest, and runs the digest-pinned independent generator
-against tracked contents and every materialized recursive gitlink in
-`acceptance_run.gitlink_roots`. It compares the complete target, URL, API,
-symbol, factory, release, sample, workflow, and container output—not merely
-category names—with the committed catalog and ledger. Deleting an item from
-both ledger and catalog therefore fails the independent source-inventory check.
-Every PR record also carries an integration commit that must be an ancestor of
-the acceptance commit and of every dependent PR's integration commit. Generated
-ledger/evidence files under `docs/design/generated/` and the named parity ledger
-paths are excluded from the source-input tree digest; their identities are
-bound separately to `acceptance_run`, avoiding self-reference when the ledger
-is tracked. Backend-qualified acceptance environments pin `GPU_VENDOR`,
-toolchain, install, dependency, and package-staging roots, with absolute,
-disjoint AMD and NVIDIA roots. A semantic validator also proves that every
-inventory record has exactly one baseline disposition, every installed artifact
-maps to its reviewed leaf owner and backend, and every leaf maps to one or more
-baseline records or a reviewed AMD addition. Portable in-scope baselines require
-both AMD positive evidence and current NVIDIA regression evidence; only a
-reviewed AMD-only addition may omit the latter. Independent owner rules bind
-every inventory record to a component and behavior, and every baseline
-disposition must match that ownership. Source targets resolve to generated Git
-targets rather than arbitrary strings. Offline release records bind immutable
-archives and every extracted member, export, and dynamic library to its actual
-bytes. The PR catalog rejects unknown owners, later-PR dependencies, and merge
-ancestry that violates prerequisite order.
+gitlinks, physical release members, exported/dynamic symbols, computed and
+literal factories, Clang-AST public declarations, samples, workflows, URLs,
+container definitions/bases/produced images, immutable dependency locks, and
+the reviewed behavior/PR catalog. Clang and its arguments are pinned by digest;
+failed or partial parses are not accepted. Bare Git object mirrors can supply
+recursive pinned trees without initialized worktrees, while acceptance worktree
+checks remain separate. `FetchContent` repositories require immutable commits,
+offline mirror digests, and physical license evidence. Computed downloads,
+non-archive media, macro/variable dynamic loads, and computed factory names are
+typed inventory entries rather than silently disappearing from coverage. A
+runner-executed runtime inventory resolves each computed factory and
+configurable load to concrete named records with independent baseline
+dispositions; missing or duplicate resolutions fail acceptance.
+
+Full-parity validation requires a clean checkout at `evaluation_commit` and
+recomputes the complete independent inventory. The populated ledger is detached
+from the checkout and compared byte-for-byte with its canonical JSON form. A
+detached generated-file manifest binds other generated evidence without a
+ledger/digest cycle; generated ledger files are not hidden by a directory-wide
+source exclusion. Driver logs, stage state, and packages use external paths
+from the recorded environment. Every PR record has a unique integration commit
+with strict prerequisite ancestry, and the normative prerequisite map is
+complete for every planned PR.
+
+Backend-qualified acceptance environments pin `GPU_VENDOR`, absolute and
+pairwise-disjoint install/dependency/package/toolchain roots, and physical
+compiler, header, and runtime-library identities. Offline cache, executable
+allowlist, and failure-shim manifests are content-addressed. Every driver,
+build, package, baseline, test, and probe invocation has a runner-issued
+invocation and terminal envelope with exact argv, environment, timing, output,
+parent execution, and final status; expected-rejection tests and denial shims
+must fail, while positive executions must succeed. Every executable resolves
+through its recorded `PATH` into the physical host allowlist.
 
 Groups own no source targets, assets, or installed artifacts. A source-less
 disposition does not waive the build record for a built implementation;
@@ -140,27 +145,31 @@ disposition does not waive the build record for a built implementation;
 and test-fixture identity for genuine header/test-only components. Backend-
 qualified artifact lists permit different AMD and NVIDIA wheel filenames.
 Build outputs match manifested paths and digests for the same backend, root,
-source tree, acceptance run, and install digest. Hardware/toolchain identity
-digests are computed from declared platform and manifest records rather than
-accepted as arbitrary labels, and full parity recomputes manifest/package
-content digests. Manifest artifacts carry matching backend notes and exported
-backend symbols. Every build records flattened direct/transitive ELF
-dependencies and replacements; each shared object has dependency entries or
-dependency-free scan evidence. AMD CUDA/TensorRT/VPI/NVML dependencies and
-aliased NVIDIA resolved paths fail validation.
+source tree, acceptance run, and install digest.
 
-Each logical package-set record reconciles exactly the backend install
-manifest. Its payload inventory accounts for every installed artifact,
-reviewed asset payload, and reviewed package-metadata file with no additions or
-omissions. All payload paths are canonical root-relative paths, with explicit
-root-confined symlink records. Packaged assets match the registry's reviewed
-digest and require AMD-use plus content-addressed redistribution permission on
-AMD. Required runtime assets are packaged or have an explicit external
-disposition and appear with the same digest in consuming validation inputs.
-Dependency replacements carry immutable version/revision, destination, license,
-consumer, and digest. Bundled runtimes resolve to packaged payloads, external
-runtimes resolve to external closure evidence, and generated Debian dependency
-sets match exactly.
+Physical ELF inspection identifies files by magic bytes and derives backend
+notes, exported symbols, `DT_NEEDED`, RPATH/RUNPATH, SONAMEs, and flattened
+`(consumer, via, needed, resolved)` closure from actual bytes and dependency
+objects. Dynamic-load edges additionally require a runner-executed scanner and
+exact raw output; their resolved objects join the same reachability closure.
+First-party DeepStream DSOs require the matching backend note and
+symbol; third-party ELFs have an explicit disposition. NVIDIA CUDA/TensorRT/
+VPI/NVML/GLVND-driver/`libnvcuvid` dependencies and aliased NVIDIA resolved
+paths fail on AMD. Wheels are opened as ZIP files: `RECORD`, `METADATA`,
+`WHEEL`, PEP 440 backend local versions, ABI/platform tags, dependencies,
+RPATHs, and every native ELF member are recomputed. Install roots and archives
+are exhaustively walked, including empty directories and root-confined links;
+special files and omissions/additions fail.
+
+Each backend has an all-in-one DEB, a split DEB set, and a tarball. Every group
+reconciles exactly to the same install manifest. Physical Debian `ar`,
+`control.tar.*`, `data.tar.*`, control fields, dependency relationships,
+maintainer scripts, payload files, and links are checked independently.
+Packaged and external assets resolve to physical payload, license, and grant
+documents scoped by URI, immutable revision, content digest, AMD use,
+redistribution, and reviewer identities. Dependency replacements carry
+immutable revisions and match physical bundled or external dependency objects.
+
 
 Components are groups or leaves. Groups have nonempty children and derived
 summaries only; leaves own behavior/build validation with nonempty behavior
@@ -181,7 +190,12 @@ exact expected-ID coverage, JUnit/artifact/input/result digests,
 and counts summing to expected with all selected cases passed. Each run binds
 its exact command, platform, install manifest/digest, package digest,
 configuration, workload, and backend-conditioned toolchain to the manifest and
-evaluation platform. `expected_test_ids` are resolved within that leaf/backend
+evaluation platform. Its physical configuration include graph is parsed by the
+pinned canonicalizer, which recomputes raw-file and semantic digests using exact
+reviewed AMD/NVIDIA mappings. The runner's invocation and terminal records and
+raw stdout/stderr are content-addressed. JUnit counts and outcomes are derived
+from actual nonempty `<testcase>` elements, and every test result resolves to
+its physical raw output. `expected_test_ids` are resolved within that leaf/backend
 namespace; identical textual IDs on different backends remain distinct through
 their fully qualified identity. Each test names its covered behavior IDs,
 owning artifact paths, and `positive`, `negative`, or `informational` evidence
@@ -205,22 +219,54 @@ zero-reference handling, never one unrelated scalar reference value. Tracker
 switch evidence carries actual CUDA/AMD counts and computes
 `(amd-cuda)/max(1,cuda)`, including the zero-baseline rule and permitted
 improvements. PR1's catalog supplies dual-reviewed, content-addressed
-specialized codec/audio/other policies. Retain raw per-backend configuration-
-byte digests and use a separately specified canonical semantic-comparison
-digest for portable settings and reviewed backend mappings. Each oracle binds
-its current AMD run/test and result digest, matching workload, semantic
-configuration, and input identity,
-units, datatype, comparator, sample counts, and a successful content-addressed
-CUDA baseline run. Thresholds resolve to validator-known or independently
-cataloged versioned policies; relaxations require two distinct reviewers and a
-content-addressed distribution record. Performance and stress passes use
-independently pinned workload policies for sample minima, regression/memory
-budgets, plateau origin, quiescence, growth, progress intervals, and final
-resources. `depends_on` has build/runtime/negative-evidence and backend
+specialized codec/audio/other policies. Each metric family uses one joined raw
+collection with common dataset/annotation identities, one CUDA run, and one AMD
+run. Validators recompute paired tensor/array errors, per-plane pixel error and
+PSNR, detector 101-point AP/recall, classifier accuracy, segmentation IoU, and
+tracker MOTA/IDF1/HOTA/ID switches from pixels, boxes, labels, masks, and
+trajectories. Overall and per-class values, sample counts, and nonfinite
+classifications come from the same records; supplied metric scalars are not
+evidence. Tracker association uses the pinned IoU protocol and deterministic
+frame matching, with trajectory-level IDF1 assignment and detection association
+for HOTA. Codec/audio comparators implement named elementwise, exact-sequence,
+PSNR, and full-array SSIM algorithms. Raw collections resolve to canonical
+physical JSON files bound to both result digests.
+
+`error` rejects every nonfinite scalar. `classify` accepts only matching NaN or
+matching signed-infinity pairs and reports their counts; mismatched classes or
+one-sided nonfinites fail. Structured boxes, scores, and track fields always
+require finite values. INT8 and other integer bindings enforce their exact
+ranges, while finite FP16/FP32 values must round-trip exactly through their
+declared binding datatype. Exact-match PSNR uses the comparator's documented
+1,000,000 dB saturation value, with zero pixel error as the exactness check.
+Threshold relaxations require two distinct reviewers and distribution evidence,
+but do not alter the fixed normalization used to compute the reported error.
+
+Retain per-backend raw configuration digests and separately recomputed semantic
+digests. `input_digests` contains only identical portable inputs, including the
+catalog-required model source, streams, datasets, and annotations.
+`backend_input_digests` separately records engine caches, fixtures, bindings,
+containers, and other execution-specific identities without forcing their bytes
+to match. Each oracle binds its current AMD run/test and result digest, matching
+workload, semantic configuration, semantic inputs, units, datatype, comparator,
+and a successful content-addressed CUDA baseline run. Performance and stress
+passes use independently pinned workload policies for sample minima,
+regression/memory budgets, plateau origin, quiescence, growth, progress
+intervals, and final resources. `depends_on` has build/runtime/negative-evidence and backend
 semantics. Positive prerequisites require current positive implementation and
 test evidence on each consumer backend, recursively through groups; AMD runtime
 edges cannot use NVIDIA-only prerequisites. Negative dependencies name nonempty
 expected-rejection tests with matching behavior, configuration, and diagnostic.
+
+`evaluation_platforms` permits multiple AMD hosts. ROCm UCX/RDMA behaviors
+require an ordered pair of AMD endpoint platform IDs, distinct physical host
+IDs and hostnames, per-endpoint GPU and RDMA-interface identities, and passing
+registered-HIP-memory plus bidirectional ordering evidence. A single platform
+record cannot satisfy a two-host requirement. Install manifests use
+`device_config_digest` for host-independent GPU/OS/driver identity, while runs
+and performance baselines additionally retain full `hardware_config_digest`
+host identity. Identical install bytes can therefore be verified on both AMD
+hosts without weakening fixed-host performance comparisons.
 
 ## 2. Current constraints confirmed by inspection
 
@@ -974,6 +1020,16 @@ and `/proc/self/maps` audits proving the wrong constructor never runs.
   positively identified TensorRT cache and ONNX, AMD uses ONNX and logs that the
   backend-specific cache is inapplicable. A TensorRT-only config fails before
   model deserialization.
+- Cover every public `networkMode` value. FP32, FP16, and INT8 require their
+  explicit supported path. `BEST` attempts INT8 only when its complete
+  fixed-shape calibration contract succeeds; otherwise it selects FP16 and logs
+  the resolved mode and reason. It never emits uninitialized INT8 or silently
+  falls back to FP32. Requested `BEST`, resolved mode, fallback reason, and
+  actual binding precisions are cache keys. `useStronglyTyped=true` disables
+  weak-mode negotiation and `BEST` fallback and rejects any input/output type
+  mismatch before execution; `false` permits the documented `BEST` fallback.
+  Include strongly typed RT-DETR tests with nonempty detections and numerical
+  comparisons, plus every accepted and rejected mode/cache transition.
 - Support static and configured dynamic batches, FP32, FP16, and explicitly
   validated prequantized INT8 Q/DQ ONNX. Define accepted Q/DQ placement,
   zero-point, per-axis/per-tensor, activation/weight types, and output
@@ -1804,7 +1860,10 @@ counted through a stub.
   backend-linked RPATHs. Apply the same backend-qualified output roots, PEP 440
   local versions, single-sourced version, ABI/platform tags, RPATHs, and
   install/remove/coexistence tests to `pyds`, built from an immutable source
-  revision. PR0A probes client interoperability; PR1 pins and builds the common
+  revision. PR0A selects and license-clears the PyDS repository URL and exact
+  commit; PR1 inventories its recursive sources and produces digest-locked
+  offline mirrors before PR12, without relying on a preexisting image checkout.
+  PR0A probes client interoperability; PR1 pins and builds the common
   ROCm Python/HIP binding stack consumed by PR10–PR12, including torch-rocm,
   CuPy-ROCm, and explicit `pycuda`/`cuda-python` dispositions. Declare PyYAML
   as a `pyservicemaker` runtime dependency and include it in the offline
@@ -1830,9 +1889,15 @@ counted through a stub.
   checks, AMD package metadata, install/uninstall logic, and an AMD Docker build
   with `/dev/dri` and `/dev/kfd` device setup. Use a clean AMD staging manifest
   rather than copying an NVIDIA install tree or its prebuilt Sparse4D libraries.
-  Container records separate Dockerfile/definition, build-context, resolved
-  base-image, and final OCI manifest/config identities, and validate the actual
-  OCI manifest bytes and AMD execution for every image.
+  Container inventory separates Dockerfile definitions, external bases, stage
+  aliases, and produced images; only produced images require execution. Parse
+  `FROM` flags, ARG defaults, and stages. Each produced-image record binds its
+  canonical context archive and reviewed payload licenses, resolved base, OCI
+  index/manifest/config descriptors, every layer and uncompressed diff ID,
+  final rootfs/whiteouts/links, and native ELF closure. Execution carries the
+  selected manifest/config digests and package digest, and its argv and
+  environment match the OCI config. Non-scratch bases resolve to physical OCI
+  layouts rather than mutable tags.
 - Exclude NVIDIA release assets from AMD builds under DeepStream Supplement
   §3II. Before using any other asset, record its provenance, AMD-use and
   redistribution permission, and license. Ship an AMD package license plus
@@ -1851,9 +1916,12 @@ counted through a stub.
 - Backend-qualify package names, payload roots, convenience symlinks, tarballs,
   Makefile globs, and conflict metadata while preserving existing NVIDIA
   names/roots/aliases or specifying legacy aliases, Debian
-  `Provides`/`Replaces`/`Conflicts`, and root migration. AMD packages cannot
-  conflict with or replace NVIDIA-owned binary/sample assets; all-in-one and
-  split-package tests use `dpkg -S` assertions. AMD installs use exact
+  `Provides`/`Replaces`/`Conflicts`, and root migration. Produce and physically
+  validate an all-in-one DEB, a split DEB set, and a tarball for each backend;
+  each group independently covers the complete install manifest. Parse every
+  Debian `ar` member, control field, maintainer script, payload file, and link.
+  AMD packages cannot conflict with or replace NVIDIA-owned binary/sample
+  assets; all-in-one and split-package tests use `dpkg -S` assertions. AMD installs use exact
   backend-specific packaged config bytes with root-relative paths and portable
   models; upstream unmodified configs are reserved for CUDA regression. Assert
   opened resource paths, mapped DSOs, and backend notes during coexistence tests. Produce separate launch environments, GStreamer
@@ -2018,13 +2086,22 @@ sysroot. Record that dependency-production-to-acceptance transition explicitly.
 Also include offline-cache and host-allowlist digests, failure shims,
 topological schedule, package/runtime closure digests, and container build/test
 records. Every build record references that acceptance run and its source tree.
-Every test resolves its JUnit file to its identity, outcome, and counts, and
-build/package logs bind their exact command and successful exit status.
-Confinement evidence covers empty roots, disabled network/package managers,
-sealed dependency transition, and runtime execution with `DEPS_ROOT` absent.
-Full parity also recomputes physical install-file and package-archive/member
-digests, so byte-only changes cannot hide behind ledger JSON. A component-local
-compile or a synthetic ledger cannot satisfy full parity without it.
+`rocm_execution.py` emits a separate invocation and terminal envelope for the
+driver and every child, including exact argv/environment, parent execution,
+monotonic/wall timestamps, raw stdout/stderr, and final status. Every test
+resolves nonempty JUnit testcases and raw output. Offline-cache, host-allowlist,
+and failure-shim manifests resolve to physical files. Empty-root, network,
+package-manager, dependency-transition, and runtime probes contain structured
+observations and runner evidence; denial operations must actually fail, and
+runtime closure covers ELF, GStreamer plugin, and Python imports with
+`DEPS_ROOT` absent. `BUILD_LOG`, `STAGE_STATE_DIR`, and
+`PACKAGE_STAGING_ROOT` are external to the checkout.
+
+The populated ledger and generated-file manifest are detached and compared by
+content, avoiding commit self-reference. Full parity independently inspects
+install trees, real DEB/tar outputs and metadata, wheels and native members,
+and complete OCI layouts/config/layers/rootfs/execution identities. A
+component-local compile or a hand-written ledger cannot satisfy full parity.
 
 `--stage-only` is a new PR1 mode that installs only beneath `DS_ROOT` and the
 package staging directory. In the acceptance configuration it is probe-only for
@@ -2104,8 +2181,13 @@ Then run the complete ledger, including:
   measured frame/time minima, a policy-pinned minimum latency-sample count,
   and content-addressed per-frame/source latency samples used to recompute
   nearest-rank p50/p95/p99 aggregate and per-stream percentiles and counts.
-  A profiler-generated expected process/device manifest prevents omitted or
-  duplicate memory consumers; summed independent peaks are explicitly a
+  Every sample has a monotonic clock ID and start/end timestamps; the shared
+  measured interval is derived from extrema and throughput is recomputed from
+  physical baseline and current sample files independently. Raw profiler
+  process/device activities determine the complete consumer set, and timestamped
+  observations determine independent peaks and final retained memory; an
+  expected-consumer array cannot omit a worker. Protocol identity is separate
+  from run-specific profiler bytes. Summed independent peaks are explicitly a
   conservative metric. All streams share the measured interval: aggregate
   throughput equals
   frames/time and the sum of per-stream frames/time within the pinned arithmetic
@@ -2128,9 +2210,13 @@ Then run the complete ledger, including:
   quiescence. Derive resource growth slopes and post-plateau growth from those
   checkpoints rather than accepting self-reported slopes. PR1's independent
   policy pins the cache plateau origin, per-resource growth limits, progress
-  interval, and final object/FD baselines; leak/tracer reports, missing dumps,
-  insufficient samples, early exit, incomplete cycles, sanitizer failures, and
-  GPU errors fail aggregation.
+  interval, and final object/FD baselines. Peak limits apply to checkpoint zero
+  as well as every later checkpoint. A raw execution document supplies terminal
+  status, GPU/sanitizer/leak reports, cycle/restart/checkpoint records, and
+  resource observations. Per-cycle/source output chunks in a content-addressed
+  binary stream prove unique fresh output after every re-add; leak/tracer
+  reports, missing dumps, insufficient samples, early exit, incomplete cycles,
+  sanitizer failures, and GPU errors fail aggregation.
 
 Run the repository's standard NVIDIA build/package and source4 sanity test on an
 NVIDIA host after shared-code changes. A result is marked unverified when the
