@@ -1364,6 +1364,40 @@ def _check_toolchain(manifest: dict[str, Any], environment: dict[str, Any]) -> N
             _fail(path.is_relative_to(runtime_root) and _file_digest(path) == evidence["digest"], f"toolchain {collection} identity mismatch for {manifest['backend']}:{name}")
 
 
+def _check_replacement_physical_evidence(replacement: dict[str, Any], acceptance: dict[str, Any]) -> None:
+    disposition = replacement["disposition"]
+    if disposition == "debian":
+        evidence = replacement.get("package_evidence")
+        _fail(evidence is not None, f"missing physical Debian evidence for {replacement['to']}")
+        path = Path(evidence["path"])
+        _fail(_file_digest(path) == evidence["digest"] == replacement["digest"], f"physical Debian digest mismatch for {replacement['to']}")
+        try:
+            archive = inspect_archive(path)
+        except (OSError, ValueError) as error:
+            raise ParityError(f"invalid Debian dependency evidence for {replacement['to']}: {error}") from error
+        fields = archive["control_fields"]
+        _fail(archive["format"] == "debian" and archive["source_digest"] == evidence["digest"], f"Debian dependency archive mismatch for {replacement['to']}")
+        _fail(fields.get("Package") == evidence["package"] and fields.get("Version") == evidence["version"] == replacement["version"], f"Debian dependency identity mismatch for {replacement['to']}")
+        _fail(fields.get("Architecture") == evidence["architecture"], f"Debian dependency architecture mismatch for {replacement['to']}")
+        _fail(_debian_relations(fields.get("Depends", "")) == set(evidence["dependencies"]), f"Debian dependency relationship mismatch for {replacement['to']}")
+        _fail(replacement["to"] == f"{evidence['package']} (= {evidence['version']})", f"Debian replacement relation mismatch for {replacement['to']}")
+    elif disposition == "build-only":
+        evidence = replacement.get("tool_evidence")
+        _fail(evidence is not None, f"missing physical build tool evidence for {replacement['to']}")
+        path = Path(evidence["path"])
+        _fail(path.is_file() and os.access(path, os.X_OK), f"build tool is not executable for {replacement['to']}")
+        _fail(_file_digest(path) == evidence["digest"] == replacement["digest"], f"build tool digest mismatch for {replacement['to']}")
+        execution = _check_execution(
+            {"command": f"{path} --version", "execution": evidence["execution"]},
+            acceptance["driver_execution"]["execution_id"],
+            acceptance_run_id=acceptance["id"],
+        )
+        output_path = Path(execution["invocation"]["stdout_path"])
+        _fail(_file_digest(output_path) == evidence["output_digest"], f"build tool output digest mismatch for {replacement['to']}")
+        _fail(output_path.read_text().strip() == evidence["version_output"], f"build tool version output mismatch for {replacement['to']}")
+        _fail(evidence["version_output"].split()[-1] == replacement["version"], f"build tool version mismatch for {replacement['to']}")
+
+
 def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], assets: dict[str, Any], baseline_backends: dict[str, set[str]], full_parity: bool) -> None:
     manifests = {manifest["backend"]: manifest for manifest in data["install_manifests"]}
     _fail(len(manifests) == 2 and set(manifests) == {"amd", "nvidia"}, "install manifests must be backend unique")
@@ -1534,6 +1568,7 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
                 _fail(replacement["consumer"] == owner["component_id"], f"dependency consumer mismatch for {replacement['consumer']}")
             _fail(replacement["revision"].strip().lower() not in MUTABLE_REVISIONS, f"mutable dependency revision {replacement['revision']}")
             if disposition == "debian":
+                _check_replacement_physical_evidence(replacement, acceptance)
                 _fail("digest" in replacement, f"missing Debian dependency digest {replacement['to']}")
                 expected_debian[record["backend"]].add(replacement["to"])
             elif disposition == "bundled-runtime":
@@ -1561,6 +1596,7 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
                 dependency_object = record["dependency_objects"].get(dependency["resolved_path"])
                 _fail(dependency_object is not None and _file_digest(Path(dependency_object["path"])) == replacement["digest"], f"external dependency object mismatch for {replacement['to']}")
             else:
+                _check_replacement_physical_evidence(replacement, acceptance)
                 _fail(replacement["from"] not in runtime_names, f"runtime dependency marked build-only {replacement['to']}")
                 _fail("digest" in replacement, f"missing build dependency digest {replacement['to']}")
                 if "asset_id" in replacement:
@@ -2636,6 +2672,12 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             confined_runs.append(acceptance["runtime_probe_result"])
         execution_records = [*data["baseline_runs"], *data["build_records"], *data["package_records"]]
         execution_records.extend(record["dynamic_scan"] for record in data["build_records"] if "dynamic_scan" in record)
+        execution_records.extend(
+            {"command": f"{replacement['tool_evidence']['path']} --version", "execution": replacement["tool_evidence"]["execution"]}
+            for record in data["build_records"]
+            for replacement in record["dependency_replacements"]
+            if replacement["disposition"] == "build-only"
+        )
         for container in data["container_records"]:
             execution_records.append({"execution": container["build_execution"]["execution"]})
             if "save" in container["build_execution"]["runtime_executions"]:
@@ -2656,9 +2698,28 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         cache = _json_evidence(acceptance["offline_cache_path"], acceptance["offline_cache_digest"], "offline cache")
         cache_entries = cache["entries"]
         dependency_locks = list(acceptance.get("dependency_locks", {}).values())
-        expected_cache_urls = set(acceptance["offline_assets"]) | {lock["repository"] for lock in dependency_locks}
+        physical_replacements = [
+            replacement
+            for record in data["build_records"]
+            for replacement in record["dependency_replacements"]
+            if replacement["disposition"] in {"debian", "build-only"}
+        ]
+        replacement_urls = {
+            replacement["package_evidence" if replacement["disposition"] == "debian" else "tool_evidence"]["uri"]
+            for replacement in physical_replacements
+        }
+        expected_cache_urls = set(acceptance["offline_assets"]) | {lock["repository"] for lock in dependency_locks} | replacement_urls
         _fail({entry["url"] for entry in cache_entries} == expected_cache_urls and len(cache_entries) == len(expected_cache_urls), "offline cache URL coverage mismatch")
         for entry in cache_entries:
+            if entry.get("kind") in {"debian", "build-tool"}:
+                disposition = "debian" if entry["kind"] == "debian" else "build-only"
+                field = "package_evidence" if disposition == "debian" else "tool_evidence"
+                candidates = [replacement for replacement in physical_replacements if replacement["disposition"] == disposition and replacement[field]["uri"] == entry["url"]]
+                _fail(len(candidates) == 1, f"offline replacement identity mismatch for {entry['url']}")
+                evidence = candidates[0][field]
+                _fail(entry["path"] == evidence["path"] and entry["digest"] == evidence["digest"], f"offline replacement binding mismatch for {entry['url']}")
+                _fail(_file_digest(Path(entry["path"])) == entry["digest"], f"offline replacement payload mismatch for {entry['url']}")
+                continue
             if entry.get("kind") == "bare-git":
                 candidates = [lock for lock in dependency_locks if lock["repository"] == entry["url"]]
                 identities = {(lock["revision"], lock["mirror_path"], lock["mirror_digest"], lock["tree_id"], lock["checkout_digest"]) for lock in candidates}
@@ -2697,6 +2758,15 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             _check_allowed_executable(_check_execution(record, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"]), allowed_paths)
             if "dynamic_scan" in record:
                 _check_allowed_executable(_check_execution(record["dynamic_scan"], acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"]), allowed_paths)
+            for replacement in record.get("dependency_replacements", []):
+                if replacement["disposition"] == "build-only":
+                    evidence = replacement["tool_evidence"]
+                    execution = _check_execution(
+                        {"command": f"{evidence['path']} --version", "execution": evidence["execution"]},
+                        acceptance["driver_execution"]["execution_id"],
+                        acceptance_run_id=acceptance["id"],
+                    )
+                    _check_allowed_executable(execution, allowed_paths)
         for component in leaves:
             for run in component["validation_runs"]:
                 _check_allowed_executable(_check_execution(run, acceptance["driver_execution"]["execution_id"], all(test["outcome"] != "failed" for test in run["test_results"]), run["acceptance_run_id"]), allowed_paths)

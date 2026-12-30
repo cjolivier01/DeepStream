@@ -1357,9 +1357,55 @@ def _refresh_runtime_inventory(data):
     acceptance["runtime_inventory_digest"] = "sha256:" + hashlib.sha256(stdout_path.read_bytes()).hexdigest()
 
 
+def _refresh_replacement_evidence(data):
+    root = _evidence_root(data)
+    for record in data["build_records"]:
+        for replacement in record["dependency_replacements"]:
+            if replacement["disposition"] == "debian":
+                evidence = replacement["package_evidence"]
+                path = Path(evidence["path"])
+                path.parent.mkdir(parents=True, exist_ok=True)
+                control_fields = [
+                    f"Package: {evidence['package']}",
+                    f"Version: {evidence['version']}",
+                    f"Architecture: {evidence['architecture']}",
+                    "Maintainer: Parity Test <parity@example.invalid>",
+                    "Description: Physical dependency fixture",
+                ]
+                if evidence["dependencies"]:
+                    control_fields.append(f"Depends: {', '.join(evidence['dependencies'])}")
+                _write_debian_archive(
+                    path,
+                    "\n".join(control_fields) + "\n",
+                    {},
+                    {"usr/lib/libfoo.so": _elf_fixture(record["backend"], "libfoo.so")},
+                )
+                evidence["digest"] = replacement["digest"] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+            elif replacement["disposition"] == "build-only":
+                evidence = replacement["tool_evidence"]
+                path = Path(evidence["path"])
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f"#!/bin/sh\nprintf '%s\\n' '{evidence['version_output']}'\n")
+                path.chmod(0o755)
+                evidence["digest"] = replacement["digest"] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+                if "execution" not in evidence:
+                    evidence["execution"] = execute(
+                        [str(path), "--version"],
+                        cwd=root,
+                        evidence_root=root,
+                        execution_id=f"build-tool-{record['backend']}-{hashlib.sha256(str(path).encode()).hexdigest()[:16]}",
+                        acceptance_run_id=data["acceptance_run"]["id"],
+                        parent_execution_id="driver",
+                        environment={"PATH": f"{root / 'commands'}:/usr/bin:/bin"},
+                    )
+                    stdout_path = root / (hashlib.sha256(evidence["execution"]["execution_id"].encode()).hexdigest()[:24] + ".stdout")
+                    evidence["output_digest"] = "sha256:" + hashlib.sha256(stdout_path.read_bytes()).hexdigest()
+
+
 def _refresh_confinement(data):
     root = _evidence_root(data)
     acceptance = data["acceptance_run"]
+    _refresh_replacement_evidence(data)
     environment = {"PATH": f"{root / 'commands'}:/usr/bin:/bin"}
 
     def write_manifest(name, value):
@@ -1385,6 +1431,17 @@ def _refresh_confinement(data):
             "tree_id": lock["tree_id"],
             "checkout_digest": lock["checkout_digest"],
         })
+    for record in data["build_records"]:
+        for replacement in record["dependency_replacements"]:
+            if replacement["disposition"] not in {"debian", "build-only"}:
+                continue
+            evidence = replacement["package_evidence" if replacement["disposition"] == "debian" else "tool_evidence"]
+            cache_entries.append({
+                "url": evidence["uri"],
+                "path": evidence["path"],
+                "digest": evidence["digest"],
+                "kind": "debian" if replacement["disposition"] == "debian" else "build-tool",
+            })
     acceptance["offline_cache_path"], acceptance["offline_cache_digest"] = write_manifest("offline-cache", {"entries": cache_entries})
     dynamic_paths = []
     for index, record in enumerate(data["build_records"]):
@@ -1405,6 +1462,12 @@ def _refresh_confinement(data):
         *(str(root / "commands" / name) for name in ("run", "make", "deepstream-app", "runtime-inventory")),
         *(str(root / "commands" / f"deny-{manager}") for manager in shim_managers),
         *dynamic_paths,
+        *(
+            replacement["tool_evidence"]["path"]
+            for record in data["build_records"]
+            for replacement in record["dependency_replacements"]
+            if replacement["disposition"] == "build-only"
+        ),
     }
     allowlist = [
         {"path": path, "digest": "sha256:" + hashlib.sha256(Path(path).read_bytes()).hexdigest()}
@@ -1729,6 +1792,7 @@ def refresh_acceptance(data):
             output["debian_dependencies"] = list(package["debian_dependencies"]) if output["archive_format"] == "deb" and with_payload else []
         manifest = next(item for item in data["install_manifests"] if item["id"] == package["install_manifest_id"])
         package["manifest_digest"] = manifest["digest"]
+        _refresh_archive(data, package["backend"])
         package["package_digest"] = _digest(
             {key: value for key, value in package.items() if key not in {"package_digest", "execution"}}
         )
@@ -5040,6 +5104,70 @@ def test_physical_linked_elf_closure_passes():
     _materialize_container_manifests(data)
     _refresh_repository_metadata(data)
     validate_ledger(data, full_parity=True)
+
+
+def test_physical_debian_and_build_tool_replacements_pass():
+    data = ledger()
+    make_full_acceptance(data)
+    backend = "amd"
+    _replace_artifact_bytes(data, backend, "libprobe.so", _linked_elf_fixture(backend))
+    build = next(record for record in data["build_records"] if record["backend"] == backend)
+    build["dependency_free_artifacts"].remove("libprobe.so")
+    build["dependency_free_evidence"].pop("libprobe.so", None)
+    build["elf_dependencies"] = [
+        {"artifact_path": "libprobe.so", "needed": "libfoo.so", "resolved_path": "libfoo.so", "relationship": "direct"},
+    ]
+    package = next(record for record in data["package_records"] if record["backend"] == backend)
+    package["debian_dependencies"] = ["libfoo-dev (= 1.0)"]
+    evidence_root = _evidence_root(data)
+    debian_path = evidence_root / "libfoo-dev_1.0_amd64.deb"
+    tool_path = evidence_root / "protoc"
+    build["dependency_replacements"] = [
+        {
+            "from": "libfoo.so",
+            "to": "libfoo-dev (= 1.0)",
+            "disposition": "debian",
+            "version": "1.0",
+            "revision": "v1",
+            "destination": "libfoo.so",
+            "digest": DIGEST,
+            "license": "MIT",
+            "consumer": "probe",
+            "package_evidence": {
+                "path": str(debian_path),
+                "digest": DIGEST,
+                "uri": "https://example.invalid/libfoo-dev_1.0_amd64.deb",
+                "package": "libfoo-dev",
+                "version": "1.0",
+                "architecture": "amd64",
+                "dependencies": [],
+            },
+        },
+        {
+            "from": "protoc",
+            "to": "protoc",
+            "disposition": "build-only",
+            "version": "3.21.12",
+            "revision": "v3.21.12",
+            "destination": "tools/protoc",
+            "digest": DIGEST,
+            "license": "MIT",
+            "consumer": "probe",
+            "tool_evidence": {
+                "path": str(tool_path),
+                "digest": DIGEST,
+                "uri": "https://example.invalid/protoc-3.21.12",
+                "version_output": "protoc 3.21.12",
+            },
+        },
+    ]
+    refresh_acceptance(data)
+    _materialize_container_manifests(data)
+    _refresh_repository_metadata(data)
+    validate_ledger(data, full_parity=True)
+    debian_path.unlink()
+    with pytest.raises(ParityError, match="missing evidence file"):
+        validate_ledger(data, full_parity=True)
 
 
 def test_audit_dependency_closure_passes():

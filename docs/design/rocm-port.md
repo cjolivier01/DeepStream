@@ -2150,7 +2150,13 @@ dependencies come from the isolated `DEPS_ROOT` sysroot, including Triton,
 protobuf, DLPack, pybind11, and Python build environments. A per-dependency
 table records build-only/bundled-runtime/Debian/external-runtime disposition,
 version, destination, license, and consumer, and generates backend package
-dependencies. Propagate the sysroot through CMake, pkg-config, compiler paths,
+dependencies. Debian dispositions resolve a physical `.deb` with matching
+Package/Version/Architecture and Depends metadata; build-only dispositions
+resolve an executable whose runner-captured `--version` output, digest, and
+parent execution are validated. Both receive URI/path/digest entries in the
+unified offline cache, and build tools join the executable allowlist and global
+execution identity checks. Propagate the sysroot through CMake, pkg-config,
+compiler paths,
 Python, Triton, and protoc with an explicit host allowlist and apt/pip/sudo
 failure shims. Run acceptance in a mount namespace or container exposing only
 `DEPS_ROOT` and allowlisted host tools, with network disabled. Use
