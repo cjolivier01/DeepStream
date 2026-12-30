@@ -9,6 +9,8 @@ import math
 import posixpath
 import re
 import subprocess
+import tarfile
+import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
 
@@ -226,6 +228,7 @@ def _check_catalog(data: dict[str, Any], index: dict[str, dict[str, Any]]) -> tu
         component = index.get(item["component_id"])
         _fail(component is not None and component["node_type"] == "leaf", f"baseline references unknown/non-leaf {item['component_id']}")
         record = inventory[item["inventory_id"]]
+        _fail(item["component_id"] == record["component_id"] and item["behavior_id"] == record["behavior_id"], f"inventory ownership mismatch for {item['id']}")
         _fail(item["origin"] == record["origin"] and item["digest"] == record["digest"], f"inventory provenance mismatch for {item['id']}")
         baseline_backends.setdefault(component["id"], set()).update(item["backend_scope"])
         _fail(component["applicability_evidence"]["platform_scope"] == item["platform_scope"], f"baseline platform mismatch for {component['id']}")
@@ -234,9 +237,15 @@ def _check_catalog(data: dict[str, Any], index: dict[str, dict[str, Any]]) -> tu
         _fail(set(component["required_backends"]) == set(item["backend_scope"]), f"declared backend scope mismatch for {component['id']}")
         if item["evaluation_applicability"] == "in-scope":
             _fail(set(item["backend_scope"]) == {"amd", "nvidia"}, f"portable baseline lacks CUDA regression scope for {component['id']}")
+    target_paths = {record["origin"].removeprefix("git:") for record in records if record["category"] == "target" and record["origin"].startswith("git:")}
     for component in _leaves(data):
         if component["id"] not in baseline_backends:
             _fail("reviewed_addition" in component, f"unreviewed AMD addition {component['id']}")
+        for source in component["source_targets"]:
+            _fail(source in target_paths, f"unresolved source target {source} for {component['id']}")
+        for baseline_item in data["baseline_items"]:
+            if baseline_item["component_id"] == component["id"]:
+                _fail(any(behavior["id"] == baseline_item["behavior_id"] for behavior in component["behaviors"]), f"baseline behavior missing for {component['id']}:{baseline_item['behavior_id']}")
     behavior_records = catalog["behaviors"]
     keys = [(record["component_id"], record["behavior_id"]) for record in behavior_records]
     _fail(len(keys) == len(set(keys)), "duplicate catalog behavior")
@@ -286,6 +295,7 @@ def _check_baseline_runs(data: dict[str, Any], platforms: dict[str, Any]) -> dic
         _fail(run["source_commit"] == data["evaluation_commit"], f"stale baseline {run['run_id']}")
         _fail(run["expected"] == run["passed"] + run["failed"] + run["unverified"], f"baseline count mismatch for {run['run_id']}")
         _fail(run["outcome"] == "passed" and run["failed"] == 0 and run["unverified"] == 0, f"unpassed baseline {run['run_id']}")
+        _check_junit(run["evidence_root"], {"junit_path": run["junit_path"], "junit_digest": run["junit_digest"], "test_id": run["run_id"], "expected": run["expected"], "failed": run["failed"], "unverified": run["unverified"], "passed": run["passed"], "outcome": run["outcome"]}, run["run_id"], run["backend"])
         _fail(run["record_digest"] == _digest({key: value for key, value in run.items() if key != "record_digest"}), f"baseline record digest mismatch for {run['run_id']}")
         _fail(run["performance_digest"] == _digest(run["performance"]), f"baseline performance digest mismatch for {run['run_id']}")
         _fail(run["platform_id"] in platforms and platforms[run["platform_id"]]["backend"] == run["backend"], f"baseline platform mismatch for {run['run_id']}")
@@ -296,6 +306,37 @@ def _check_baseline_runs(data: dict[str, Any], platforms: dict[str, Any]) -> dic
         _fail(math.isclose(perf["throughput"], perf["measured_frames"] / perf["measured_seconds"], rel_tol=1e-6), f"baseline throughput mismatch for {run['run_id']}")
         result[run["run_id"]] = run
     return result
+
+
+def _file_digest(path: Path) -> str:
+    _fail(path.is_file(), f"missing evidence file {path}")
+    return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _check_junit(evidence_root: str, test: dict[str, Any], component_id: str, backend: str) -> None:
+    _relative_path(test["junit_path"], "JUnit evidence")
+    path = Path(evidence_root) / test["junit_path"]
+    _fail(_file_digest(path) == test["junit_digest"], f"JUnit digest mismatch for {test['test_id']}")
+    try:
+        suite = ET.parse(path).getroot()
+    except ET.ParseError as error:
+        raise ParityError(f"invalid JUnit XML for {test['test_id']}") from error
+    _fail(suite.get("name") == test["test_id"], f"JUnit test identity mismatch for {test['test_id']}")
+    _fail(suite.get("component") == component_id and suite.get("backend") == backend, f"JUnit owner/backend mismatch for {test['test_id']}")
+    expected = int(suite.get("tests", "0"))
+    failed = int(suite.get("failures", "0")) + int(suite.get("errors", "0"))
+    unverified = int(suite.get("skipped", "0"))
+    outcome = "failed" if failed else "unverified" if unverified else "passed"
+    _fail((expected, failed, unverified) == (test["expected"], test["failed"], test["unverified"]), f"JUnit count mismatch for {test['test_id']}")
+    _fail(outcome == test["outcome"], f"JUnit outcome mismatch for {test['test_id']}")
+    _fail(expected - failed - unverified == test["passed"], f"JUnit passed count mismatch for {test['test_id']}")
+
+
+def _check_command_log(record: dict[str, Any]) -> None:
+    path = Path(record["log_path"])
+    _fail(_file_digest(path) == record["log_digest"], "command log digest mismatch")
+    content = path.read_text()
+    _fail(f"command={record['command']}\nexit=0\n" in content, "command log/exit mismatch")
 
 
 def _check_test_results(component: dict[str, Any], run: dict[str, Any], evaluation_commit: str, behavior_ids: set[str]) -> None:
@@ -324,6 +365,7 @@ def _check_test_results(component: dict[str, Any], run: dict[str, Any], evaluati
             _fail(test["failed"] > 0, f"failed outcome without failure for {test['test_id']}")
         else:
             _fail(test["unverified"] > 0 and "unverified_reason" in test, f"unverified outcome without reason for {test['test_id']}")
+        _check_junit(run["evidence_root"], test, component["id"], run["backend"])
 
 
 def _check_unique_leaf_test_ids(component: dict[str, Any]) -> None:
@@ -518,6 +560,16 @@ def _check_numerical(component: dict[str, Any], behavior: dict[str, Any], catalo
             else:
                 expected = normalized_tensor_error(sample, threshold["atol"], threshold["rtol"])
             _fail(math.isclose(value, expected, rel_tol=1e-9, abs_tol=1e-12), f"tensor comparator mismatch for {behavior['id']}")
+        else:
+            sample = numerical_samples.get(measured["raw_digest"])
+            _fail(sample is not None and _digest(sample) == measured["raw_digest"], f"unresolved {profile} evidence for {behavior['id']}")
+            _fail(sample["reference_result_digest"] == oracle["reference_digest"], f"{profile} reference binding mismatch for {behavior['id']}")
+            _fail(sample["amd_result_digest"] == measured["result_digest"], f"{profile} result binding mismatch for {behavior['id']}")
+            metric_key = f"{oracle['metric']}/{oracle['scope']}"
+            expected = sample["metrics"].get(metric_key)
+            _fail(expected is not None and math.isclose(value, expected, rel_tol=1e-9, abs_tol=1e-12), f"{profile} comparator mismatch for {behavior['id']}")
+            if oracle["metric"] == "ID-switches-relative-increase":
+                _fail(sample.get("tracker_counts") == oracle.get("tracker_counts"), f"tracker count evidence mismatch for {behavior['id']}")
         if oracle["metric"] == "ID-switches-relative-increase":
             counts = oracle.get("tracker_counts")
             _fail(counts is not None, f"missing tracker switch counts for {behavior['id']}")
@@ -545,9 +597,11 @@ def _workload_policy(policies: list[dict[str, Any]], component_id: str, behavior
     return matches[0]
 
 
-def _check_performance(component: dict[str, Any], behavior: dict[str, Any], run: dict[str, Any], baseline_runs: dict[str, Any], policies: list[dict[str, Any]], performance_samples: dict[str, Any]) -> None:
+def _check_performance(component: dict[str, Any], behavior: dict[str, Any], run: dict[str, Any], baseline_runs: dict[str, Any], policies: list[dict[str, Any]], performance_samples: dict[str, Any], memory_evidence: dict[str, Any]) -> None:
     behavior_id = behavior["id"]
     perf = run["performance"]
+    profiler = memory_evidence.get(perf["profiler_digest"])
+    _fail(profiler is not None and _digest(profiler) == perf["profiler_digest"], f"unresolved profiler evidence for {behavior_id}")
     policy = _workload_policy(policies, component["id"], behavior_id)["performance"]
     _fail(perf["minimum_latency_samples"] == policy["minimum_latency_samples"], f"performance sample policy mismatch for {behavior_id}")
     _fail(perf["budget"] == policy["budget"], f"performance budget policy mismatch for {behavior_id}")
@@ -598,6 +652,8 @@ def _check_performance(component: dict[str, Any], behavior: dict[str, Any], run:
     actual_consumers = {(record["process_id"], record["device_id"]) for record in perf["memory_records"]}
     _fail(len(expected_consumers) == len(perf["expected_memory_consumers"]), f"duplicate expected memory consumer for {behavior_id}")
     _fail(len(actual_consumers) == len(perf["memory_records"]) and actual_consumers == expected_consumers, f"memory consumer coverage mismatch for {behavior_id}")
+    _fail(perf["memory_records"] == profiler["consumers"], f"profiler memory observation mismatch for {behavior_id}")
+    _fail(expected_consumers == {(record["process_id"], record["device_id"]) for record in profiler["consumers"]}, f"profiler consumer manifest mismatch for {behavior_id}")
     for record in perf["memory_records"]:
         _fail(record["retained_host_bytes"] <= record["peak_host_bytes"] and record["retained_device_bytes"] <= record["peak_device_bytes"], f"retained memory exceeds peak for {behavior_id}")
     for key, budget in (("retained_host_bytes", "max_host_bytes"), ("retained_device_bytes", "max_device_bytes"), ("peak_host_bytes", "max_peak_host_bytes"), ("peak_device_bytes", "max_peak_device_bytes")):
@@ -666,7 +722,7 @@ def _check_stress(component: dict[str, Any], behavior: dict[str, Any], run: dict
     _fail(checkpoints[-1]["fd_count"] <= stress["final_fd_budget"], f"final FD budget for {behavior_id}")
 
 
-def _check_behavior(component: dict[str, Any], behavior: dict[str, Any], assets: dict[str, Any], baseline_backends: dict[str, set[str]], baseline_runs: dict[str, Any], current_runs: dict[str, Any], catalog_record: dict[str, Any], policies: list[dict[str, Any]], numerical_samples: dict[str, Any], performance_samples: dict[str, Any]) -> None:
+def _check_behavior(component: dict[str, Any], behavior: dict[str, Any], assets: dict[str, Any], baseline_backends: dict[str, set[str]], baseline_runs: dict[str, Any], current_runs: dict[str, Any], catalog_record: dict[str, Any], policies: list[dict[str, Any]], numerical_samples: dict[str, Any], performance_samples: dict[str, Any], memory_evidence: dict[str, Any]) -> None:
     behavior_id = f"{component['id']}:{behavior['id']}"
     for asset_id in behavior["required_asset_ids"]:
         _fail(asset_id in assets, f"unknown asset {asset_id} for {behavior_id}")
@@ -699,7 +755,7 @@ def _check_behavior(component: dict[str, Any], behavior: dict[str, Any], assets:
         if not any(behavior["id"] in test["behavior_ids"] for test in run["test_results"]):
             continue
         if run["kind"] == "performance":
-            _check_performance(component, behavior, run, baseline_runs, policies, performance_samples)
+            _check_performance(component, behavior, run, baseline_runs, policies, performance_samples, memory_evidence)
         elif run["kind"] == "stress":
             _check_stress(component, behavior, run, policies)
 
@@ -749,6 +805,32 @@ def _check_group_summary(component: dict[str, Any], baseline_backends: dict[str,
     _fail(summary["validation_status"] == expected_validation, f"group validation mismatch for {component['id']}")
     _fail(summary["implementation_status"] == expected_implementation, f"group implementation mismatch for {component['id']}")
     _fail(set(component["required_backends"]) == _positive_backends(component, baseline_backends), f"group backend mismatch for {component['id']}")
+
+
+def _check_physical_package(manifest: dict[str, Any], record: dict[str, Any]) -> None:
+    for artifact in manifest["artifacts"]:
+        _relative_path(artifact["path"], "physical artifact")
+        _fail(_file_digest(Path(manifest["root"]) / artifact["path"]) == artifact["digest"], f"physical artifact digest mismatch for {artifact['path']}")
+    archive_path = Path(record["archive_path"])
+    _fail(_file_digest(archive_path) == record["archive_digest"], "package archive digest mismatch")
+    members = {}
+    with tarfile.open(archive_path, "r") as archive:
+        for member in archive.getmembers():
+            if not member.isfile():
+                continue
+            _relative_path(member.name, "archive member")
+            _fail(member.name not in members, f"duplicate archive member {member.name}")
+            members[member.name] = "sha256:" + hashlib.sha256(archive.extractfile(member).read()).hexdigest()
+    expected = {item["path"]: item["digest"] for item in record["payload_entries"]}
+    _fail(members == expected, f"package archive payload mismatch for {record['backend']}")
+
+
+def _elf_owner_allowed(path: str, record: dict[str, Any], manifest_artifacts: dict[tuple[str, str], Any]) -> bool:
+    if path in record["artifact_digests"]:
+        return True
+    wheel = path.split(":", 1)[0]
+    artifact = manifest_artifacts.get((record["backend"], wheel))
+    return artifact is not None and artifact["file_type"] == "wheel"
 
 
 def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], assets: dict[str, Any], baseline_backends: dict[str, set[str]], full_parity: bool) -> None:
@@ -810,19 +892,26 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
         environment = environments[record["backend"]]
         _fail(record["root"] == environment["ds_root"] and record["sysroot"] == environment["deps_root"], f"build environment mismatch for {record['backend']}")
         _fail(record["source_commit"] == data["evaluation_commit"] and record["acceptance_run_id"] == acceptance["id"], "stale/unbound build record")
+        _check_command_log(record)
         _fail(record["source_digest"] == data["baseline_catalog"]["source_tree_digest"], "build source digest mismatch")
         for component_id in record["component_ids"]:
             _fail(component_id in index and index[component_id]["node_type"] == "leaf", f"invalid build component {component_id}")
         free = set(record["dependency_free_artifacts"])
-        _fail(free.issubset(record["artifact_digests"]) and set(record["dependency_free_evidence"]) == free, "dependency-free ELF evidence mismatch")
+        _fail(all(_elf_owner_allowed(path, record, manifest_artifacts) for path in free) and set(record["dependency_free_evidence"]) == free, "dependency-free ELF evidence mismatch")
         scanned = {dependency["artifact_path"] for dependency in record["elf_dependencies"]}
         for path in record["artifact_digests"]:
-            if ".so" in PurePosixPath(path).name:
+            artifact = manifest_artifacts.get((record["backend"], path))
+            if artifact is not None and artifact["file_type"] == "elf":
                 _fail(path in scanned or path in free, f"missing ELF dependency audit for {path}")
+            if artifact is not None and artifact["file_type"] == "wheel":
+                for member in artifact.get("native_members", []):
+                    owner = f"{path}:{member['path']}"
+                    _fail(member["backend_note"] == record["backend"] and member["backend_symbol"] == f"ds_gpu_backend_{record['backend']}", f"native wheel backend identity mismatch for {owner}")
+                    _fail(owner in scanned or owner in free, f"missing native wheel dependency audit for {owner}")
         for dependency in record["elf_dependencies"]:
             _relative_path(dependency["artifact_path"], "ELF owner")
             _relative_path(dependency["resolved_path"], "ELF dependency")
-            _fail(dependency["artifact_path"] in record["artifact_digests"], "ELF dependency owner mismatch")
+            _fail(_elf_owner_allowed(dependency["artifact_path"], record, manifest_artifacts), "ELF dependency owner mismatch")
             if record["backend"] == "amd":
                 identity = f"{dependency['needed']} {dependency['resolved_path']}".lower()
                 _fail(not any(token in identity for token in AMD_FORBIDDEN_LIBRARIES), f"NVIDIA runtime dependency {dependency['needed']} resolved as {dependency['resolved_path']}")
@@ -922,6 +1011,7 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
     for record in data["package_records"]:
         backend = record["backend"]
         _fail(record["source_commit"] == data["evaluation_commit"], "stale package record")
+        _check_command_log(record)
         manifest = next((item for item in data["install_manifests"] if item["id"] == record["install_manifest_id"]), None)
         _fail(manifest is not None and manifest["backend"] == backend, "package manifest/backend mismatch")
         for field in ("digest", "runtime_name", "runtime_version", "gpu_architecture", "toolchain"):
@@ -973,6 +1063,8 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
         for package in data["package_records"]:
             _fail(package["package_digest"] == _digest({key: value for key, value in package.items() if key != "package_digest"}), f"package content digest mismatch for {package['backend']}")
         _fail(set(packages) == {"amd", "nvidia"}, "full parity requires current AMD and NVIDIA packages")
+        for backend, package in packages.items():
+            _check_physical_package(manifests[backend], package)
         for artifact in manifest_artifacts.values():
             _fail(index[artifact["component_id"]]["validation_status"] == "passed", f"unpassed installed artifact {artifact['path']}")
 
@@ -1003,9 +1095,27 @@ def _inventory_generator_digest() -> str:
     return "sha256:" + hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 
-def _source_inventory(repository: Path, commit: str, gitlink_roots: dict[str, str]) -> list[dict[str, Any]]:
+def _source_inventory(repository: Path, commit: str, gitlink_roots: dict[str, str], owner_rules: list[dict[str, Any]] | None = None, offline_assets: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     visited: set[tuple[str, str]] = set()
+    emitted_release_urls: set[str] = set()
+
+    def emit_release(url: str, asset: dict[str, Any]) -> None:
+        archive_path = Path(asset["path"])
+        _fail(_file_digest(archive_path) == asset["digest"], f"offline release digest mismatch for {url}")
+        with tarfile.open(archive_path, "r") as archive:
+            for member in asset["members"]:
+                member_path = member["path"]
+                content = archive.extractfile(member_path).read()
+                member_digest = "sha256:" + hashlib.sha256(content).hexdigest()
+                _fail(member_digest == member["digest"], f"release member digest mismatch for {url}:{member_path}")
+                records.append({"id": f"release/{asset['source_path']}/{member_path}", "category": "release", "origin": f"release:{url}:{member_path}", "digest": member_digest})
+                for symbol in member["exports"]:
+                    if not content.startswith(b"\x7fELF"):
+                        _fail(f"EXPORT {symbol}".encode() in content, f"release export missing for {url}:{member_path}:{symbol}")
+                    records.append({"id": f"symbol/{asset['source_path']}/{member_path}/{symbol}", "category": "symbol", "origin": f"release-symbol:{url}:{member_path}:{symbol}", "digest": _digest({"url": url, "member": member_path, "symbol": symbol})})
+                for library in member["dynamic"]:
+                    records.append({"id": f"dynamic/{asset['source_path']}/{member_path}/{library}", "category": "dynamic", "origin": f"release-dynamic:{url}:{member_path}:{library}", "digest": _digest({"url": url, "member": member_path, "library": library})})
 
     def collect(root: Path, tree_commit: str, prefix: str) -> None:
         if prefix:
@@ -1064,8 +1174,13 @@ def _source_inventory(repository: Path, commit: str, gitlink_roots: dict[str, st
             urls = [url.rstrip(".,;") for url in re.findall(r"https?://[^\s\"'<>`]+", text)]
             for index, url in enumerate(urls):
                 records.append({"id": f"url/{path}/{index}", "category": "url", "origin": f"url:{path}:{url}", "digest": _digest(url)})
-                if url.endswith((".deb", ".tbz2", ".whl", ".tar.gz", ".zip")):
+                if url.endswith((".deb", ".tbz2", ".whl", ".tar.gz", ".zip", ".tar")):
                     records.append({"id": f"release/{path}/{index}", "category": "release", "origin": f"release:{path}:{url}", "digest": _digest(url)})
+                    asset = (offline_assets or {}).get(url)
+                    _fail(asset is not None, f"missing offline release asset for {url}")
+                    if url not in emitted_release_urls:
+                        emit_release(url, asset)
+                        emitted_release_urls.add(url)
             if posixpath.basename(path).startswith("source4_") and path.endswith(".txt"):
                 records.append({"id": f"sample/{path}", "category": "sample", "origin": f"sample:{path}", "digest": digest})
             if (relative_path.startswith("src/apps/") and relative_path.endswith("Makefile")) or (relative_path.startswith("src/service-maker/sources/apps/") and (relative_path.endswith("CMakeLists.txt") or relative_path.endswith(".py"))):
@@ -1086,6 +1201,16 @@ def _source_inventory(repository: Path, commit: str, gitlink_roots: dict[str, st
         visited.remove(identity)
 
     collect(repository, commit, "")
+    for url, asset in (offline_assets or {}).items():
+        if url not in emitted_release_urls:
+            emit_release(url, asset)
+            emitted_release_urls.add(url)
+    for record in records:
+        candidates = sorted((rule for rule in owner_rules or [] if record["id"].startswith(rule["prefix"])), key=lambda rule: len(rule["prefix"]))
+        _fail(bool(candidates), f"unowned inventory record {record['id']}")
+        owner = candidates[-1]
+        record["component_id"] = owner["component_id"]
+        record["behavior_id"] = owner["behavior_id"]
     records.sort(key=lambda record: (record["category"], record["id"]))
     _fail(len({record["id"] for record in records}) == len(records), "duplicate generated inventory ID")
     return records
@@ -1116,8 +1241,14 @@ def _verify_repository_catalog(data: dict[str, Any]) -> None:
             _fail(ordering.returncode == 0, f"PR {dependency_id} merged after dependent {record['id']}")
     _fail(data["baseline_catalog"]["generator_digest"] == _inventory_generator_digest(), "inventory generator identity mismatch")
     records = data["baseline_catalog"]["records"]
-    expected_records = _source_inventory(repository, commit, data["acceptance_run"]["gitlink_roots"])
+    expected_records = _source_inventory(repository, commit, data["acceptance_run"]["gitlink_roots"], data["baseline_catalog"]["owner_rules"], data["acceptance_run"].get("offline_assets", {}))
     _fail(records == expected_records, "independent source inventory mismatch")
+
+
+def _check_probe(acceptance: dict[str, Any], prefix: str, expected: str) -> None:
+    path = Path(acceptance[f"{prefix}_path"])
+    _fail(_file_digest(path) == acceptance[f"{prefix}_digest"], f"{prefix} digest mismatch")
+    _fail(path.read_text() == expected, f"{prefix} content mismatch")
 
 
 def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path: Path = SCHEMA_PATH) -> None:
@@ -1174,7 +1305,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             for run in component["validation_runs"]:
                 _fail(all(test["outcome"] == "passed" for test in run["test_results"]), f"failed current evidence for {component['id']}")
         for behavior in component["behaviors"]:
-            _check_behavior(component, behavior, assets, baseline_backends, baseline_runs, current_runs, behavior_map[(component["id"], behavior["id"])], data["baseline_catalog"]["workload_policies"], data["numerical_samples"], data["performance_samples"])
+            _check_behavior(component, behavior, assets, baseline_backends, baseline_runs, current_runs, behavior_map[(component["id"], behavior["id"])], data["baseline_catalog"]["workload_policies"], data["numerical_samples"], data["performance_samples"], data["memory_evidence"])
         if component["portability"] == "nvidia-only":
             negative_ids = set(component["applicability_evidence"]["negative_test_ids"])
             _fail(negative_ids and negative_ids.issubset(_passing_test_ids(component["validation_runs"], "amd", evidence_role="negative")), f"missing NVIDIA-only negative evidence for {component['id']}")
@@ -1231,6 +1362,11 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         _fail(set(acceptance["driver_options"]) == {"--stage-only", "--skip-deps", "--skip-artifacts", "--package"}, "unconfined acceptance driver options")
         prs = {record["id"]: {"order": PR_ORDER[record["id"]]} for record in data["baseline_catalog"]["prs"]}
         _fail(acceptance["schedule_digest"] == _digest(_canonical_schedule(index, prs)), "acceptance schedule digest mismatch")
+        _check_probe(acceptance, "empty_root_proof", "empty=true\n")
+        _check_probe(acceptance, "network_probe", "network_disabled=true\n")
+        _check_probe(acceptance, "package_manager_probe", "package_managers_disabled=true\n")
+        _check_probe(acceptance, "runtime_probe", "deps_root_absent=true\n")
+        _check_probe(acceptance, "dependency_transition", "dependency_root_sealed=true\n")
         amd_manifest = next(manifest for manifest in data["install_manifests"] if manifest["backend"] == "amd")
         _fail(acceptance["ds_root"] == amd_manifest["root"], "acceptance install root mismatch")
         for record in data["build_records"]:
@@ -1296,6 +1432,13 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             _fail(run["input_digests"].get(f"container-context:{record['image_id']}") == record["context_digest"], f"container context mismatch for {record['image_id']}")
             _fail(run["input_digests"].get(f"container-base:{record['image_id']}") == record["base_image_digest"], f"container base mismatch for {record['image_id']}")
             _fail(record["backend"] == "amd", f"container AMD execution required for {record['image_id']}")
+            manifest_path = Path(record["oci_manifest_path"])
+            _fail(_file_digest(manifest_path) == record["image_digest"], f"container OCI digest mismatch for {record['image_id']}")
+            try:
+                manifest = json.loads(manifest_path.read_text())
+            except json.JSONDecodeError as error:
+                raise ParityError(f"invalid OCI manifest for {record['image_id']}") from error
+            _fail(manifest.get("schemaVersion") == 2, f"invalid OCI schema for {record['image_id']}")
             _fail(record["definition_digest"] == inventory[record["image_id"]]["digest"], f"container definition identity mismatch for {record['image_id']}")
 
 

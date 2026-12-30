@@ -126,8 +126,13 @@ inventory record has exactly one baseline disposition, every installed artifact
 maps to its reviewed leaf owner and backend, and every leaf maps to one or more
 baseline records or a reviewed AMD addition. Portable in-scope baselines require
 both AMD positive evidence and current NVIDIA regression evidence; only a
-reviewed AMD-only addition may omit the latter. The PR catalog rejects unknown
-owners and component edges that point to a later PR.
+reviewed AMD-only addition may omit the latter. Independent owner rules bind
+every inventory record to a component and behavior, and every baseline
+disposition must match that ownership. Source targets resolve to generated Git
+targets rather than arbitrary strings. Offline release records bind immutable
+archives and every extracted member, export, and dynamic library to its actual
+bytes. The PR catalog rejects unknown owners, later-PR dependencies, and merge
+ancestry that violates prerequisite order.
 
 Groups own no source targets, assets, or installed artifacts. A source-less
 disposition does not waive the build record for a built implementation;
@@ -1825,6 +1830,9 @@ counted through a stub.
   checks, AMD package metadata, install/uninstall logic, and an AMD Docker build
   with `/dev/dri` and `/dev/kfd` device setup. Use a clean AMD staging manifest
   rather than copying an NVIDIA install tree or its prebuilt Sparse4D libraries.
+  Container records separate Dockerfile/definition, build-context, resolved
+  base-image, and final OCI manifest/config identities, and validate the actual
+  OCI manifest bytes and AMD execution for every image.
 - Exclude NVIDIA release assets from AMD builds under DeepStream Supplement
   §3II. Before using any other asset, record its provenance, AMD-use and
   redistribution permission, and license. Ship an AMD package license plus
@@ -2009,9 +2017,14 @@ identity produced by a prior dependency-production run that began with an empty
 sysroot. Record that dependency-production-to-acceptance transition explicitly.
 Also include offline-cache and host-allowlist digests, failure shims,
 topological schedule, package/runtime closure digests, and container build/test
-records. Every build record references that acceptance run and its source tree;
-a component-local compile or a synthetic ledger cannot satisfy full parity
-without it.
+records. Every build record references that acceptance run and its source tree.
+Every test resolves its JUnit file to its identity, outcome, and counts, and
+build/package logs bind their exact command and successful exit status.
+Confinement evidence covers empty roots, disabled network/package managers,
+sealed dependency transition, and runtime execution with `DEPS_ROOT` absent.
+Full parity also recomputes physical install-file and package-archive/member
+digests, so byte-only changes cannot hide behind ledger JSON. A component-local
+compile or a synthetic ledger cannot satisfy full parity without it.
 
 `--stage-only` is a new PR1 mode that installs only beneath `DS_ROOT` and the
 package staging directory. In the acceptance configuration it is probe-only for
