@@ -897,7 +897,7 @@ def snapshot_tree(root: Path) -> dict[str, Any]:
                 raise ValueError(f"cannot lstat snapshot entry {path}: {error}") from error
             mode = metadata.st_mode
             if stat.S_ISDIR(mode):
-                entries.append({"path": relative, "type": "directory"})
+                entries.append({"path": relative, "type": "directory", "mode": stat.S_IMODE(mode), "uid": metadata.st_uid, "gid": metadata.st_gid})
                 walk(path, relative + "/")
             elif stat.S_ISREG(mode):
                 try:
@@ -913,14 +913,14 @@ def snapshot_tree(root: Path) -> dict[str, Any]:
                         os.close(descriptor)
                 except OSError as error:
                     raise ValueError(f"cannot read snapshot file {path}: {error}") from error
-                entries.append({"path": relative, "type": "file", "digest": digest})
+                entries.append({"path": relative, "type": "file", "digest": digest, "mode": stat.S_IMODE(mode), "uid": metadata.st_uid, "gid": metadata.st_gid})
             elif stat.S_ISLNK(mode):
                 try:
                     target = os.readlink(path)
                 except OSError as error:
                     raise ValueError(f"cannot read snapshot symlink {path}: {error}") from error
                 _resolved_link(relative, target, "symlink", f"snapshot tree {label}")
-                entries.append({"path": relative, "type": "symlink", "target": target})
+                entries.append({"path": relative, "type": "symlink", "target": target, "mode": stat.S_IMODE(mode), "uid": metadata.st_uid, "gid": metadata.st_gid})
             else:
                 raise ValueError(f"special file is not allowed in snapshot tree: {relative}")
 
@@ -1012,7 +1012,7 @@ def _inspect_tar_open(archive: tarfile.TarFile, label: str) -> dict[str, Any]:
             if not path:
                 _fail(member.size == 0, f"archive root directory has payload data in {label}")
                 continue
-            entry: dict[str, Any] = {"path": path, "type": kind}
+            entry: dict[str, Any] = {"path": path, "type": kind, "mode": member.mode, "uid": member.uid, "gid": member.gid}
             if kind == "file":
                 stream = archive.extractfile(member)
                 _fail(stream is not None, f"cannot open physical tar member in {label}: {path}")
@@ -1070,7 +1070,7 @@ def _inspect_zip_open(archive: zipfile.ZipFile, label: str) -> tuple[dict[str, A
                 continue
             _fail(member_path not in infos, f"duplicate or cross-type ZIP path in {label}: {member_path}")
             infos[member_path] = info
-            entry: dict[str, Any] = {"path": member_path, "type": kind}
+            entry: dict[str, Any] = {"path": member_path, "type": kind, "mode": (info.external_attr >> 16) & 0o7777, "uid": 0, "gid": 0}
             if kind == "file":
                 with archive.open(info, "r") as stream:
                     entry["digest"] = _hash_stream(stream, f"{label}:{member_path}", info.file_size)

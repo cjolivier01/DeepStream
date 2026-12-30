@@ -1405,10 +1405,34 @@
             "additionalProperties": false
           }
         },
+        "directories": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }, "uniqueItems": true
+        },
+        "ar_members": {
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "control_members": {
+          "type": "array",
+          "items": { "type": "object" }
+        },
         "debian_dependencies": {
           "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true
         },
         "debian_conflicts": {
+          "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true
+        },
+        "debian_provides": {
+          "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true
+        },
+        "debian_replaces": {
+          "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true
+        },
+        "debian_breaks": {
+          "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true
+        },
+        "debian_predepends": {
           "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true
         },
         "debian_control_digest": { "$ref": "#/$defs/digest" },
@@ -1590,6 +1614,10 @@
             },
             "additionalProperties": false
           }
+        },
+        "directories": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }, "uniqueItems": true
         }
       },
       "additionalProperties": false

@@ -32,6 +32,7 @@ from scripts.validate_rocm_parity import (
     SOURCE4_CONFIG_PATH,
     ParityError,
     _digest,
+    _check_package_outputs,
     _inventory_generator_digest,
     _repository_entries,
     _source_inventory,
@@ -2401,8 +2402,15 @@ def _package_outputs(package):
             "archive_digest": DIGEST,
             "payload_entries": copy.deepcopy(package["payload_entries"]) if with_payload else [],
             "symlinks": copy.deepcopy(package["symlinks"]) if with_payload else [],
+            "directories": list(package.get("directories", [])) if with_payload else [],
+            "ar_members": [],
+            "control_members": [],
             "debian_dependencies": list(package["debian_dependencies"]) if is_deb and with_payload else [],
             "debian_conflicts": [],
+            "debian_provides": [],
+            "debian_replaces": [],
+            "debian_breaks": [],
+            "debian_predepends": [],
             "debian_control_digest": DIGEST,
             "maintainer_scripts": copy.deepcopy(scripts) if is_deb else {},
         }
@@ -2424,7 +2432,17 @@ def _tar_bytes(entries):
                 info.type = tarfile.SYMTYPE
                 info.linkname = content[1]
                 info.size = 0
+                info.mode = 0o777
                 archive.addfile(info)
+            elif isinstance(content, tuple) and content[0] == "directory":
+                info.type = tarfile.DIRTYPE
+                info.mode = content[1]
+                info.size = 0
+                archive.addfile(info)
+            elif isinstance(content, tuple) and content[0] == "file":
+                info.size = len(content[1])
+                info.mode = content[2]
+                archive.addfile(info, io.BytesIO(content[1]))
             else:
                 info.size = len(content)
                 archive.addfile(info, io.BytesIO(content))
@@ -2434,7 +2452,7 @@ def _tar_bytes(entries):
 def _write_debian_archive(path, control_text, scripts, data_entries):
     members = {
         "debian-binary": b"2.0\n",
-        "control.tar": _tar_bytes({"control": control_text.encode(), **{name: text.encode() for name, text in scripts.items()}}),
+        "control.tar": _tar_bytes({"control": control_text.encode(), **{name: ("file", text.encode(), 0o755) for name, text in scripts.items()}}),
         "data.tar": _tar_bytes(data_entries),
     }
     with path.open("wb") as stream:
@@ -2460,12 +2478,16 @@ def _refresh_archive(data, backend):
         with_payload = output["package_id"] != f"{backend}-split-docs"
         output["payload_entries"] = copy.deepcopy(package["payload_entries"]) if with_payload else []
         output["symlinks"] = copy.deepcopy(package["symlinks"]) if with_payload else []
+        output["directories"] = list(package.get("directories", [])) if with_payload else []
         output["debian_dependencies"] = list(package["debian_dependencies"]) if output["archive_format"] == "deb" and with_payload else []
         entries = {}
         for item in output["payload_entries"]:
-            entries[item["path"]] = (Path(manifest["root"]) / item["path"]).read_bytes()
+            source = Path(manifest["root"]) / item["path"]
+            entries[item["path"]] = ("file", source.read_bytes(), source.lstat().st_mode & 0o777)
         for item in output["symlinks"]:
             entries[item["path"]] = ("symlink", item["target"])
+        for directory in output["directories"]:
+            entries[directory] = ("directory", 0o755)
         suffix = "deb" if output["archive_format"] == "deb" else "tar"
         archive_path = staging / f"{output['package_id']}.{suffix}"
         if output["archive_format"] == "deb":
@@ -2480,11 +2502,24 @@ def _refresh_archive(data, backend):
                 fields.append(f"Depends: {', '.join(output['debian_dependencies'])}")
             if output["debian_conflicts"]:
                 fields.append(f"Conflicts: {', '.join(output['debian_conflicts'])}")
+            for control_name, output_name in (
+                ("Provides", "debian_provides"),
+                ("Replaces", "debian_replaces"),
+                ("Breaks", "debian_breaks"),
+                ("Pre-Depends", "debian_predepends"),
+            ):
+                if output[output_name]:
+                    fields.append(f"{control_name}: {', '.join(output[output_name])}")
             control_text = "\n".join(fields) + "\n"
             output["debian_control_digest"] = "sha256:" + hashlib.sha256(control_text.encode()).hexdigest()
             _write_debian_archive(archive_path, control_text, output["maintainer_scripts"], entries)
+            inspection = inspect_archive(archive_path)
+            output["ar_members"] = inspection["ar_entries"]
+            output["control_members"] = inspection["control_entries"]
         else:
             archive_path.write_bytes(_tar_bytes(entries))
+            output["ar_members"] = []
+            output["control_members"] = []
             output["debian_control_digest"] = _digest({})
         output["archive_path"] = str(archive_path)
         output["archive_digest"] = "sha256:" + hashlib.sha256(archive_path.read_bytes()).hexdigest()
@@ -4073,6 +4108,55 @@ def test_third_party_native_wheel_does_not_require_deepstream_notes():
     _materialize_container_manifests(data)
     _refresh_repository_metadata(data)
     validate_ledger(data, full_parity=True)
+
+
+def test_package_modes_directories_relationships_and_identity_checks():
+    data = ledger()
+    make_full_acceptance(data)
+    backend = "amd"
+    package = next(record for record in data["package_records"] if record["backend"] == backend)
+    package["directories"] = ["share/empty"]
+    manifest = next(item for item in data["install_manifests"] if item["backend"] == backend)
+    empty = Path(manifest["root"]) / "share/empty"
+    empty.mkdir(parents=True)
+    empty.chmod(0o755)
+    for output in package["outputs"]:
+        output["debian_provides"] = ["deepstream-9.2-rocm-api (= 9.2)"]
+        output["debian_breaks"] = ["deepstream-9.2-rocm-legacy (<< 9.2)"]
+        output["debian_predepends"] = ["dpkg (>= 1.22)"]
+    refresh_acceptance(data)
+    _materialize_container_manifests(data)
+    _refresh_repository_metadata(data)
+    validate_ledger(data, full_parity=True)
+
+    runtime = next(output for output in package["outputs"] if output["package_id"] == "amd-split-runtime")
+    all_in_one = next(output for output in package["outputs"] if output["group_id"] == "all-in-one")
+    original_name = runtime["package_name"]
+    runtime["package_name"] = all_in_one["package_name"]
+    with pytest.raises(ParityError, match="duplicate Debian package identities"):
+        _check_package_outputs(package)
+    runtime["package_name"] = original_name
+
+    split_record = copy.deepcopy(package)
+    relation = "libfoo-dev (= 1.0)"
+    split_record["debian_dependencies"] = [relation]
+    for output in split_record["outputs"]:
+        if output["group_id"] == "all-in-one" or output["package_id"] == "amd-split-docs":
+            output["debian_dependencies"] = [relation]
+        elif output["package_id"] == "amd-split-runtime":
+            output["debian_dependencies"] = []
+    with pytest.raises(ParityError, match="split external dependency closure mismatch"):
+        _check_package_outputs(split_record)
+
+    conflict_record = copy.deepcopy(package)
+    conflict_record["outputs"][0]["debian_conflicts"] = ["deepstream-9.2"]
+    with pytest.raises(ParityError, match="cross-backend package conflict"):
+        _check_package_outputs(conflict_record)
+
+    application = Path(manifest["root"]) / SOURCE4_APP_PATH
+    application.chmod(0o644)
+    with pytest.raises(ParityError, match="package mode mismatch"):
+        validate_ledger(data, full_parity=True)
 
 
 def test_backend_specific_wheel_filenames_pass_full_parity():

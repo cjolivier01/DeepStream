@@ -1169,13 +1169,14 @@ def _check_physical_package(manifest: dict[str, Any], record: dict[str, Any], st
         raise ParityError(f"physical install inspection failed for {record['backend']}: {error}") from error
     expected_files = {item["path"]: item["digest"] for item in record["payload_entries"]}
     expected_links = {item["path"]: item["target"] for item in manifest["symlinks"]}
-    expected_directories = _parent_directories([*expected_files, *expected_links])
+    expected_directories = _parent_directories([*expected_files, *expected_links, *record.get("directories", [])]) | set(record.get("directories", []))
+    snapshot_entries = {entry["path"]: entry for entry in snapshot["entries"]}
     actual_files = {entry["path"]: entry["digest"] for entry in snapshot["entries"] if entry["type"] == "file"}
     actual_links = {entry["path"]: entry["target"] for entry in snapshot["entries"] if entry["type"] == "symlink"}
     actual_directories = {entry["path"] for entry in snapshot["entries"] if entry["type"] == "directory"}
     _fail(actual_files == expected_files, f"physical install payload mismatch for {record['backend']}")
     _fail(actual_links == expected_links, f"physical install symlink mismatch for {record['backend']}")
-    _fail(actual_directories == expected_directories, f"physical install directory mismatch for {record['backend']}")
+    _fail(actual_directories == expected_directories, f"physical install directory mismatch for {record['backend']}: missing={sorted(expected_directories - actual_directories)}, unexpected={sorted(actual_directories - expected_directories)}")
     for output in record["outputs"]:
         try:
             archive_path = Path(output["archive_path"]).resolve()
@@ -1187,25 +1188,45 @@ def _check_physical_package(manifest: dict[str, Any], record: dict[str, Any], st
             raise ParityError(f"physical package inspection failed for {output['package_id']}: {error}") from error
         output_files = {item["path"]: item["digest"] for item in output["payload_entries"]}
         output_links = {item["path"]: item["target"] for item in output["symlinks"]}
-        output_directories = _parent_directories([*output_files, *output_links])
         archive_files = {entry["path"]: entry["digest"] for entry in archive["entries"] if entry["type"] in {"file", "hardlink"}}
         archive_links = {entry["path"]: entry["target"] for entry in archive["entries"] if entry["type"] == "symlink"}
         archive_directories = {entry["path"] for entry in archive["entries"] if entry["type"] == "directory"}
         _fail(archive_files == output_files, f"package archive payload mismatch for {output['package_id']}")
         _fail(archive_links == output_links, f"package archive symlink mismatch for {output['package_id']}")
-        _fail(archive_directories <= output_directories, f"unmanifested archive directory for {output['package_id']}")
+        _fail(archive_directories == set(output.get("directories", [])), f"package archive explicit directory mismatch for {output['package_id']}")
+        for entry in archive["entries"]:
+            expected = snapshot_entries.get(entry["path"])
+            if expected is None:
+                continue
+            _fail(entry.get("mode") == expected.get("mode"), f"package mode mismatch for {output['package_id']}:{entry['path']}")
+            _fail(entry.get("uid") == entry.get("gid") == 0, f"package ownership mismatch for {output['package_id']}:{entry['path']}")
+            _fail(not entry.get("mode", 0) & 0o6000, f"unreviewed privilege bits for {output['package_id']}:{entry['path']}")
         expected_format = "debian" if output["archive_format"] == "deb" else output["archive_format"]
         _fail(archive["format"] == expected_format, f"package archive format mismatch for {output['package_id']}")
         if output["archive_format"] != "deb":
+            _fail(not output.get("ar_members") and not output.get("control_members"), f"Debian members attached to tarball {output['package_id']}")
             continue
+        _fail(output.get("ar_members") == archive["ar_entries"], f"Debian ar-member mismatch for {output['package_id']}")
+        _fail(output.get("control_members") == archive["control_entries"], f"Debian control-member mismatch for {output['package_id']}")
         fields = archive["control_fields"]
         _fail(fields.get("Package") == output["package_name"] and fields.get("Version") == output["package_version"], f"Debian package identity mismatch for {output['package_id']}")
         _fail(fields.get("Architecture") == output["architecture"], f"Debian architecture mismatch for {output['package_id']}")
-        _fail(_debian_relations(fields.get("Depends", "")) == set(output["debian_dependencies"]), f"Debian dependency mismatch for {output['package_id']}")
-        _fail(_debian_relations(fields.get("Conflicts", "")) == set(output["debian_conflicts"]), f"Debian conflict mismatch for {output['package_id']}")
+        for control_name, output_name in (
+            ("Depends", "debian_dependencies"),
+            ("Conflicts", "debian_conflicts"),
+            ("Provides", "debian_provides"),
+            ("Replaces", "debian_replaces"),
+            ("Breaks", "debian_breaks"),
+            ("Pre-Depends", "debian_predepends"),
+        ):
+            _fail(_debian_relations(fields.get(control_name, "")) == set(output.get(output_name, [])), f"Debian {control_name} mismatch for {output['package_id']}")
         _fail(fields.get("Maintainer") and fields.get("Description"), f"incomplete Debian metadata for {output['package_id']}")
         _fail(output["debian_control_digest"] == "sha256:" + hashlib.sha256(archive["control_text"].encode()).hexdigest(), f"Debian control digest mismatch for {output['package_id']}")
         _fail(output["maintainer_scripts"] == archive["maintainer_scripts"], f"Debian maintainer-script mismatch for {output['package_id']}")
+        for entry in archive["control_entries"]:
+            if entry["path"] in output["maintainer_scripts"]:
+                _fail(bool(entry.get("mode", 0) & 0o111), f"non-executable Debian maintainer script for {output['package_id']}:{entry['path']}")
+                _fail(not entry.get("mode", 0) & 0o6000, f"privileged Debian maintainer script for {output['package_id']}:{entry['path']}")
 
 
 def _check_binary_artifact(manifest: dict[str, Any], artifact: dict[str, Any]) -> dict[str, Any] | None:
@@ -1293,16 +1314,44 @@ def _check_package_outputs(record: dict[str, Any]) -> None:
     backend = record["backend"]
     outputs = record["outputs"]
     _unique([output["package_id"] for output in outputs], f"package output IDs for {backend}")
+    _unique([
+        (output["package_name"], output["package_version"], output["architecture"])
+        for output in outputs if output["archive_format"] == "deb"
+    ], f"Debian package identities for {backend}")
     groups: dict[str, list[dict[str, Any]]] = {}
     for output in outputs:
         groups.setdefault(output["group_id"], []).append(output)
         _fail(output["architecture"] == "amd64", f"unsupported package architecture for {output['package_id']}")
         _fail(("rocm" in output["package_name"]) == (backend == "amd"), f"backend package-name mismatch for {output['package_id']}")
         _fail(output["package_version"] and output["debian_control_digest"], f"missing package output identity for {output['package_id']}")
+        if backend == "amd":
+            for field in ("debian_conflicts", "debian_replaces"):
+                _fail(not any(relation.split()[0] == "deepstream-9.2" or "nvidia" in relation.lower() for relation in output.get(field, [])), f"cross-backend package conflict for {output['package_id']}:{field}")
     _fail(set(groups) == {"all-in-one", "split", "tarball"}, f"incomplete package output groups for {backend}")
     _fail(len(groups["all-in-one"]) == 1 and groups["all-in-one"][0]["archive_format"] == "deb", f"all-in-one DEB missing for {backend}")
     _fail(len(groups["tarball"]) == 1 and groups["tarball"][0]["archive_format"] == "tar", f"package tarball missing for {backend}")
     _fail(bool(groups["split"]) and all(output["archive_format"] == "deb" for output in groups["split"]), f"split DEB set missing for {backend}")
+    split_names = {output["package_name"] for output in groups["split"]}
+    external_requirements = {relation for relation in record["debian_dependencies"] if relation.split()[0] not in split_names}
+    sibling_edges = {}
+    for output in groups["split"]:
+        if output["payload_entries"]:
+            _fail(external_requirements.issubset(set(output["debian_dependencies"])), f"split external dependency closure mismatch for {output['package_id']}")
+        sibling_edges[output["package_name"]] = {
+            relation.split()[0] for relation in output["debian_dependencies"] if relation.split()[0] in split_names
+        }
+    visited = set()
+
+    def visit_split(package_name, ancestry):
+        _fail(package_name not in ancestry, f"split dependency cycle for {backend}:{' -> '.join([*ancestry, package_name])}")
+        if package_name in visited:
+            return
+        visited.add(package_name)
+        for dependency in sibling_edges[package_name]:
+            visit_split(dependency, [*ancestry, package_name])
+
+    for package_name in sibling_edges:
+        visit_split(package_name, [])
     expected_payload = {item["path"]: item["digest"] for item in record["payload_entries"]}
     expected_links = {item["path"]: item["target"] for item in record["symlinks"]}
     for group_id, group in groups.items():

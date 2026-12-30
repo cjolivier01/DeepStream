@@ -1966,8 +1966,14 @@ counted through a stub.
   `Provides`/`Replaces`/`Conflicts`, and root migration. Produce and physically
   validate an all-in-one DEB, a split DEB set, and a tarball for each backend;
   each group independently covers the complete install manifest. Parse every
-  Debian `ar` member, control field, maintainer script, payload file, and link.
-  AMD packages cannot conflict with or replace NVIDIA-owned binary/sample
+  Debian `ar` member, control member/field, maintainer script, payload file, and
+  link. Require unique Package/Version/Architecture identities and exact
+  Depends/Conflicts/Provides/Replaces/Breaks/Pre-Depends metadata. Each split
+  covers its own external dependencies with acyclic sibling edges. Compare file,
+  executable, symlink, and explicit empty-directory entries, modes, normalized
+  root ownership, and privilege bits against the physical install; maintainer
+  scripts must be executable. AMD packages cannot conflict with or replace
+  NVIDIA-owned binary/sample
   assets; all-in-one and split-package tests use `dpkg -S` assertions. AMD installs use exact
   backend-specific packaged config bytes with root-relative paths and portable
   models; upstream unmodified configs are reserved for CUDA regression. Assert
