@@ -565,13 +565,17 @@
           "type": "object",
           "additionalProperties": {
             "type": "object",
-            "required": ["repository", "revision", "mirror_path", "mirror_digest", "license_path", "license_evidence"],
+            "required": ["repository", "revision", "mirror_path", "mirror_digest", "mirror_type", "tree_id", "checkout_digest", "license_path", "license_member", "license_evidence"],
             "properties": {
               "repository": { "type": "string", "minLength": 1 },
               "revision": { "$ref": "#/$defs/commit" },
               "mirror_path": { "type": "string", "minLength": 1 },
               "mirror_digest": { "$ref": "#/$defs/digest" },
+              "mirror_type": { "const": "bare-git" },
+              "tree_id": { "$ref": "#/$defs/commit" },
+              "checkout_digest": { "$ref": "#/$defs/digest" },
               "license_path": { "type": "string", "minLength": 1 },
+              "license_member": { "type": "string", "minLength": 1 },
               "license_evidence": { "$ref": "#/$defs/digest" }
             },
             "additionalProperties": false

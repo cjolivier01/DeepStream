@@ -1371,6 +1371,20 @@ def _refresh_confinement(data):
         {"url": url, "path": asset["path"], "digest": asset["digest"], "kind": asset.get("kind", "archive")}
         for url, asset in acceptance.get("offline_assets", {}).items()
     ]
+    mirrored_repositories = set()
+    for lock in acceptance.get("dependency_locks", {}).values():
+        if lock["repository"] in mirrored_repositories:
+            continue
+        mirrored_repositories.add(lock["repository"])
+        cache_entries.append({
+            "url": lock["repository"],
+            "path": lock["mirror_path"],
+            "digest": lock["mirror_digest"],
+            "kind": "bare-git",
+            "revision": lock["revision"],
+            "tree_id": lock["tree_id"],
+            "checkout_digest": lock["checkout_digest"],
+        })
     acceptance["offline_cache_path"], acceptance["offline_cache_digest"] = write_manifest("offline-cache", {"entries": cache_entries})
     dynamic_paths = []
     for index, record in enumerate(data["build_records"]):
@@ -2942,17 +2956,40 @@ def _new_repository(data):
     _test_git(root, "add", CATALOG_RELPATH)
     _test_git(root, "commit", "-q", "-m", "catalog scaffold")
     _materialize_offline_release(data)
-    mirror = _evidence_root(data) / "dependency-mirror.tar"
-    mirror.write_bytes(b"immutable source mirror\n")
+    mirror_temporary = tempfile.TemporaryDirectory(prefix="parity-dependency-source-")
+    REPOSITORY_TEMPS.append(mirror_temporary)
+    mirror_source = Path(mirror_temporary.name)
+    _test_git(mirror_source, "init", "-q")
+    _test_git(mirror_source, "config", "user.name", "Parity Test")
+    _test_git(mirror_source, "config", "user.email", "parity@example.invalid")
+    (mirror_source / "dependency.c").write_text("int dependency(void) { return 0; }\n")
+    (mirror_source / "LICENSE").write_text("Apache-2.0\n")
+    _test_git(mirror_source, "add", ".")
+    _test_git(mirror_source, "commit", "-q", "-m", "dependency source")
+    revision = _test_git(mirror_source, "rev-parse", "HEAD")
+    mirror = _evidence_root(data) / "dependency-mirror.git"
+    _test_git(mirror_source, "clone", "--bare", "-q", str(mirror_source), str(mirror))
+    (root / "src/fetch.cmake").write_text((root / "src/fetch.cmake").read_text().replace("2" * 40, revision))
+    (nested / "src/fetch.cmake").write_text((nested / "src/fetch.cmake").read_text().replace("2" * 40, revision))
+    _test_git(nested, "add", "src/fetch.cmake")
+    _test_git(nested, "commit", "-q", "-m", "pin dependency mirror")
+    nested_revision = _test_git(nested, "rev-parse", "HEAD")
+    _test_git(root, "add", "src/fetch.cmake")
+    _test_git(root, "update-index", "--add", "--cacheinfo", f"160000,{nested_revision},vendor/probe")
+    _test_git(root, "commit", "-q", "-m", "pin dependency mirror")
     license_path = _evidence_root(data) / "dependency-license.txt"
     license_path.write_text("Apache-2.0\n")
     data["acceptance_run"]["dependency_locks"] = {
         "src/fetch.cmake:repo-demo": {
             "repository": "https://example.invalid/repo.git",
-            "revision": "2" * 40,
+            "revision": revision,
             "mirror_path": str(mirror),
-            "mirror_digest": "sha256:" + hashlib.sha256(mirror.read_bytes()).hexdigest(),
+            "mirror_digest": _digest(snapshot_tree(mirror)["entries"]),
+            "mirror_type": "bare-git",
+            "tree_id": _test_git(mirror, "rev-parse", f"{revision}^{{tree}}"),
+            "checkout_digest": _source_tree_digest(_repository_entries(mirror, revision)),
             "license_path": str(license_path),
+            "license_member": "LICENSE",
             "license_evidence": "sha256:" + hashlib.sha256(license_path.read_bytes()).hexdigest(),
         }
     }
@@ -4926,6 +4963,39 @@ def test_acceptance_rejects_dirty_nested_gitlink():
     nested = Path(data["acceptance_run"]["gitlink_roots"]["vendor/probe"])
     (nested / "probe.c").write_text("int nested_change(void) { return 1; }\n")
     with pytest.raises(ParityError, match="physical checkout is not clean for vendor/probe/"):
+        validate_ledger(data, full_parity=True)
+
+
+def test_dependency_mirror_requires_physical_git_and_offline_coverage():
+    data = ledger()
+    make_full_acceptance(data)
+    acceptance = data["acceptance_run"]
+    original_locks = copy.deepcopy(acceptance["dependency_locks"])
+    invalid = _evidence_root(data) / "invalid-mirror.txt"
+    invalid.write_text("not a Git mirror\n")
+    for lock in acceptance["dependency_locks"].values():
+        lock["mirror_path"] = str(invalid)
+        lock["mirror_digest"] = "sha256:" + hashlib.sha256(invalid.read_bytes()).hexdigest()
+    with pytest.raises(ParityError, match="dependency mirror is not bare Git"):
+        validate_ledger(data, full_parity=True)
+
+    acceptance["dependency_locks"] = copy.deepcopy(original_locks)
+    acceptance["dependency_locks"]["src/fetch.cmake:repo-demo"]["tree_id"] = "1" * 40
+    with pytest.raises(ParityError, match="dependency tree mismatch"):
+        validate_ledger(data, full_parity=True)
+
+    acceptance["dependency_locks"] = copy.deepcopy(original_locks)
+    acceptance["dependency_locks"]["src/fetch.cmake:repo-demo"]["checkout_digest"] = DIGEST
+    with pytest.raises(ParityError, match="dependency checkout identity mismatch"):
+        validate_ledger(data, full_parity=True)
+
+    acceptance["dependency_locks"] = copy.deepcopy(original_locks)
+    cache_path = Path(acceptance["offline_cache_path"])
+    cache = json.loads(cache_path.read_text())
+    cache["entries"] = [entry for entry in cache["entries"] if entry.get("kind") != "bare-git"]
+    cache_path.write_bytes(json.dumps(cache, sort_keys=True, separators=(",", ":")).encode())
+    acceptance["offline_cache_digest"] = "sha256:" + hashlib.sha256(cache_path.read_bytes()).hexdigest()
+    with pytest.raises(ParityError, match="offline cache URL coverage mismatch"):
         validate_ledger(data, full_parity=True)
 
 

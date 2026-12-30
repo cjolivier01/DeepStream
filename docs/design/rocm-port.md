@@ -111,8 +111,12 @@ container definitions/bases/produced images, immutable dependency locks, and
 the reviewed behavior/PR catalog. Clang and its arguments are pinned by digest;
 failed or partial parses are not accepted. Bare Git object mirrors can supply
 recursive pinned trees without initialized worktrees, while acceptance worktree
-checks remain separate. `FetchContent` repositories require immutable commits,
-offline mirror digests, and physical license evidence. Computed downloads,
+checks remain separate. `FetchContent` and Git-clone repositories require a
+physical bare-Git mirror with a content-addressed snapshot, exact commit and
+tree IDs, a recursive checkout digest derived from tracked entries, and a
+hashed license member at that commit. Shared references must resolve to the
+same identity, and every mirror is bound into the sealed offline cache with its
+commit/tree/checkout evidence. Computed downloads,
 non-archive media, macro/variable dynamic loads, and computed factory names are
 typed inventory entries rather than silently disappearing from coverage. A
 runner-executed runtime inventory resolves each computed factory and

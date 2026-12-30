@@ -2118,6 +2118,24 @@ def _release_inventory(url: str, asset: dict[str, Any]) -> list[dict[str, Any]]:
     return records
 
 
+def _dependency_mirror_digest(lock: dict[str, Any], lock_key: str) -> str:
+    mirror_path = Path(lock["mirror_path"])
+    _fail(lock.get("mirror_type") == "bare-git", f"dependency mirror must be bare Git for {lock_key}")
+    _fail(mirror_path.is_dir(), f"dependency mirror is not bare Git for {lock_key}")
+    mirror_digest = _file_digest(mirror_path) if mirror_path.is_file() else _digest(snapshot_tree(mirror_path)["entries"])
+    _fail(mirror_digest == lock["mirror_digest"], f"dependency mirror digest mismatch for {lock_key}")
+    _fail(_git(mirror_path, "rev-parse", "--is-bare-repository").decode().strip() == "true", f"dependency mirror is not bare Git for {lock_key}")
+    revision = lock["revision"]
+    _fail(_git(mirror_path, "rev-parse", f"{revision}^{{commit}}").decode().strip() == revision, f"dependency commit mismatch for {lock_key}")
+    _fail(_git(mirror_path, "rev-parse", f"{revision}^{{tree}}").decode().strip() == lock["tree_id"], f"dependency tree mismatch for {lock_key}")
+    checkout_digest = _source_tree_digest(_repository_entries(mirror_path, revision))
+    _fail(checkout_digest == lock["checkout_digest"], f"dependency checkout identity mismatch for {lock_key}")
+    license_bytes = _git(mirror_path, "show", f"{revision}:{lock['license_member']}")
+    _fail("sha256:" + hashlib.sha256(license_bytes).hexdigest() == lock["license_evidence"], f"dependency licensed-member mismatch for {lock_key}")
+    _fail(_file_digest(Path(lock["license_path"])) == lock["license_evidence"], f"dependency license mismatch for {lock_key}")
+    return mirror_digest
+
+
 def _source_inventory(
     repository: Path,
     commit: str,
@@ -2242,10 +2260,7 @@ def _source_inventory(
                 lock = (dependency_locks or {}).get(lock_key)
                 _fail(lock is not None, f"missing dependency lock for {lock_key}")
                 _fail(lock["repository"] == repository_url and lock["revision"] == tag, f"dependency lock identity mismatch for {lock_key}")
-                mirror_path = Path(lock["mirror_path"])
-                mirror_digest = _file_digest(mirror_path) if mirror_path.is_file() else _digest(snapshot_tree(mirror_path)["entries"])
-                _fail(mirror_digest == lock["mirror_digest"], f"dependency mirror digest mismatch for {lock_key}")
-                _fail(_file_digest(Path(lock["license_path"])) == lock["license_evidence"], f"dependency license mismatch for {lock_key}")
+                mirror_digest = _dependency_mirror_digest(lock, lock_key)
                 records.append({"id": f"dependency/{path}/{name}", "category": "dependency", "origin": f"fetch:{path}:{name}", "digest": _digest({"repository": repository_url, "revision": tag, "mirror": mirror_digest, "license": lock["license_evidence"]})})
             for clone_index, clone in enumerate(re.finditer(r"\bgit\s+clone\s+([^\n]+)", text)):
                 repository_match = re.search(r"https?://[^\s\"'<>`]+", clone.group(1))
@@ -2255,10 +2270,7 @@ def _source_inventory(
                 lock = (dependency_locks or {}).get(lock_key)
                 _fail(lock is not None, f"missing dependency lock for {lock_key}")
                 _fail(lock["repository"] == repository_url and re.fullmatch(r"[0-9a-f]{40}", lock["revision"]) is not None, f"mutable or mismatched git clone lock for {lock_key}")
-                mirror_path = Path(lock["mirror_path"])
-                mirror_digest = _file_digest(mirror_path) if mirror_path.is_file() else _digest(snapshot_tree(mirror_path)["entries"])
-                _fail(mirror_digest == lock["mirror_digest"], f"dependency mirror digest mismatch for {lock_key}")
-                _fail(_file_digest(Path(lock["license_path"])) == lock["license_evidence"], f"dependency license mismatch for {lock_key}")
+                mirror_digest = _dependency_mirror_digest(lock, lock_key)
                 records.append({"id": f"dependency/{path}/git-clone-{clone_index}", "category": "dependency", "origin": f"git-clone:{path}:{repository_url}", "digest": _digest({"repository": repository_url, "revision": lock["revision"], "mirror": mirror_digest, "license": lock["license_evidence"]})})
             raw_urls = [url.rstrip(".,;") for url in re.findall(r"https?://[^\s\"'<>`]+", text)]
             urls = []
@@ -2643,10 +2655,28 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         _fail(acceptance["schedule_digest"] == _digest(_canonical_schedule(index, prs)), "acceptance schedule digest mismatch")
         cache = _json_evidence(acceptance["offline_cache_path"], acceptance["offline_cache_digest"], "offline cache")
         cache_entries = cache["entries"]
-        _fail({entry["url"] for entry in cache_entries} == set(acceptance["offline_assets"]) and len(cache_entries) == len(acceptance["offline_assets"]), "offline cache URL coverage mismatch")
+        dependency_locks = list(acceptance.get("dependency_locks", {}).values())
+        expected_cache_urls = set(acceptance["offline_assets"]) | {lock["repository"] for lock in dependency_locks}
+        _fail({entry["url"] for entry in cache_entries} == expected_cache_urls and len(cache_entries) == len(expected_cache_urls), "offline cache URL coverage mismatch")
         for entry in cache_entries:
+            if entry.get("kind") == "bare-git":
+                candidates = [lock for lock in dependency_locks if lock["repository"] == entry["url"]]
+                identities = {(lock["revision"], lock["mirror_path"], lock["mirror_digest"], lock["tree_id"], lock["checkout_digest"]) for lock in candidates}
+                _fail(len(identities) == 1, f"offline source mirror identity mismatch for {entry['url']}")
+                lock = candidates[0]
+                expected = {
+                    "path": lock["mirror_path"],
+                    "digest": lock["mirror_digest"],
+                    "revision": lock["revision"],
+                    "tree_id": lock["tree_id"],
+                    "checkout_digest": lock["checkout_digest"],
+                }
+                _fail(all(entry.get(key) == value for key, value in expected.items()), f"offline source mirror binding mismatch for {entry['url']}")
+                _fail(_dependency_mirror_digest(lock, f"offline-cache:{entry['url']}") == entry["digest"], f"offline source mirror payload mismatch for {entry['url']}")
+                continue
             asset = acceptance["offline_assets"][entry["url"]]
             _fail(entry["path"] == asset["path"] and entry["digest"] == asset["digest"], f"offline cache identity mismatch for {entry['url']}")
+            _fail(entry.get("kind", "archive") == asset.get("kind", "archive"), f"offline cache kind mismatch for {entry['url']}")
             _fail(_file_digest(Path(entry["path"])) == entry["digest"], f"offline cache payload mismatch for {entry['url']}")
         allowlist = _json_evidence(acceptance["host_allowlist_path"], acceptance["host_allowlist_digest"], "host allowlist")
         for executable in allowlist["executables"]:
