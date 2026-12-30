@@ -14,8 +14,11 @@ from scripts.validate_rocm_parity import (
     CATALOG_RELPATH,
     ParityError,
     _digest,
+    _inventory_generator_digest,
     _repository_entries,
+    _source_inventory,
     _source_tree_digest,
+    normalized_tensor_error,
     numerical_policy,
     validate_ledger,
 )
@@ -78,9 +81,31 @@ def baseline_performance(throughput=100):
         "latency_start": "submit",
         "latency_end": "output",
         "percentile_algorithm": "nearest-rank",
-        "sample_digest": DIGEST,
+        "sample_digest": _digest(latency_evidence()),
         "profiler_digest": DIGEST,
     }
+
+
+def tensor_evidence():
+    return {
+        "shape": [1],
+        "reference": [1.0],
+        "amd": [1.00005],
+        "reference_result_digest": DIGEST,
+        "amd_result_digest": DIGEST,
+        "classifications": {
+            "reference": {"nan": 0, "positive_infinity": 0, "negative_infinity": 0},
+            "amd": {"nan": 0, "positive_infinity": 0, "negative_infinity": 0},
+        },
+    }
+
+
+def latency_evidence():
+    latencies = [0.01] * 10 + [0.02] * 10 + [0.03] * 10
+    return [
+        {"source_id": f"source{index % 4}", "frame_id": f"frame{index}", "latency_seconds": latency}
+        for index, latency in enumerate(latencies)
+    ]
 
 
 def baseline_run(run_id, backend, throughput=100):
@@ -99,7 +124,8 @@ def baseline_run(run_id, backend, throughput=100):
         "toolchain_digest": DIGEST,
         "workload_digest": DIGEST,
         "configuration_digest": DIGEST,
-        "input_digests": {"input": DIGEST, "test-fixture": DIGEST},
+        "configuration_bytes_digest": DIGEST,
+        "input_digests": {"input": DIGEST, "test-fixture": DIGEST, "container-image": DIGEST, "container-context": DIGEST, "container-base": DIGEST},
         "junit_digest": DIGEST,
         "output_digest": DIGEST,
         "performance": baseline_performance(throughput),
@@ -118,7 +144,7 @@ def catalog():
     categories = ["target", "gitlink", "release", "symbol", "factory", "api", "sample", "workflow", "url", "container"]
     result = {
         "generator": "deepstream-independent-inventory-v1",
-        "generator_digest": DIGEST,
+        "generator_digest": _inventory_generator_digest(),
         "evaluation_commit": COMMIT,
         "source_tree_digest": DIGEST,
         "records": [
@@ -145,6 +171,7 @@ def catalog():
             "component_id": "probe",
             "behavior_id": "probe/artifact",
             "workload_digest": DIGEST,
+            "semantic_configuration_digest": DIGEST,
             "source_ids": [f"source{index}" for index in range(4)],
             "nvidia_sanity_test_id": "source4-nvidia-sanity",
             "policy_id": "policy-probe",
@@ -157,6 +184,7 @@ def catalog():
                 "behavior_id": "probe/artifact",
                 "performance": {
                     "minimum_latency_samples": 30,
+                    "baseline_run_ids": {"amd": "baseline", "nvidia": "cuda-reference"},
                     "budget": {
                         "max_regression_ratio": 1.5,
                         "max_host_bytes": 100,
@@ -184,6 +212,7 @@ def catalog():
         {"id": name, "depends_on": [] if index == 0 else [pr_names[index - 1]]}
         for index, name in enumerate(pr_names)
     ]
+    next(record for record in result["prs"] if record["id"] == "9A")["depends_on"] = ["8", "9"]
     result["catalog_digest"] = _digest(result)
     return result
 
@@ -227,16 +256,17 @@ def ledger():
         "acceptance_run": {
             "id": "acceptance",
             "source_commit": COMMIT,
-            "command": "confined acceptance",
+            "command": "bash build/build.sh",
             "driver_options": ["--stage-only", "--skip-deps", "--skip-artifacts", "--package"],
             "repository_root": "/nonexistent",
+            "gitlink_roots": {},
             "ds_root": "/tmp/amd",
             "deps_root": "/tmp/deps",
             "empty_roots": True,
             "offline_cache_digest": DIGEST,
             "host_allowlist_digest": DIGEST,
             "failure_shims_digest": DIGEST,
-            "schedule_digest": DIGEST,
+            "schedule_digest": _digest(["probe"]),
             "package_closure_digest": DIGEST,
             "runtime_closure_digest": DIGEST,
             "network_disabled": True,
@@ -284,7 +314,7 @@ def ledger():
                 "digest": DIGEST,
                 **toolchain("nvidia"),
                 "artifacts": [
-                    {"path": "libprobe.so", "digest": DIGEST, "component_id": "probe", "file_type": "file"}
+                    {"path": "libprobe.so", "digest": DIGEST, "component_id": "probe", "file_type": "file", "backend_note": "nvidia", "backend_symbol": "ds_gpu_backend_nvidia"}
                 ],
                 "symlinks": [],
             },
@@ -302,6 +332,8 @@ def ledger():
                 "install_digest": DIGEST,
                 "artifact_digests": {},
                 "elf_dependencies": [],
+                "dependency_free_artifacts": [],
+                "dependency_free_evidence": {},
                 "log_digest": DIGEST,
                 "dependency_replacements": [],
             }
@@ -318,18 +350,24 @@ def ledger():
                 "asset_ids": [],
                 "external_asset_ids": [],
                 "external_asset_evidence": {},
+                "unused_asset_ids": [],
+                "unused_asset_evidence": {},
                 "artifacts": [],
                 "asset_payloads": [],
                 "package_metadata": [],
                 "payload_entries": [],
+                "symlinks": [],
                 "debian_dependencies": [],
                 **toolchain("amd"),
             }
         ],
         "components": [component()],
     }
-    data["acceptance_run"]["package_closure_digest"] = _digest(data["package_records"])
-    data["acceptance_run"]["runtime_closure_digest"] = _digest([record["elf_dependencies"] for record in data["build_records"]])
+    refresh_acceptance(data)
+    tensor = tensor_evidence()
+    data["numerical_samples"] = {_digest(tensor): tensor}
+    latency = latency_evidence()
+    data["performance_samples"] = {_digest(latency): latency}
     return data
 
 
@@ -362,16 +400,19 @@ def validation_run(kind="unit", outcome="passed"):
         "commit": COMMIT,
         "host": "test",
         "gpu": "gfx1200",
+        "acceptance_run_id": "acceptance",
+        "source_ids": [f"source{index}" for index in range(4)],
         "install_manifest_id": "amd-manifest",
         "manifest_digest": DIGEST,
         "package_digest": DIGEST,
         "configuration_digest": DIGEST,
+        "configuration_bytes_digest": DIGEST,
         "workload_digests": {"probe/artifact": DIGEST},
         "hardware_config_digest": DIGEST,
         "toolchain_digest": DIGEST,
         "rocm": "7.19",
         "artifact_digests": {"libprobe.so": DIGEST},
-        "input_digests": {"input": DIGEST, "test-fixture": DIGEST},
+        "input_digests": {"input": DIGEST, "test-fixture": DIGEST, "container-image": DIGEST, "container-context": DIGEST, "container-base": DIGEST},
         "result_digests": {"test": DIGEST},
         "test_results": [make_test_result(outcome)],
     }
@@ -437,7 +478,7 @@ def validation_run(kind="unit", outcome="passed"):
             "measured_seconds": 1,
             "warmup_frames": 1,
             "measured_frames": 30,
-            "sample_digest": DIGEST,
+            "sample_digest": _digest(latency_evidence()),
             "percentile_algorithm": "nearest-rank",
             "latency_start": "submit",
             "latency_end": "output",
@@ -460,15 +501,15 @@ def validation_run(kind="unit", outcome="passed"):
                 f"source{index}": {
                     "frames": 8 if index < 2 else 7,
                     "throughput": 8 if index < 2 else 7,
-                    "p50_seconds": 0.01,
-                    "p95_seconds": 0.02,
+                    "p50_seconds": 0.02,
+                    "p95_seconds": 0.03,
                     "p99_seconds": 0.03,
                 }
                 for index in range(4)
             },
             "results": {
-                "p50_seconds": 0.01,
-                "p95_seconds": 0.02,
+                "p50_seconds": 0.02,
+                "p95_seconds": 0.03,
                 "p99_seconds": 0.03,
                 "throughput": 30,
                 "latency_sample_count": 30,
@@ -487,6 +528,7 @@ def validation_run(kind="unit", outcome="passed"):
                     "retained_device_bytes": 100,
                 }
             ],
+            "expected_memory_consumers": [{"process_id": "process0", "device_id": "device0"}],
             "budget": {
                 "max_regression_ratio": 1.5,
                 "max_host_bytes": 100,
@@ -499,6 +541,47 @@ def validation_run(kind="unit", outcome="passed"):
 
 
 def refresh_acceptance(data):
+    platforms = {platform["backend"]: platform for platform in data["evaluation_platforms"]}
+    for platform in platforms.values():
+        platform["hardware_config_digest"] = _digest(
+            {key: platform[key] for key in ("architecture", "gpu", "os", "driver")}
+        )
+    manifests = {manifest["backend"]: manifest for manifest in data["install_manifests"]}
+    for backend, manifest in manifests.items():
+        platform = platforms[backend]
+        manifest["hardware_config_digest"] = platform["hardware_config_digest"]
+        manifest["toolchain_digest"] = _digest(manifest["toolchain"])
+        platform["toolchain_digest"] = manifest["toolchain_digest"]
+        manifest["digest"] = _digest({key: value for key, value in manifest.items() if key != "digest"})
+    for record in data["build_records"]:
+        record["install_digest"] = manifests[record["backend"]]["digest"]
+    for package in data["package_records"]:
+        manifest = next(item for item in data["install_manifests"] if item["id"] == package["install_manifest_id"])
+        package["manifest_digest"] = manifest["digest"]
+        package["package_digest"] = _digest(
+            {key: value for key, value in package.items() if key != "package_digest"}
+        )
+    for reference in data["baseline_runs"]:
+        platform = platforms[reference["backend"]]
+        reference["hardware_config_digest"] = platform["hardware_config_digest"]
+        reference["toolchain_digest"] = platform["toolchain_digest"]
+        refresh_baseline(reference)
+    for component in data["components"]:
+        if component["node_type"] != "leaf":
+            continue
+        for run in component["validation_runs"]:
+            manifest = next(item for item in data["install_manifests"] if item["id"] == run["install_manifest_id"])
+            package = next(item for item in data["package_records"] if item["backend"] == run["backend"])
+            run["manifest_digest"] = manifest["digest"]
+            run["package_digest"] = package["package_digest"]
+            run["hardware_config_digest"] = manifest["hardware_config_digest"]
+            run["toolchain_digest"] = manifest["toolchain_digest"]
+            if run["kind"] == "performance":
+                baseline = run["performance"]["baseline"]
+                reference = next(item for item in data["baseline_runs"] if item["run_id"] == baseline["run_id"])
+                baseline["hardware_config_digest"] = reference["hardware_config_digest"]
+                baseline["toolchain_digest"] = reference["toolchain_digest"]
+                baseline["digest"] = reference["performance_digest"]
     data["acceptance_run"]["package_closure_digest"] = _digest(data["package_records"])
     data["acceptance_run"]["runtime_closure_digest"] = _digest(
         [record["elf_dependencies"] for record in data["build_records"]]
@@ -509,12 +592,14 @@ def mark_passing(data, kind="unit", outcome="passed"):
     amd_manifest = next(manifest for manifest in data["install_manifests"] if manifest["backend"] == "amd")
     if not amd_manifest["artifacts"]:
         amd_manifest["artifacts"].append(
-            {"path": "libprobe.so", "digest": DIGEST, "component_id": "probe", "file_type": "file"}
+            {"path": "libprobe.so", "digest": DIGEST, "component_id": "probe", "file_type": "file", "backend_note": "amd", "backend_symbol": "ds_gpu_backend_amd"}
         )
     package = data["package_records"][0]
     package["artifacts"] = [{"path": "libprobe.so", "digest": DIGEST, "component_id": "probe"}]
     package["payload_entries"] = [{"path": "libprobe.so", "digest": DIGEST}]
     data["build_records"][0]["artifact_digests"] = {"libprobe.so": DIGEST}
+    data["build_records"][0]["dependency_free_artifacts"] = ["libprobe.so"]
+    data["build_records"][0]["dependency_free_evidence"] = {"libprobe.so": DIGEST}
     node = data["components"][0]
     node["source_targets"] = ["probe.c"]
     node["implementation_status"] = "implemented"
@@ -633,6 +718,7 @@ def test_failed_stress_observation_is_valid():
     data = ledger()
     set_stress_required(data)
     data["components"][0]["validation_runs"] = [validation_run("stress", "failed")]
+    refresh_acceptance(data)
     validate_ledger(data)
 
 
@@ -676,6 +762,7 @@ def test_nested_group_and_group_dependency():
     dependent = component()
     dependent["id"] = "dependent"
     dependent["depends_on"] = ["group"]
+    dependent["installed_artifacts"] = {"amd": [], "nvidia": []}
     dependent["reviewed_addition"] = {"reviewer": "test", "rationale": "new"}
     add_component_catalog(data, dependent)
     data["components"].append(dependent)
@@ -832,6 +919,16 @@ def _refresh_repository_metadata(data):
     data["baseline_catalog"]["source_tree_digest"] = _source_tree_digest(entries)
     for record in data["build_records"]:
         record["source_digest"] = data["baseline_catalog"]["source_tree_digest"]
+    if data["container_records"]:
+        image_digest = data["container_records"][0]["image_digest"]
+        for reference in data["baseline_runs"]:
+            reference["input_digests"]["container-image"] = image_digest
+            reference["input_digests"]["container-context"] = image_digest
+        for component in data["components"]:
+            if component["node_type"] == "leaf":
+                for run in component["validation_runs"]:
+                    run["input_digests"]["container-image"] = image_digest
+                    run["input_digests"]["container-context"] = image_digest
     for reference in data["baseline_runs"]:
         refresh_baseline(reference)
     refresh_acceptance(data)
@@ -839,36 +936,33 @@ def _refresh_repository_metadata(data):
 
 
 def _new_repository(data):
-    temporary = tempfile.TemporaryDirectory(
-        prefix="parity-mini-",
-        dir="/home/colivier/src/DeepStream-amd-worktrees/reviews",
-    )
+    temporary = tempfile.TemporaryDirectory(prefix="parity-mini-")
     REPOSITORY_TEMPS.append(temporary)
     root = Path(temporary.name)
     _test_git(root, "init", "-q")
     _test_git(root, "config", "user.name", "Parity Test")
     _test_git(root, "config", "user.email", "parity@example.invalid")
-    (root / "include").mkdir()
+    for directory in ("includes", "example_prompts", "src/apps/probe", "build", "src"):
+        (root / directory).mkdir(parents=True, exist_ok=True)
     (root / "probe.c").write_text("int probe(void) { return 0; }\n")
-    (root / "include/probe.h").write_text("int probe(void);\n")
-    _test_git(root, "add", "probe.c", "include/probe.h")
+    (root / "includes/probe.h").write_text("int probe(void);\n")
+    (root / "Dockerfile").write_text("FROM scratch\n")
+    (root / "example_prompts/probe.md").write_text("probe workflow\n")
+    (root / "src/apps/probe/Makefile").write_text("all:\n\ttrue\n")
+    (root / "src/factory.c").write_text("GST_ELEMENT_REGISTER(probe);\n")
+    (root / "build/models.txt").write_text("https://example.invalid/probe.deb\n")
+    _test_git(root, "add", ".")
     _test_git(root, "commit", "-q", "-m", "base")
     gitlink_commit = _test_git(root, "rev-parse", "HEAD")
+    for record in data["baseline_catalog"]["prs"]:
+        record["integration_commit"] = gitlink_commit
     _test_git(root, "update-index", "--add", "--cacheinfo", f"160000,{gitlink_commit},vendor/probe")
-    records = []
-    for path in ("probe.c", "include/probe.h"):
-        digest = "sha256:" + hashlib.sha256((root / path).read_bytes()).hexdigest()
-        records.append({"id": f"target/{path}", "category": "target", "origin": f"git:{path}", "digest": digest})
-    records.append({
-        "id": "gitlink/vendor/probe",
-        "category": "gitlink",
-        "origin": "git:vendor/probe",
-        "digest": _digest({"object": gitlink_commit, "path": "vendor/probe"}),
-    })
-    records.extend(
-        record for record in data["baseline_catalog"]["records"]
-        if record["category"] not in {"target", "gitlink"}
-    )
+    data["acceptance_run"]["repository_root"] = str(root)
+    data["acceptance_run"]["gitlink_roots"] = {"vendor/probe": str(root)}
+    _write_catalog_template(data, root)
+    _test_git(root, "add", CATALOG_RELPATH)
+    _test_git(root, "commit", "-q", "-m", "catalog scaffold")
+    records = _source_inventory(root, _test_git(root, "rev-parse", "HEAD"), data["acceptance_run"]["gitlink_roots"])
     data["baseline_catalog"]["records"] = records
     data["baseline_items"] = [
         {
@@ -883,11 +977,21 @@ def _new_repository(data):
         }
         for record in records
     ]
+    data["container_records"] = [
+        {
+            "image_id": record["id"],
+            "context_digest": record["digest"],
+            "base_image_digest": DIGEST,
+            "image_digest": record["digest"],
+            "validation_run_id": "amd-end-to-end",
+            "backend": "amd",
+        }
+        for record in records if record["category"] == "container"
+    ]
     _write_catalog_template(data, root)
     _test_git(root, "add", CATALOG_RELPATH)
     _test_git(root, "commit", "-q", "-m", "parity fixture")
     (root / "vendor/probe").mkdir(parents=True, exist_ok=True)
-    data["acceptance_run"]["repository_root"] = str(root)
     _refresh_repository_metadata(data)
 
 
@@ -966,7 +1070,10 @@ def make_oracle(threshold):
     policy = numerical_policy("tensor", "elementwise-error", "FP32")
     threshold = copy.deepcopy(threshold)
     if "atol" in threshold or "rtol" in threshold:
-        threshold["max_normalized_error"] = 1
+        merged = copy.deepcopy(policy["threshold"])
+        merged.update(threshold)
+        threshold = merged
+    sample = tensor_evidence()
     oracle = {
         "metric": "elementwise-error",
         "scope": "per-element",
@@ -984,9 +1091,9 @@ def make_oracle(threshold):
         "measured": {
             "validation_run_id": "amd-unit",
             "test_id": "test",
-            "value": 0.5,
+            "value": normalized_tensor_error(sample, threshold["atol"], threshold["rtol"]) if "atol" in threshold or "rtol" in threshold else 0.5,
             "sample_count": 1,
-            "raw_digest": DIGEST,
+            "raw_digest": _digest(sample),
             "result_digest": DIGEST,
         },
         "nan_inf_policy": "error",
@@ -1088,6 +1195,7 @@ def test_required_kind_cannot_use_other_backend_without_full_parity():
     data["baseline_catalog"]["behaviors"][0]["required_run_kinds"] = ["unit", "integration"]
     refresh_catalog(data)
     node["validation_runs"].append(validation_run("integration"))
+    refresh_acceptance(data)
     with pytest.raises(ParityError, match="missing nvidia integration evidence"):
         validate_ledger(data)
 
@@ -1096,6 +1204,7 @@ def test_failed_current_evidence_blocks_even_when_kind_is_not_required():
     data = ledger()
     mark_passing(data)
     data["components"][0]["validation_runs"].append(validation_run("integration", "failed"))
+    refresh_acceptance(data)
     with pytest.raises(ParityError, match="failed current evidence"):
         validate_ledger(data)
 
@@ -1155,7 +1264,7 @@ def test_negative_numerical_error_is_rejected():
     set_numerical_profile(data, "tensor")
     item["oracles"] = [make_oracle({"atol": 0.01})]
     item["oracles"][0]["measured"]["value"] = -1
-    with pytest.raises(ParityError, match="negative error measurement"):
+    with pytest.raises(ParityError, match="tensor comparator mismatch"):
         validate_ledger(data)
 
 
@@ -1202,7 +1311,7 @@ def test_manifest_artifact_owner_is_enforced():
     add_component_catalog(data, other)
     data["components"].append(other)
     data["install_manifests"][0]["artifacts"][0]["component_id"] = "other"
-    with pytest.raises(ParityError, match="build output mismatch"):
+    with pytest.raises(ParityError, match="duplicate artifact owner"):
         validate_ledger(data)
 
 
@@ -1314,7 +1423,7 @@ def test_performance_toolchain_must_match_baseline():
     data = ledger()
     set_performance_required(data)
     mark_passing(data, "performance")
-    data["components"][0]["validation_runs"][0]["toolchain_digest"] = "sha256:" + "1" * 64
+    data["components"][0]["validation_runs"][0]["performance"]["baseline"]["toolchain_digest"] = "sha256:" + "1" * 64
     with pytest.raises(ParityError, match="performance toolchain mismatch"):
         validate_ledger(data)
 
@@ -1467,6 +1576,9 @@ def rename_backend_artifact(data, backend, old_path, new_path):
     for record in data["build_records"]:
         if record["backend"] == backend and old_path in record["artifact_digests"]:
             record["artifact_digests"][new_path] = record["artifact_digests"].pop(old_path)
+        if record["backend"] == backend and old_path in record["dependency_free_artifacts"]:
+            record["dependency_free_artifacts"] = [new_path if path == old_path else path for path in record["dependency_free_artifacts"]]
+            record["dependency_free_evidence"][new_path] = record["dependency_free_evidence"].pop(old_path)
     for package in data["package_records"]:
         if package["backend"] != backend:
             continue
@@ -1537,7 +1649,7 @@ def test_repository_inventory_cannot_omit_component():
     removed = data["baseline_catalog"]["records"].pop(0)
     data["baseline_items"] = [item for item in data["baseline_items"] if item["inventory_id"] != removed["id"]]
     refresh_catalog(data)
-    with pytest.raises(ParityError, match="repository target coverage mismatch"):
+    with pytest.raises(ParityError, match="independent source inventory mismatch"):
         validate_ledger(data, full_parity=True)
 
 
@@ -1889,4 +2001,227 @@ def test_later_pr_dependency_is_rejected():
     data["components"].append(other)
     data["components"][0]["depends_on"] = ["other"]
     with pytest.raises(ParityError, match="later-PR dependency"):
+        validate_ledger(data)
+
+
+def test_tensor_declared_scalar_must_match_raw_values():
+    data = ledger()
+    mark_passing(data)
+    set_numerical_profile(data, "tensor")
+    item = data["components"][0]["behaviors"][0]
+    item["oracles"] = [make_oracle(numerical_policy("tensor", "elementwise-error", "FP32")["threshold"])]
+    item["oracles"][0]["measured"]["value"] = 0
+    with pytest.raises(ParityError, match="tensor comparator mismatch"):
+        validate_ledger(data)
+
+
+def test_tensor_nonfinite_classification_is_enforced():
+    data = ledger()
+    mark_passing(data)
+    set_numerical_profile(data, "tensor")
+    sample = tensor_evidence()
+    sample["amd"] = ["NaN"]
+    sample["classifications"]["amd"]["nan"] = 1
+    data["numerical_samples"][_digest(sample)] = sample
+    item = data["components"][0]["behaviors"][0]
+    item["oracles"] = [make_oracle(numerical_policy("tensor", "elementwise-error", "FP32")["threshold"])]
+    item["oracles"][0]["measured"]["raw_digest"] = _digest(sample)
+    with pytest.raises(ParityError, match="nonfinite tensor evidence"):
+        validate_ledger(data)
+
+
+def test_numerical_tightening_needs_no_relaxation():
+    data = ledger()
+    mark_passing(data)
+    set_numerical_profile(data, "tensor")
+    sample = tensor_evidence()
+    sample["amd"] = [1.00001]
+    data["numerical_samples"][_digest(sample)] = sample
+    item = data["components"][0]["behaviors"][0]
+    oracle = make_oracle(numerical_policy("tensor", "elementwise-error", "FP32")["threshold"])
+    oracle["threshold"]["max_normalized_error"] = 0.25
+    oracle["measured"]["raw_digest"] = _digest(sample)
+    oracle["measured"]["value"] = normalized_tensor_error(sample, oracle["threshold"]["atol"], oracle["threshold"]["rtol"])
+    item["oracles"] = [oracle]
+    validate_ledger(data)
+
+
+def test_latency_percentiles_are_recomputed():
+    data = ledger()
+    set_performance_required(data)
+    mark_passing(data, "performance")
+    data["components"][0]["validation_runs"][0]["performance"]["results"]["p50_seconds"] = 0.01
+    with pytest.raises(ParityError, match="aggregate percentile mismatch"):
+        validate_ledger(data)
+
+
+def test_memory_consumers_cannot_be_omitted():
+    data = ledger()
+    make_full_acceptance(data)
+    perf = next(run for run in data["components"][0]["validation_runs"] if run["kind"] == "performance")["performance"]
+    perf["expected_memory_consumers"].append({"process_id": "worker", "device_id": "device0"})
+    with pytest.raises(ParityError, match="memory consumer coverage mismatch"):
+        validate_ledger(data)
+
+
+def test_restart_delta_cannot_hide_in_final_surge():
+    data = ledger()
+    set_stress_required(data)
+    mark_passing(data, "stress")
+    stress = data["components"][0]["validation_runs"][0]["stress"]
+    for index in range(1, 100):
+        stress["checkpoints"][index]["source_progress"]["source0"] = index
+        stress["cycle_records"][index - 1]["cumulative_progress"]["source0"] = index
+        stress["restart_records"][index - 1]["cumulative_progress"]["source0"] = index
+    with pytest.raises(ParityError, match="(cycle|restart) delta mismatch"):
+        validate_ledger(data)
+
+
+def test_canonical_nvidia_workload_is_checked():
+    data = ledger()
+    make_full_acceptance(data)
+    run = next(run for run in data["components"][0]["validation_runs"] if run["run_id"] == "nvidia-end-to-end")
+    run["workload_digests"]["probe/artifact"] = "sha256:" + "1" * 64
+    with pytest.raises(ParityError, match="canonical NVIDIA workload mismatch"):
+        validate_ledger(data, full_parity=True)
+
+
+def test_container_cannot_use_unrelated_unit_run():
+    data = ledger()
+    make_full_acceptance(data)
+    data["container_records"][0]["validation_run_id"] = "amd-unit"
+    with pytest.raises(ParityError, match="container execution evidence missing"):
+        validate_ledger(data, full_parity=True)
+
+
+def test_safe_internal_symlink_is_accepted():
+    data = ledger()
+    mark_passing(data)
+    link = {"path": "alias/libprobe.so", "target": "../libprobe.so"}
+    data["install_manifests"][0]["symlinks"] = [link]
+    data["package_records"][0]["symlinks"] = [link]
+    refresh_acceptance(data)
+    validate_ledger(data)
+
+
+def test_dangling_symlink_is_rejected():
+    data = ledger()
+    mark_passing(data)
+    link = {"path": "alias/missing.so", "target": "../missing.so"}
+    data["install_manifests"][0]["symlinks"] = [link]
+    data["package_records"][0]["symlinks"] = [link]
+    with pytest.raises(ParityError, match="dangling symlink"):
+        validate_ledger(data)
+
+
+def test_stale_baseline_is_rejected():
+    data = ledger()
+    mark_passing(data)
+    data["baseline_runs"][0]["source_commit"] = "2" * 40
+    refresh_baseline(data["baseline_runs"][0])
+    with pytest.raises(ParityError, match="stale baseline"):
+        validate_ledger(data)
+
+
+def test_unapproved_performance_baseline_is_rejected():
+    data = ledger()
+    set_performance_required(data)
+    mark_passing(data, "performance")
+    data["components"][0]["validation_runs"][0]["performance"]["baseline"]["run_id"] = "cuda-reference"
+    with pytest.raises(ParityError, match="unapproved performance baseline"):
+        validate_ledger(data)
+
+
+def test_runtime_backend_qualifier_is_honored():
+    data = ledger()
+    mark_passing(data)
+    other = add_header_leaf(data, "other")
+    other["required_backends"] = ["amd"]
+    other["validation_runs"] = [run for run in other["validation_runs"] if run["backend"] == "amd"]
+    data["components"][0]["depends_on"] = ["other"]
+    data["components"][0]["dependency_kinds"] = {"other": {"kind": "runtime", "backend": "amd"}}
+    validate_ledger(data)
+
+
+def test_pr9a_requires_both_prerequisites():
+    data = ledger()
+    record = next(record for record in data["baseline_catalog"]["prs"] if record["id"] == "9A")
+    record["depends_on"] = ["9"]
+    refresh_catalog(data)
+    with pytest.raises(ParityError, match="PR9A lacks"):
+        validate_ledger(data)
+
+
+def test_shared_object_requires_elf_audit():
+    data = ledger()
+    mark_passing(data)
+    record = data["build_records"][0]
+    record["dependency_free_artifacts"] = []
+    record["dependency_free_evidence"] = {}
+    with pytest.raises(ParityError, match="missing ELF dependency audit"):
+        validate_ledger(data)
+
+
+def test_catalog_must_be_tracked_in_evaluation_commit():
+    data = ledger()
+    make_full_acceptance(data)
+    root = Path(data["acceptance_run"]["repository_root"])
+    _test_git(root, "rm", "--cached", CATALOG_RELPATH)
+    _test_git(root, "commit", "-q", "-m", "remove catalog")
+    (root / CATALOG_RELPATH).unlink()
+    _refresh_repository_metadata(data)
+    with pytest.raises(ParityError, match="catalog is not tracked"):
+        validate_ledger(data, full_parity=True)
+
+
+def test_non_git_inventory_cannot_omit_symbol():
+    data = ledger()
+    make_full_acceptance(data)
+    index = next(index for index, record in enumerate(data["baseline_catalog"]["records"]) if record["category"] == "symbol")
+    removed = data["baseline_catalog"]["records"].pop(index)
+    data["baseline_items"] = [item for item in data["baseline_items"] if item["inventory_id"] != removed["id"]]
+    refresh_catalog(data)
+    with pytest.raises(ParityError, match="independent source inventory mismatch"):
+        validate_ledger(data, full_parity=True)
+
+
+def test_external_dependency_cannot_substitute_asset_bytes():
+    data = ledger()
+    node = data["components"][0]
+    node["assets"] = [
+        {
+            "id": "asset",
+            "uri": "test",
+            "revision": "v1.0",
+            "digest": DIGEST,
+            "license": "MIT",
+            "license_evidence": DIGEST,
+            "amd_use": {"allowed": True, "grant_evidence": DIGEST, "reviewer": "test"},
+            "redistribution": {"allowed": True, "grant_evidence": DIGEST, "reviewer": "test"},
+        }
+    ]
+    data["package_records"][0]["external_asset_ids"] = ["asset"]
+    data["package_records"][0]["external_asset_evidence"] = {"asset": {"reason": "external", "reviewer": "test"}}
+    mark_passing(data)
+    record = data["build_records"][0]
+    record["elf_dependencies"] = [
+        {"artifact_path": "libprobe.so", "needed": "libfoo.so", "resolved_path": "libfoo.so", "relationship": "direct"}
+    ]
+    replacement_digest = "sha256:" + "1" * 64
+    record["dependency_replacements"] = [
+        {
+            "from": "libfoo.so",
+            "to": "libfoo.so",
+            "disposition": "external-runtime",
+            "version": "1",
+            "revision": "v1.0",
+            "asset_id": "asset",
+            "digest": replacement_digest,
+            "destination": "external/libfoo.so",
+            "external_evidence": {"digest": replacement_digest, "location": "external", "license": "MIT"},
+            "license": "MIT",
+            "consumer": "probe",
+        }
+    ]
+    with pytest.raises(ParityError, match="external asset digest mismatch"):
         validate_ledger(data)

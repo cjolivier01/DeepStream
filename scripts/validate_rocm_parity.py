@@ -6,6 +6,8 @@ import argparse
 import hashlib
 import json
 import math
+import posixpath
+import re
 import subprocess
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
@@ -20,7 +22,12 @@ INVENTORY_CATEGORIES = {"target", "gitlink", "release", "symbol", "factory", "ap
 PR_ORDER = {name: index for index, name in enumerate(("0", "0A", "1", "2A", "2B", "2C", "2D", "3", "4", "5", "6", "7", "8", "9", "9A", "10", "11", "12", "13"))}
 RESOURCE_METRICS = ("host_bytes", "device_bytes", "live_pools", "mappings")
 MUTABLE_REVISIONS = {"main", "master", "latest", "head", "develop", "none", "unknown", "n/a"}
-AMD_FORBIDDEN_LIBRARIES = ("libcuda.so", "libcudart", "libnvinfer", "libnvonnxparser", "libnvparsers", "libnvidia-", "libtorch_cuda")
+AMD_FORBIDDEN_LIBRARIES = (
+    "libcuda.so", "libcudart", "libcublas", "libcufft", "libcudnn", "libnpp",
+    "libnvinfer", "libnvonnxparser", "libnvparsers", "libnvvpi", "libnvml",
+    "libnvidia-", "libtorch_cuda", "libcuvid", "libnvjpeg", "libnvencode",
+    "libnvdec", "libnvrtc", "opt/nvidia", "/nvidia/",
+)
 
 
 class ParityError(ValueError):
@@ -39,6 +46,10 @@ def _fail(condition: bool, message: str) -> None:
 def _digest(value: Any) -> str:
     encoded = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
+def _hardware_digest(platform: dict[str, Any]) -> str:
+    return _digest({key: platform[key] for key in ("architecture", "gpu", "os", "driver")})
 
 
 def _components(nodes: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
@@ -64,6 +75,14 @@ def _relative_path(path: str, label: str) -> None:
     _fail(not parsed.is_absolute() and path == parsed.as_posix(), f"noncanonical path for {label}")
     _fail(all(part not in {"", ".", ".."} for part in parsed.parts), f"escaping path for {label}")
     _fail("\\" not in path, f"nonportable path for {label}")
+
+
+def _resolve_symlink(path: str, target: str) -> str:
+    _relative_path(path, "symlink")
+    _fail(not PurePosixPath(target).is_absolute(), f"absolute symlink target for {path}")
+    resolved = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
+    _fail(resolved not in {"", ".", ".."} and not resolved.startswith("../"), f"escaping symlink target for {path}")
+    return resolved
 
 
 def _check_finite(value: Any, path: str = "ledger") -> None:
@@ -94,6 +113,12 @@ def _all_validation_runs(component: dict[str, Any]) -> list[dict[str, Any]]:
     if component["node_type"] == "leaf":
         return component["validation_runs"]
     return [run for child in component["children"] for run in _all_validation_runs(child)]
+
+
+def _behavior_ids(component: dict[str, Any]) -> set[str]:
+    if component["node_type"] == "leaf":
+        return {behavior["id"] for behavior in component["behaviors"]}
+    return set().union(*(_behavior_ids(child) for child in component["children"]))
 
 
 def _passing_test_ids(
@@ -136,6 +161,19 @@ def _dependency_graph(index: dict[str, dict[str, Any]], prs: dict[str, Any]) -> 
 
     for component_id in index:
         visit(component_id)
+
+
+def _canonical_schedule(index: dict[str, dict[str, Any]], prs: dict[str, Any]) -> list[str]:
+    remaining = set(index)
+    schedule = []
+    while remaining:
+        candidates = [component_id for component_id in remaining if all(dependency not in remaining for dependency in index[component_id]["depends_on"])]
+        _fail(bool(candidates), "component schedule is not acyclic")
+        candidates.sort(key=lambda component_id: (prs[index[component_id]["owner_pr"]]["order"], component_id))
+        selected = candidates[0]
+        schedule.append(selected)
+        remaining.remove(selected)
+    return schedule
 
 
 def _check_catalog(data: dict[str, Any], index: dict[str, dict[str, Any]]) -> tuple[dict[str, set[str]], dict[tuple[str, str], Any]]:
@@ -195,6 +233,8 @@ def _check_catalog(data: dict[str, Any], index: dict[str, dict[str, Any]]) -> tu
     for record in catalog["prs"]:
         _fail(record["id"] in PR_ORDER, f"unknown catalog PR {record['id']}")
         prs[record["id"]] = {"order": PR_ORDER[record["id"]], "depends_on": record["depends_on"]}
+    _fail(set(prs) == set(PR_ORDER), "incomplete normative PR inventory")
+    _fail({"8", "9"}.issubset(prs["9A"]["depends_on"]), "PR9A lacks its PR8/PR9 prerequisites")
     for pr_id, record in prs.items():
         for dependency in record["depends_on"]:
             _fail(dependency in prs and prs[dependency]["order"] < record["order"], f"invalid PR dependency {pr_id}->{dependency}")
@@ -207,11 +247,15 @@ def _check_baseline_runs(data: dict[str, Any], platforms: dict[str, Any]) -> dic
     _unique([run["run_id"] for run in runs], "baseline run IDs")
     result = {}
     for run in runs:
+        _fail(run["source_commit"] == data["evaluation_commit"], f"stale baseline {run['run_id']}")
         _fail(run["expected"] == run["passed"] + run["failed"] + run["unverified"], f"baseline count mismatch for {run['run_id']}")
         _fail(run["outcome"] == "passed" and run["failed"] == 0 and run["unverified"] == 0, f"unpassed baseline {run['run_id']}")
         _fail(run["record_digest"] == _digest({key: value for key, value in run.items() if key != "record_digest"}), f"baseline record digest mismatch for {run['run_id']}")
         _fail(run["performance_digest"] == _digest(run["performance"]), f"baseline performance digest mismatch for {run['run_id']}")
         _fail(run["platform_id"] in platforms and platforms[run["platform_id"]]["backend"] == run["backend"], f"baseline platform mismatch for {run['run_id']}")
+        platform = platforms[run["platform_id"]]
+        _fail(platform["hardware_config_digest"] == run["hardware_config_digest"] == _hardware_digest(platform), f"baseline hardware identity mismatch for {run['run_id']}")
+        _fail(platform["toolchain_digest"] == run["toolchain_digest"], f"baseline toolchain identity mismatch for {run['run_id']}")
         perf = run["performance"]
         _fail(math.isclose(perf["throughput"], perf["measured_frames"] / perf["measured_seconds"], rel_tol=1e-6), f"baseline throughput mismatch for {run['run_id']}")
         result[run["run_id"]] = run
@@ -288,6 +332,53 @@ def numerical_policy(profile: str, metric: str, datatype: str, behavior: dict[st
     return {"name": f"deepstream-rocm-{profile}-{metric}", "version": "1", "digest": _digest(identity), "threshold": threshold, **common}
 
 
+def _tensor_number(value: Any) -> tuple[float | None, str | None]:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value), None
+    if value in {"NaN", "Infinity", "-Infinity"}:
+        return None, value
+    raise ParityError(f"invalid tensor scalar {value!r}")
+
+
+def _classify_tensor(values: list[Any]) -> dict[str, int]:
+    counts = {"nan": 0, "positive_infinity": 0, "negative_infinity": 0}
+    for value in values:
+        _, classification = _tensor_number(value)
+        if classification == "NaN":
+            counts["nan"] += 1
+        elif classification == "Infinity":
+            counts["positive_infinity"] += 1
+        elif classification == "-Infinity":
+            counts["negative_infinity"] += 1
+    return counts
+
+
+def normalized_tensor_error(sample: dict[str, Any], atol: float, rtol: float) -> float:
+    reference, amd = sample["reference"], sample["amd"]
+    _fail(len(reference) == len(amd), "tensor shape/value count mismatch")
+    _fail(math.prod(sample["shape"]) == len(reference), "tensor shape extent mismatch")
+    maximum = 0.0
+    for reference_value, amd_value in zip(reference, amd):
+        reference_number, _ = _tensor_number(reference_value)
+        amd_number, _ = _tensor_number(amd_value)
+        if reference_number is None or amd_number is None:
+            continue
+        denominator = atol + rtol * abs(reference_number)
+        difference = abs(amd_number - reference_number)
+        if denominator == 0:
+            _fail(difference == 0, "zero-tolerance tensor mismatch")
+            ratio = 0.0
+        else:
+            ratio = difference / denominator
+        maximum = max(maximum, ratio)
+    return maximum
+
+
+def _nearest_rank(samples: list[float], percentile: float) -> float:
+    ordered = sorted(samples)
+    return ordered[max(0, math.ceil(percentile * len(ordered)) - 1)]
+
+
 def _required_oracles(behavior: dict[str, Any], catalog_record: dict[str, Any]) -> set[tuple[str, str]]:
     profile = behavior["numerical_profile"]
     if profile in {"codec", "audio", "other"}:
@@ -308,7 +399,14 @@ def _required_oracles(behavior: dict[str, Any], catalog_record: dict[str, Any]) 
     return {(metric, scope) for metric in metrics for scope in ["overall", *[f"class:{name}" for name in classes]]}
 
 
-def _check_numerical(component: dict[str, Any], behavior: dict[str, Any], catalog_record: dict[str, Any], baseline_runs: dict[str, Any], current_runs: dict[str, Any]) -> None:
+def _requires_relaxation(policy: dict[str, float], actual: dict[str, float]) -> bool:
+    for key in ("atol", "rtol", "max_error", "max_normalized_error", "max_value"):
+        if key in policy and actual[key] > policy[key]:
+            return True
+    return "min_value" in policy and actual["min_value"] < policy["min_value"]
+
+
+def _check_numerical(component: dict[str, Any], behavior: dict[str, Any], catalog_record: dict[str, Any], baseline_runs: dict[str, Any], current_runs: dict[str, Any], numerical_samples: dict[str, Any]) -> None:
     oracles = behavior.get("oracles", [])
     actual = [(oracle["metric"], oracle["scope"]) for oracle in oracles]
     _fail(len(actual) == len(set(actual)), f"duplicate numerical oracle for {behavior['id']}")
@@ -341,11 +439,25 @@ def _check_numerical(component: dict[str, Any], behavior: dict[str, Any], catalo
         _fail(run["configuration_digest"] == reference["configuration_digest"], f"numerical configuration mismatch for {behavior['id']}")
         _fail(run["input_digests"] == reference["input_digests"], f"numerical input mismatch for {behavior['id']}")
         threshold = oracle["threshold"]
-        if threshold != oracle["policy_threshold"]:
+        _fail(set(threshold) == set(oracle["policy_threshold"]), f"threshold key-set mismatch for {behavior['id']}")
+        _fail(any(key in threshold for key in ("max_error", "max_normalized_error", "min_value", "max_value")), f"unenforced numerical threshold for {behavior['id']}")
+        if _requires_relaxation(oracle["policy_threshold"], threshold):
             approval = oracle.get("relaxation_approval", {})
             _fail(len(set(approval.get("reviewers", []))) == 2 and bool(approval.get("distributional_evidence")), f"unapproved numerical relaxation for {behavior['id']}")
         _fail(measured["sample_count"] == oracle["sample_count"] and oracle["sample_count"] >= policy["minimum_samples"], f"oracle sample count mismatch for {behavior['id']}")
         value = measured["value"]
+        if profile == "tensor":
+            sample = numerical_samples.get(measured["raw_digest"])
+            _fail(sample is not None and _digest(sample) == measured["raw_digest"], f"unresolved tensor evidence for {behavior['id']}")
+            _fail(sample["reference_result_digest"] == oracle["reference_digest"], f"tensor reference binding mismatch for {behavior['id']}")
+            _fail(sample["amd_result_digest"] == measured["result_digest"], f"tensor result binding mismatch for {behavior['id']}")
+            classifications = {"reference": _classify_tensor(sample["reference"]), "amd": _classify_tensor(sample["amd"])}
+            _fail(sample["classifications"] == classifications, f"tensor nonfinite classification mismatch for {behavior['id']}")
+            nonfinite = sum(classifications["reference"].values()) + sum(classifications["amd"].values())
+            _fail(oracle["nan_inf_policy"] != "error" or nonfinite == 0, f"nonfinite tensor evidence for {behavior['id']}")
+            _fail(len(sample["reference"]) == oracle["sample_count"], f"tensor sample count mismatch for {behavior['id']}")
+            expected = normalized_tensor_error(sample, threshold["atol"], threshold["rtol"])
+            _fail(math.isclose(value, expected, rel_tol=1e-9, abs_tol=1e-12), f"tensor comparator mismatch for {behavior['id']}")
         if oracle["metric"] == "ID-switches-relative-increase":
             counts = oracle.get("tracker_counts")
             _fail(counts is not None, f"missing tracker switch counts for {behavior['id']}")
@@ -355,7 +467,7 @@ def _check_numerical(component: dict[str, Any], behavior: dict[str, Any], catalo
             _fail(math.isclose(value, expected, rel_tol=1e-9, abs_tol=1e-12), f"tracker switch arithmetic mismatch for {behavior['id']}")
             _fail(expected <= threshold["max_error"], f"tracker switch regression for {behavior['id']}")
             continue
-        if any(key in threshold for key in ("max_error", "max_value", "max_normalized_error")):
+        if any(key in threshold for key in ("max_error", "max_normalized_error")):
             _fail(value >= 0, f"negative error measurement for {behavior['id']}")
         if "max_error" in threshold:
             _fail(value <= threshold["max_error"], f"numerical threshold missed for {behavior['id']}")
@@ -373,7 +485,7 @@ def _workload_policy(policies: list[dict[str, Any]], component_id: str, behavior
     return matches[0]
 
 
-def _check_performance(component: dict[str, Any], behavior: dict[str, Any], run: dict[str, Any], baseline_runs: dict[str, Any], policies: list[dict[str, Any]]) -> None:
+def _check_performance(component: dict[str, Any], behavior: dict[str, Any], run: dict[str, Any], baseline_runs: dict[str, Any], policies: list[dict[str, Any]], performance_samples: dict[str, Any]) -> None:
     behavior_id = behavior["id"]
     perf = run["performance"]
     policy = _workload_policy(policies, component["id"], behavior_id)["performance"]
@@ -382,6 +494,7 @@ def _check_performance(component: dict[str, Any], behavior: dict[str, Any], run:
     baseline = perf["baseline"]
     reference = baseline_runs.get(baseline["run_id"])
     _fail(reference is not None, f"unknown performance baseline for {behavior_id}")
+    _fail(policy["baseline_run_ids"].get(run["backend"]) == baseline["run_id"], f"unapproved performance baseline for {behavior_id}")
     _fail(reference["backend"] == run["backend"] == baseline["backend"], f"performance backend mismatch for {behavior_id}")
     _fail(reference["source_commit"] == baseline["commit"], f"performance baseline commit mismatch for {behavior_id}")
     _fail(reference["performance_digest"] == baseline["digest"], f"performance baseline digest mismatch for {behavior_id}")
@@ -397,6 +510,19 @@ def _check_performance(component: dict[str, Any], behavior: dict[str, Any], run:
     results = perf["results"]
     _fail(results["latency_sample_count"] >= perf["minimum_latency_samples"], f"insufficient latency samples for {behavior_id}")
     _fail(results["p50_seconds"] <= results["p95_seconds"] <= results["p99_seconds"], f"unordered percentiles for {behavior_id}")
+    samples = performance_samples.get(perf["sample_digest"])
+    _fail(samples is not None and _digest(samples) == perf["sample_digest"], f"unresolved latency samples for {behavior_id}")
+    identities = {(sample["source_id"], sample["frame_id"]) for sample in samples}
+    _fail(len(identities) == len(samples), f"duplicate latency sample identity for {behavior_id}")
+    _fail(len(samples) == results["latency_sample_count"] == perf["measured_frames"], f"latency sample count mismatch for {behavior_id}")
+    _fail({sample["source_id"] for sample in samples} == set(perf["per_stream"]), f"latency source mismatch for {behavior_id}")
+    for percentile, field in ((0.50, "p50_seconds"), (0.95, "p95_seconds"), (0.99, "p99_seconds")):
+        expected_latency = _nearest_rank([sample["latency_seconds"] for sample in samples], percentile)
+        _fail(math.isclose(results[field], expected_latency, rel_tol=1e-9), f"aggregate percentile mismatch for {behavior_id}:{field}")
+        for source, stream in perf["per_stream"].items():
+            source_samples = [sample["latency_seconds"] for sample in samples if sample["source_id"] == source]
+            _fail(len(source_samples) == stream["frames"], f"stream latency count mismatch for {behavior_id}:{source}")
+            _fail(math.isclose(stream[field], _nearest_rank(source_samples, percentile), rel_tol=1e-9), f"stream percentile mismatch for {behavior_id}:{source}")
     expected_throughput = perf["measured_frames"] / perf["measured_seconds"]
     _fail(math.isclose(results["throughput"], expected_throughput, rel_tol=1e-6), f"aggregate throughput mismatch for {behavior_id}")
     _fail(sum(stream["frames"] for stream in perf["per_stream"].values()) == perf["measured_frames"], f"per-stream frame count mismatch for {behavior_id}")
@@ -407,6 +533,10 @@ def _check_performance(component: dict[str, Any], behavior: dict[str, Any], run:
     _fail(baseline_perf["throughput"] / results["throughput"] <= perf["budget"]["max_regression_ratio"], f"performance regression for {behavior_id}")
     for metric in ("peak_host_bytes", "peak_device_bytes", "retained_host_bytes", "retained_device_bytes"):
         _fail(sum(record[metric] for record in perf["memory_records"]) == results[metric], f"memory observation mismatch for {behavior_id}:{metric}")
+    expected_consumers = {(record["process_id"], record["device_id"]) for record in perf["expected_memory_consumers"]}
+    actual_consumers = {(record["process_id"], record["device_id"]) for record in perf["memory_records"]}
+    _fail(len(expected_consumers) == len(perf["expected_memory_consumers"]), f"duplicate expected memory consumer for {behavior_id}")
+    _fail(len(actual_consumers) == len(perf["memory_records"]) and actual_consumers == expected_consumers, f"memory consumer coverage mismatch for {behavior_id}")
     for record in perf["memory_records"]:
         _fail(record["retained_host_bytes"] <= record["peak_host_bytes"] and record["retained_device_bytes"] <= record["peak_device_bytes"], f"retained memory exceeds peak for {behavior_id}")
     for key, budget in (("retained_host_bytes", "max_host_bytes"), ("retained_device_bytes", "max_device_bytes"), ("peak_host_bytes", "max_peak_host_bytes"), ("peak_device_bytes", "max_peak_device_bytes")):
@@ -441,14 +571,21 @@ def _check_stress(component: dict[str, Any], behavior: dict[str, Any], run: dict
             _fail(all(point["source_progress"][source] > previous["source_progress"][source] for source in sources), f"stalled source checkpoint for {behavior_id}")
     for record in cycles:
         point = checkpoints[record["cycle"]]
+        previous = checkpoints[record["cycle"] - 1]
         _fail(record["fresh"], f"stale output after re-add for {behavior_id}")
         _fail(set(record["source_progress"]) == sources and all(record["source_progress"][source] > 0 for source in sources), f"cycle source mismatch for {behavior_id}")
         _fail(record["elapsed_seconds"] == point["elapsed_seconds"] and record["cumulative_progress"] == point["source_progress"], f"cycle checkpoint mismatch for {behavior_id}")
+        for source in sources:
+            _fail(point["source_progress"][source] - previous["source_progress"][source] == record["source_progress"][source], f"cycle delta mismatch for {behavior_id}:{source}")
     for record in restarts:
         point = checkpoints[record["restart"]]
+        previous = checkpoints[record["restart"] - 1]
         _fail(record["source_progress"] == stress["restart_frame_deltas"], f"restart frame deltas for {behavior_id}")
         _fail(record["quiescence_seconds"] <= stress["max_quiescence_seconds"], f"quiescence timeout for {behavior_id}")
+        _fail(record["quiescence_seconds"] == point["quiescence_seconds"], f"restart quiescence mismatch for {behavior_id}")
         _fail(record["elapsed_seconds"] == point["elapsed_seconds"] and record["cumulative_progress"] == point["source_progress"], f"restart checkpoint mismatch for {behavior_id}")
+        for source in sources:
+            _fail(point["source_progress"][source] - previous["source_progress"][source] == record["source_progress"][source], f"restart delta mismatch for {behavior_id}:{source}")
     _fail(stress["source_progress"] == checkpoints[-1]["source_progress"], f"stress total progress mismatch for {behavior_id}")
     for source in sources:
         _fail(stress["source_progress"][source] >= sum(record["source_progress"][source] for record in restarts), f"stress restart total mismatch for {behavior_id}:{source}")
@@ -462,7 +599,7 @@ def _check_stress(component: dict[str, Any], behavior: dict[str, Any], run: dict
     _fail(checkpoints[-1]["fd_count"] <= stress["final_fd_budget"], f"final FD budget for {behavior_id}")
 
 
-def _check_behavior(component: dict[str, Any], behavior: dict[str, Any], assets: dict[str, Any], baseline_backends: dict[str, set[str]], baseline_runs: dict[str, Any], current_runs: dict[str, Any], catalog_record: dict[str, Any], policies: list[dict[str, Any]]) -> None:
+def _check_behavior(component: dict[str, Any], behavior: dict[str, Any], assets: dict[str, Any], baseline_backends: dict[str, set[str]], baseline_runs: dict[str, Any], current_runs: dict[str, Any], catalog_record: dict[str, Any], policies: list[dict[str, Any]], numerical_samples: dict[str, Any], performance_samples: dict[str, Any]) -> None:
     behavior_id = f"{component['id']}:{behavior['id']}"
     for asset_id in behavior["required_asset_ids"]:
         _fail(asset_id in assets, f"unknown asset {asset_id} for {behavior_id}")
@@ -490,12 +627,12 @@ def _check_behavior(component: dict[str, Any], behavior: dict[str, Any], assets:
             for asset_id in behavior["required_asset_ids"]:
                 _fail(run["input_digests"].get(asset_id) == assets[asset_id]["digest"], f"validation input asset mismatch for {behavior_id}:{asset_id}")
     if behavior["numerical_profile"] != "non-numerical":
-        _check_numerical(component, behavior, catalog_record, baseline_runs, current_runs)
+        _check_numerical(component, behavior, catalog_record, baseline_runs, current_runs, numerical_samples)
     for run in component["validation_runs"]:
         if not any(behavior["id"] in test["behavior_ids"] for test in run["test_results"]):
             continue
         if run["kind"] == "performance":
-            _check_performance(component, behavior, run, baseline_runs, policies)
+            _check_performance(component, behavior, run, baseline_runs, policies, performance_samples)
         elif run["kind"] == "stress":
             _check_stress(component, behavior, run, policies)
 
@@ -552,6 +689,13 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
     _fail(len(manifests) == 2 and set(manifests) == {"amd", "nvidia"}, "install manifests must be backend unique")
     packages = {record["backend"]: record for record in data["package_records"]}
     _fail(len(packages) == len(data["package_records"]), "duplicate backend package records")
+    declared_owners = {}
+    for component in _leaves(data):
+        for backend in ("amd", "nvidia"):
+            for path in _artifacts(component, backend):
+                key = (backend, path)
+                _fail(key not in declared_owners or declared_owners[key] == component["id"], f"duplicate artifact owner for {backend}:{path}")
+                declared_owners[key] = component["id"]
     manifest_artifacts = {}
     for manifest in data["install_manifests"]:
         expected_runtime = "rocm" if manifest["backend"] == "amd" else "cuda"
@@ -563,22 +707,44 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
             component = index.get(artifact["component_id"])
             _fail(component is not None and component["node_type"] == "leaf", f"manifest artifact owned by unknown/non-leaf {artifact['component_id']}")
             _fail(artifact["path"] in _artifacts(component, manifest["backend"]), f"undeclared artifact {artifact['path']}")
+            _fail(artifact["backend_note"] == manifest["backend"], f"artifact backend note mismatch for {artifact['path']}")
+            _fail(artifact["backend_symbol"] == f"ds_gpu_backend_{manifest['backend']}", f"artifact backend symbol mismatch for {artifact['path']}")
             manifest_artifacts[key] = artifact
+        artifact_paths = {path for backend, path in manifest_artifacts if backend == manifest["backend"]}
+        links = {}
         for link in manifest["symlinks"]:
-            _relative_path(link["path"], "install symlink")
-            _relative_path(link["target"], "install symlink target")
+            _fail(link["path"] not in links and link["path"] not in artifact_paths, f"symlink collision for {link['path']}")
+            links[link["path"]] = _resolve_symlink(link["path"], link["target"])
+        for path in links:
+            seen = set()
+            target = path
+            while target in links:
+                _fail(target not in seen, f"symlink cycle for {path}")
+                seen.add(target)
+                target = links[target]
+            _fail(target in artifact_paths, f"dangling symlink for {path}")
+        package = packages.get(manifest["backend"])
+        if package is not None:
+            _fail(package["symlinks"] == manifest["symlinks"], f"package symlink mismatch for {manifest['backend']}")
     acceptance = data["acceptance_run"]
     for record in data["build_records"]:
         _fail(record["source_commit"] == data["evaluation_commit"] and record["acceptance_run_id"] == acceptance["id"], "stale/unbound build record")
         _fail(record["source_digest"] == data["baseline_catalog"]["source_tree_digest"], "build source digest mismatch")
         for component_id in record["component_ids"]:
             _fail(component_id in index and index[component_id]["node_type"] == "leaf", f"invalid build component {component_id}")
+        free = set(record["dependency_free_artifacts"])
+        _fail(free.issubset(record["artifact_digests"]) and set(record["dependency_free_evidence"]) == free, "dependency-free ELF evidence mismatch")
+        scanned = {dependency["artifact_path"] for dependency in record["elf_dependencies"]}
+        for path in record["artifact_digests"]:
+            if ".so" in PurePosixPath(path).name:
+                _fail(path in scanned or path in free, f"missing ELF dependency audit for {path}")
         for dependency in record["elf_dependencies"]:
             _relative_path(dependency["artifact_path"], "ELF owner")
             _relative_path(dependency["resolved_path"], "ELF dependency")
             _fail(dependency["artifact_path"] in record["artifact_digests"], "ELF dependency owner mismatch")
             if record["backend"] == "amd":
-                _fail(not any(token in dependency["needed"] for token in AMD_FORBIDDEN_LIBRARIES), f"NVIDIA runtime dependency {dependency['needed']}")
+                identity = f"{dependency['needed']} {dependency['resolved_path']}".lower()
+                _fail(not any(token in identity for token in AMD_FORBIDDEN_LIBRARIES), f"NVIDIA runtime dependency {dependency['needed']} resolved as {dependency['resolved_path']}")
     for component in _leaves(data):
         if component["build_method"] == "no-build":
             _fail(not any(component["installed_artifacts"].values()), f"no-build component installs binary for {component['id']}")
@@ -629,6 +795,7 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
             _fail(replacement["revision"].strip().lower() not in MUTABLE_REVISIONS, f"mutable dependency revision {replacement['revision']}")
             disposition = replacement["disposition"]
             if disposition == "debian":
+                _fail("digest" in replacement, f"missing Debian dependency digest {replacement['to']}")
                 expected_debian[record["backend"]].add(replacement["to"])
             elif disposition == "bundled-runtime":
                 _fail("digest" in replacement, f"missing bundled dependency digest {replacement['to']}")
@@ -636,16 +803,23 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
                 if "asset_id" in replacement:
                     asset = assets.get(replacement["asset_id"])
                     _fail(asset is not None, f"unknown dependency asset {replacement['asset_id']}")
+                    _fail(asset["digest"] == replacement["digest"], f"dependency asset digest mismatch for {replacement['asset_id']}")
                     _fail(record["backend"] != "amd" or asset["amd_use"]["allowed"], f"AMD use denied for {replacement['asset_id']}")
                     _fail(asset["redistribution"]["allowed"], f"redistribution denied for {replacement['asset_id']}")
             elif disposition in {"external-runtime", "system-runtime"}:
                 evidence = replacement.get("external_evidence")
                 _fail(evidence is not None and evidence["digest"] == replacement.get("digest"), f"missing external runtime evidence {replacement['to']}")
+                if "asset_id" in replacement:
+                    asset = assets.get(replacement["asset_id"])
+                    _fail(asset is not None and asset["digest"] == replacement["digest"], f"external asset digest mismatch for {replacement['asset_id']}")
+                    _fail(record["backend"] != "amd" or asset["amd_use"]["allowed"], f"AMD use denied for {replacement['asset_id']}")
             else:
                 _fail(replacement["from"] not in runtime_names, f"runtime dependency marked build-only {replacement['to']}")
                 _fail("digest" in replacement, f"missing build dependency digest {replacement['to']}")
                 if "asset_id" in replacement:
-                    _fail(replacement["asset_id"] in assets, f"unknown dependency asset {replacement['asset_id']}")
+                    asset = assets.get(replacement["asset_id"])
+                    _fail(asset is not None and asset["digest"] == replacement["digest"], f"build asset digest mismatch for {replacement['asset_id']}")
+                    _fail(record["backend"] != "amd" or asset["amd_use"]["allowed"], f"AMD use denied for {replacement['asset_id']}")
     for record in data["package_records"]:
         backend = record["backend"]
         _fail(record["source_commit"] == data["evaluation_commit"], "stale package record")
@@ -664,7 +838,11 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
             expected_payload[path] = artifact["digest"]
         _fail(set(record["asset_ids"]) == {item["asset_id"] for item in record["asset_payloads"]}, f"package asset identity mismatch for {backend}")
         _fail(set(record["external_asset_ids"]) == set(record["external_asset_evidence"]), f"external asset evidence mismatch for {backend}")
+        _fail(set(record["unused_asset_ids"]) == set(record["unused_asset_evidence"]), f"unused asset evidence mismatch for {backend}")
         _fail(not set(record["asset_ids"]).intersection(record["external_asset_ids"]), "asset is both packaged and external")
+        covered_assets = set(record["asset_ids"]) | set(record["external_asset_ids"]) | set(record["unused_asset_ids"])
+        _fail(covered_assets == set(assets), f"registered asset disposition mismatch for {backend}")
+        _fail(not set(record["unused_asset_ids"]).intersection(record["asset_ids"] + record["external_asset_ids"]), "unused asset has another disposition")
         for asset_id in record["asset_ids"] + record["external_asset_ids"]:
             _fail(asset_id in assets, f"unknown package asset {asset_id}")
         _unique([item["asset_id"] for item in record["asset_payloads"]], f"asset payloads for {backend}")
@@ -686,6 +864,10 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
             _fail(backend != "amd" or assets[asset_id]["amd_use"]["allowed"], f"AMD use denied for {asset_id}")
             _fail(assets[asset_id]["redistribution"]["allowed"], f"redistribution denied for {asset_id}")
     if full_parity:
+        for manifest in data["install_manifests"]:
+            _fail(manifest["digest"] == _digest({key: value for key, value in manifest.items() if key != "digest"}), f"install manifest content digest mismatch for {manifest['backend']}")
+        for package in data["package_records"]:
+            _fail(package["package_digest"] == _digest({key: value for key, value in package.items() if key != "package_digest"}), f"package content digest mismatch for {package['backend']}")
         _fail(set(packages) == {"amd", "nvidia"}, "full parity requires current AMD and NVIDIA packages")
         for artifact in manifest_artifacts.values():
             _fail(index[artifact["component_id"]]["validation_status"] == "passed", f"unpassed installed artifact {artifact['path']}")
@@ -713,6 +895,63 @@ def _source_tree_digest(entries: list[dict[str, Any]]) -> str:
     return "sha256:" + hashlib.sha256(payload).hexdigest()
 
 
+def _inventory_generator_digest() -> str:
+    return "sha256:" + hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
+
+def _source_inventory(repository: Path, commit: str, gitlink_roots: dict[str, str]) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    visited: set[tuple[str, str]] = set()
+
+    def collect(root: Path, tree_commit: str, prefix: str) -> None:
+        identity = (str(root.resolve()), tree_commit)
+        _fail(identity not in visited, f"recursive gitlink cycle at {prefix}")
+        visited.add(identity)
+        for entry in _repository_entries(root, tree_commit):
+            relative_path = entry["path"]
+            path = prefix + relative_path
+            if relative_path == CATALOG_RELPATH:
+                continue
+            if entry["type"] == "commit":
+                records.append({"id": f"gitlink/{path}", "category": "gitlink", "origin": f"git:{path}", "digest": _digest({"object": entry["object"], "path": path})})
+                nested = gitlink_roots.get(path)
+                _fail(nested is not None and Path(nested).is_dir(), f"materialized gitlink missing for {path}")
+                collect(Path(nested), entry["object"], f"{path}/")
+                continue
+            content = _git(root, "show", f"{tree_commit}:{relative_path}")
+            digest = "sha256:" + hashlib.sha256(content).hexdigest()
+            records.append({"id": f"target/{path}", "category": "target", "origin": f"git:{path}", "digest": digest})
+            try:
+                text = content.decode()
+            except UnicodeDecodeError:
+                continue
+            if relative_path.startswith(("includes/", "src/service-maker/")) and relative_path.endswith((".h", ".hpp")):
+                records.append({"id": f"api/{path}", "category": "api", "origin": f"api:{path}", "digest": digest})
+                for match in re.finditer(r"(?m)^\s*(?:[A-Za-z_][\w:<>,*\s&]*\s+)?([A-Za-z_]\w*)\s*\([^;{}]*\)\s*;", text):
+                    symbol = match.group(1)
+                    records.append({"id": f"symbol/{path}/{match.start()}/{symbol}", "category": "symbol", "origin": f"symbol:{path}:{symbol}", "digest": _digest({"path": path, "symbol": symbol, "offset": match.start()})})
+            for match in re.finditer(r"GST_ELEMENT_REGISTER(?:_DEFINE)?\s*\(\s*(?:[A-Za-z_]\w*\s*,\s*)?([A-Za-z_]\w*)", text):
+                factory = match.group(1)
+                records.append({"id": f"factory/{path}/{match.start()}/{factory}", "category": "factory", "origin": f"factory:{path}:{factory}", "digest": _digest({"path": path, "factory": factory, "offset": match.start()})})
+            urls = [url.rstrip(".,;") for url in re.findall(r"https?://[^\s\"'<>`]+", text)]
+            for index, url in enumerate(urls):
+                records.append({"id": f"url/{path}/{index}", "category": "url", "origin": f"url:{path}:{url}", "digest": _digest(url)})
+                if url.endswith((".deb", ".tbz2", ".whl", ".tar.gz", ".zip")):
+                    records.append({"id": f"release/{path}/{index}", "category": "release", "origin": f"release:{path}:{url}", "digest": _digest(url)})
+            if path.startswith("src/apps/") and relative_path.endswith("Makefile"):
+                records.append({"id": f"sample/{posixpath.dirname(path)}", "category": "sample", "origin": f"sample:{posixpath.dirname(path)}", "digest": digest})
+            if path.startswith("example_prompts/"):
+                records.append({"id": f"workflow/{path}", "category": "workflow", "origin": f"workflow:{path}", "digest": digest})
+            if "dockerfile" in posixpath.basename(path).lower():
+                records.append({"id": f"container/{path}", "category": "container", "origin": f"container:{path}", "digest": digest})
+        visited.remove(identity)
+
+    collect(repository, commit, "")
+    records.sort(key=lambda record: (record["category"], record["id"]))
+    _fail(len({record["id"] for record in records}) == len(records), "duplicate generated inventory ID")
+    return records
+
+
 def _verify_repository_catalog(data: dict[str, Any]) -> None:
     repository = Path(data["acceptance_run"]["repository_root"])
     _fail(repository.is_dir(), "acceptance repository root is unavailable")
@@ -721,25 +960,20 @@ def _verify_repository_catalog(data: dict[str, Any]) -> None:
     _fail(_git(repository, "status", "--porcelain") == b"", "acceptance checkout is not clean")
     entries = _repository_entries(repository, commit)
     _fail(data["baseline_catalog"]["source_tree_digest"] == _source_tree_digest(entries), "acceptance source tree digest mismatch")
-    template_path = repository / CATALOG_RELPATH
-    _fail(template_path.is_file(), "independent baseline catalog is missing")
-    template = json.loads(template_path.read_text())
+    catalog_entry = next((entry for entry in entries if entry["path"] == CATALOG_RELPATH and entry["type"] == "blob"), None)
+    _fail(catalog_entry is not None, "independent baseline catalog is not tracked")
+    template = json.loads(_git(repository, "show", f"{commit}:{CATALOG_RELPATH}"))
     generated = {key: value for key, value in data["baseline_catalog"].items() if key not in {"evaluation_commit", "source_tree_digest", "catalog_digest"}}
     _fail(generated == template, "independent baseline catalog mismatch")
+    for record in data["baseline_catalog"]["prs"]:
+        merge_commit = record.get("integration_commit")
+        _fail(merge_commit is not None, f"missing integration merge commit for {record['id']}")
+        ancestry = subprocess.run(["git", "-C", str(repository), "merge-base", "--is-ancestor", merge_commit, commit], check=False, capture_output=True)
+        _fail(ancestry.returncode == 0, f"PR {record['id']} is not merged into the acceptance branch")
+    _fail(data["baseline_catalog"]["generator_digest"] == _inventory_generator_digest(), "inventory generator identity mismatch")
     records = data["baseline_catalog"]["records"]
-    targets = {record["origin"].removeprefix("git:"): record for record in records if record["category"] == "target"}
-    gitlinks = {record["origin"].removeprefix("git:"): record for record in records if record["category"] == "gitlink"}
-    expected_targets = {entry["path"]: entry for entry in entries if entry["type"] == "blob" and entry["path"] != CATALOG_RELPATH}
-    expected_gitlinks = {entry["path"]: entry for entry in entries if entry["type"] == "commit"}
-    _fail(set(targets) == set(expected_targets), "repository target coverage mismatch")
-    _fail(set(gitlinks) == set(expected_gitlinks), "repository gitlink coverage mismatch")
-    for path, entry in expected_targets.items():
-        content = _git(repository, "show", f"{commit}:{path}")
-        expected_digest = "sha256:" + hashlib.sha256(content).hexdigest()
-        _fail(targets[path]["digest"] == expected_digest, f"repository target digest mismatch for {path}")
-    for path, entry in expected_gitlinks.items():
-        expected_digest = _digest({"object": entry["object"], "path": path})
-        _fail(gitlinks[path]["digest"] == expected_digest, f"repository gitlink digest mismatch for {path}")
+    expected_records = _source_inventory(repository, commit, data["acceptance_run"]["gitlink_roots"])
+    _fail(records == expected_records, "independent source inventory mismatch")
 
 
 def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path: Path = SCHEMA_PATH) -> None:
@@ -777,18 +1011,23 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             platform = platforms.get(run["platform_id"])
             _fail(platform is not None and platform["backend"] == run["backend"] and platform["gpu"] == run["gpu"], f"validation platform mismatch for {run['run_id']}")
             manifest = manifests.get(run["install_manifest_id"])
-            _fail(manifest is not None and manifest["backend"] == run["backend"] and manifest["digest"] == run["manifest_digest"], f"run install mismatch for {run['run_id']}")
-            package = packages.get(run["backend"])
-            _fail(package is not None and package["package_digest"] == run["package_digest"], f"run package mismatch for {run['run_id']}")
+            _fail(manifest is not None and manifest["backend"] == run["backend"], f"run install backend mismatch for {run['run_id']}")
+            if component["validation_status"] == "passed" or full_parity:
+                _fail(run["acceptance_run_id"] == data["acceptance_run"]["id"], f"run acceptance identity mismatch for {run['run_id']}")
+                _fail(manifest["digest"] == run["manifest_digest"], f"run install mismatch for {run['run_id']}")
+                package = packages.get(run["backend"])
+                _fail(package is not None and package["package_digest"] == run["package_digest"], f"run package mismatch for {run['run_id']}")
             runtime_field = "rocm" if run["backend"] == "amd" else "cuda"
             _fail(run[runtime_field] == manifest["runtime_version"], f"run toolchain mismatch for {run['run_id']}")
+            _fail(manifest["toolchain_digest"] == platform["toolchain_digest"] == run["toolchain_digest"] == _digest(manifest["toolchain"]), f"run toolchain identity mismatch for {run['run_id']}")
+            _fail(manifest["hardware_config_digest"] == platform["hardware_config_digest"] == run["hardware_config_digest"] == _hardware_digest(platform), f"run hardware identity mismatch for {run['run_id']}")
     _check_packages(data, index, assets, baseline_backends, full_parity)
     for component in leaves:
         if component["validation_status"] == "passed":
             for run in component["validation_runs"]:
                 _fail(all(test["outcome"] == "passed" for test in run["test_results"]), f"failed current evidence for {component['id']}")
         for behavior in component["behaviors"]:
-            _check_behavior(component, behavior, assets, baseline_backends, baseline_runs, current_runs, behavior_map[(component["id"], behavior["id"])], data["baseline_catalog"]["workload_policies"])
+            _check_behavior(component, behavior, assets, baseline_backends, baseline_runs, current_runs, behavior_map[(component["id"], behavior["id"])], data["baseline_catalog"]["workload_policies"], data["numerical_samples"], data["performance_samples"])
         if component["portability"] == "nvidia-only":
             negative_ids = set(component["applicability_evidence"]["negative_test_ids"])
             _fail(negative_ids and negative_ids.issubset(_passing_test_ids(component["validation_runs"], "amd", evidence_role="negative")), f"missing NVIDIA-only negative evidence for {component['id']}")
@@ -808,22 +1047,22 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             if details["kind"] == "negative-evidence":
                 negative_ids = set(details.get("negative_test_ids", []))
                 _fail(bool(negative_ids), f"empty negative dependency evidence for {dependency_id}")
+                expected_behavior = details.get("behavior_id")
+                _fail(expected_behavior in _behavior_ids(dependency), f"negative dependency behavior mismatch for {dependency_id}")
+                _fail("configuration_digest" in details and "diagnostic" in details, f"incomplete negative dependency assertion for {dependency_id}")
                 runs = _all_validation_runs(dependency)
                 _fail(negative_ids.issubset(_passing_test_ids(runs, "amd", evidence_role="negative")), f"missing negative dependency evidence for {dependency_id}")
                 for run in runs:
                     for test in run["test_results"]:
                         if test["test_id"] in negative_ids:
                             rejection = test["rejection"]
-                            if "configuration_digest" in details:
-                                _fail(rejection["configuration_digest"] == details["configuration_digest"], f"negative dependency configuration mismatch for {dependency_id}")
-                            if "diagnostic" in details:
-                                _fail(rejection["diagnostic"] == details["diagnostic"], f"negative dependency diagnostic mismatch for {dependency_id}")
+                            _fail(rejection["behavior_id"] == expected_behavior, f"negative dependency rejected-behavior mismatch for {dependency_id}")
+                            _fail(rejection["configuration_digest"] == details["configuration_digest"] == run["configuration_digest"], f"negative dependency configuration mismatch for {dependency_id}")
+                            _fail(rejection["diagnostic"] == details["diagnostic"], f"negative dependency diagnostic mismatch for {dependency_id}")
                 continue
             _fail(_effective_implementation(dependency) == "implemented", f"unimplemented dependency {dependency_id}")
             _fail(_effective_validation(dependency) == "passed", f"unpassed dependency {dependency_id}")
-            backends = _positive_backends(component, baseline_backends)
-            if "backend" in details and details["kind"] == "build":
-                backends = {details["backend"]}
+            backends = {details["backend"]} if "backend" in details else _positive_backends(component, baseline_backends)
             for backend in backends:
                 if backend == "amd" and details["kind"] == "runtime":
                     _fail(dependency["portability"] == "portable", f"NVIDIA-only AMD runtime dependency {dependency_id}")
@@ -841,7 +1080,10 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                     _fail(behavior["validation_status"] == "passed", f"unpassed behavior in {component['id']}")
         acceptance = data["acceptance_run"]
         _fail(acceptance["source_commit"] == data["evaluation_commit"], "stale acceptance run")
-        _fail({"--stage-only", "--skip-deps", "--skip-artifacts", "--package"}.issubset(acceptance["driver_options"]), "unconfined acceptance driver options")
+        _fail(acceptance["command"] == "bash build/build.sh", "acceptance command mismatch")
+        _fail(set(acceptance["driver_options"]) == {"--stage-only", "--skip-deps", "--skip-artifacts", "--package"}, "unconfined acceptance driver options")
+        prs = {record["id"]: {"order": PR_ORDER[record["id"]]} for record in data["baseline_catalog"]["prs"]}
+        _fail(acceptance["schedule_digest"] == _digest(_canonical_schedule(index, prs)), "acceptance schedule digest mismatch")
         amd_manifest = next(manifest for manifest in data["install_manifests"] if manifest["backend"] == "amd")
         _fail(acceptance["ds_root"] == amd_manifest["root"], "acceptance install root mismatch")
         for record in data["build_records"]:
@@ -856,11 +1098,25 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         _fail(behavior is not None and behavior["kind"] == "workflow" and behavior.get("stress_required"), "invalid canonical acceptance behavior")
         policy = _workload_policy(data["baseline_catalog"]["workload_policies"], component["id"], behavior["id"])
         _fail(policy["id"] == canonical["policy_id"], "canonical stress policy mismatch")
-        stress_runs = [run for run in component["validation_runs"] if run["backend"] == "amd" and run["kind"] == "stress" and run["workload_digests"].get(behavior["id"]) == canonical["workload_digest"]]
+        stress_runs = [
+            run for run in component["validation_runs"]
+            if run["backend"] == "amd" and run["kind"] == "stress"
+            and run["workload_digests"].get(behavior["id"]) == canonical["workload_digest"]
+            and _passing_test_ids([run], "amd", behavior["id"], "stress")
+        ]
         _fail(bool(stress_runs), "missing canonical full-acceptance stress evidence")
         for run in stress_runs:
             _fail(set(run["stress"]["source_progress"]) == set(canonical["source_ids"]), "canonical stress source mismatch")
-        _fail(canonical["nvidia_sanity_test_id"] in _passing_test_ids(component["validation_runs"], "nvidia", behavior["id"], "end-to-end"), "missing canonical NVIDIA source4 sanity")
+        sanity_runs = [
+            run for run in component["validation_runs"]
+            if run["backend"] == "nvidia" and run["kind"] == "end-to-end"
+            and canonical["nvidia_sanity_test_id"] in _passing_test_ids([run], "nvidia", behavior["id"], "end-to-end")
+        ]
+        _fail(bool(sanity_runs), "missing canonical NVIDIA source4 sanity")
+        for run in sanity_runs:
+            _fail(run["workload_digests"].get(behavior["id"]) == canonical["workload_digest"], "canonical NVIDIA workload mismatch")
+            _fail(run["configuration_digest"] == canonical["semantic_configuration_digest"], "canonical NVIDIA configuration mismatch")
+            _fail(set(run["source_ids"]) == set(canonical["source_ids"]), "canonical NVIDIA source mismatch")
         containers = data["container_records"]
         _unique([record["image_id"] for record in containers], "container image IDs")
         expected_images = {record["id"] for record in data["baseline_catalog"]["records"] if record["category"] == "container"}
@@ -869,6 +1125,11 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         for record in containers:
             run = current_runs.get(record["validation_run_id"])
             _fail(run is not None and run["backend"] == record["backend"], f"container validation mismatch for {record['image_id']}")
+            _fail(run["kind"] == "end-to-end" and bool(_passing_test_ids([run], record["backend"])), f"container execution evidence missing for {record['image_id']}")
+            _fail(run["acceptance_run_id"] == data["acceptance_run"]["id"], f"container acceptance identity mismatch for {record['image_id']}")
+            _fail(run["input_digests"].get("container-image") == record["image_digest"], f"container run image mismatch for {record['image_id']}")
+            _fail(run["input_digests"].get("container-context") == record["context_digest"], f"container context mismatch for {record['image_id']}")
+            _fail(run["input_digests"].get("container-base") == record["base_image_digest"], f"container base mismatch for {record['image_id']}")
             _fail(record["image_digest"] == inventory[record["image_id"]]["digest"], f"container image identity mismatch for {record['image_id']}")
 
 
