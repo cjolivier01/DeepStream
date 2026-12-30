@@ -305,13 +305,15 @@ def _read_configuration(root_path: str, files: dict[str, bytes], include_roots: 
                 value = parsed_value.strip()
                 _fail(bool(key), f"empty property key in {path} [{parsed_group}]")
                 _fail(bool(value), f"empty value at {path} [{group}] {key}")
-                _fail(key not in raw[group], f"duplicate option [{group}] {key} in {path}")
-                raw[group][key] = value
                 location = (group, key)
+                if key in raw[group]:
+                    allow_override = path != root_path and location in properties and properties[location].source == root_path
+                    _fail(allow_override, f"conflicting include override [{group}] {key} in {path}")
+                    continue
+                raw[group][key] = value
                 if key == "config-file":
                     includes.append((group, value))
                     continue
-                _fail(location not in properties, f"duplicate effective property [{group}] {key} across the include graph")
                 properties[location] = _Property(value, _typed_value(value, f"{path} [{group}] {key}"), path)
         for group, include_value in includes:
             if include_value.startswith("/"):

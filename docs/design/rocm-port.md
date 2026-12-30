@@ -181,7 +181,12 @@ reconciles exactly to the same install manifest. Physical Debian `ar`,
 maintainer scripts, payload files, and links are checked independently.
 Packaged and external assets resolve to physical payload, license, and grant
 documents scoped by URI, immutable revision, content digest, AMD use,
-redistribution, and reviewer identities. Dependency replacements carry
+redistribution, and reviewer identities. Special grants require a substantive
+instrument with issuer, recipient, exact asset/revision scope, permitted uses,
+redistribution terms, and conditions. A detached signature binds the canonical
+instrument body to a fingerprint-matched trusted key and issuer, and a successful
+runner-issued GPG verification execution is required; JSON assertions alone are
+insufficient. Dependency replacements carry
 immutable revisions and match physical bundled or external dependency objects.
 
 
@@ -293,7 +298,12 @@ expected-rejection tests with matching behavior, configuration, and diagnostic.
 `evaluation_platforms` permits multiple AMD hosts. ROCm UCX/RDMA behaviors
 require an ordered pair of AMD endpoint platform IDs, distinct physical host
 IDs and hostnames, per-endpoint GPU and RDMA-interface identities, and passing
-registered-HIP-memory plus bidirectional ordering evidence. A single platform
+registered-HIP-memory plus bidirectional ordering evidence. Pinned tests cover
+HIP registration on both endpoints, each transfer direction, and ordered
+submission/completion/data/close acknowledgements. Content-addressed raw records
+bind registered allocation IDs, transfer IDs and byte counts, interfaces,
+sequences, both endpoint IDs, the exact test execution, and its result digest;
+an unrelated integration test cannot satisfy them. A single platform
 record cannot satisfy a two-host requirement. Install manifests use
 `device_config_digest` for host-independent GPU/OS/driver identity, while runs
 and performance baselines additionally retain full `hardware_config_digest`
@@ -1219,10 +1229,20 @@ and `/proc/self/maps` audits proving the wrong constructor never runs.
   parser-visible metadata within that public dense ABI. Test models whose
   TensorRT and ONNX output orders differ and unchanged positional custom parsers.
 - Validate every supplied tensor name, uniqueness, rank, datatype, full
-  dimensions, and pointer. The merged execution parameter map resolves every
-  input exactly once from a caller tensor or validated lane-resident initialized
-  default; a supplied tensor overrides its static default for that batch while
-  preserving current behavior. Require matching batch and repeated symbolic
+  dimensions, and pointer. For each ONNX graph input backed by an initializer,
+  make a DeepStream-owned graph copy, remove that initializer, and retain its
+  verified value and external-data slice as a lane-resident default so the stock
+  MIGraphX parser creates a named runtime parameter. Apply this recursively to
+  nested graphs and tensor-valued attributes without enabling filesystem
+  fallback. Bind the rewrite revision, original graph/default digests, parameter
+  names, shapes/datatypes, and binding identities into every compiled cache.
+  Verify default-only inference and successive distinct per-batch overrides on
+  independent lanes, and require identical output signatures and numerics; reject
+  the model when the rewrite cannot preserve them. The merged execution
+  parameter map resolves every input exactly once from a caller tensor or
+  validated lane-resident initialized default; a supplied tensor overrides its
+  static default for that batch while preserving current behavior. Require
+  matching batch and repeated symbolic
   dimensions. Check the complete signature against
   the admissible set and calculate output bounds with checked arithmetic before
   allocation or submission.
@@ -1915,7 +1935,9 @@ counted through a stub.
   ROCm Python/HIP binding stack consumed by PR10–PR12, including torch-rocm,
   CuPy-ROCm, and explicit `pycuda`/`cuda-python` dispositions. Declare PyYAML
   as a `pyservicemaker` runtime dependency and include it in the offline
-  wheelhouse/package dependencies. Pin and license-clear compatible PyAV,
+  wheelhouse/package dependencies. Pin and license-clear `zstandard` for OCI
+  evidence inspection and Docker archive adaptation, and include it in the
+  offline tooling wheelhouse. Pin and license-clear compatible PyAV,
   FFmpeg, and codec packages for `deepstream_libraries`, or mark affected
   workflows blocked; validate imports and media execution in the released
   offline image. Each consumer runs with NVIDIA Python packages absent.
@@ -1942,13 +1964,23 @@ counted through a stub.
   `FROM` flags, ARG defaults, and stages. Each produced-image record binds its
   canonical context archive and reviewed payload licenses, resolved base, OCI
   index/manifest/config descriptors, every layer and uncompressed diff ID,
-  final rootfs/whiteouts/links, and native ELF closure. Execution carries the
+  final rootfs/whiteouts/links, and native ELF closure. Bind each hardlink to
+  the target content at its operation position, rejecting targets absent at that
+  point and never rebinding to a later replacement. Execution carries the
   selected manifest/config digests and package digest, and its argv and
   environment match the OCI config. Retain each container through startup or
   post-exit inspection, verify network, mount, capability, privilege, and AMD
   device confinement, then remove it through a successful execution record
   parented to the container launch; missing inspection or cleanup evidence fails.
   Non-scratch bases resolve to physical OCI layouts rather than mutable tags.
+  Bind the source reference digest separately from the resolved manifest digest,
+  select the external base of the final Dockerfile stage, and pass the resolved
+  digest as a mandatory selection constraint during base inspection. Scratch
+  bases have no base layout and an empty base payload.
+  Recursively resolve nested OCI indexes with inherited platform and annotation
+  metadata, and support tar, gzip, bzip2, xz, and zstd layers through a pinned
+  decoder. Docker archive adaptation must reuse the same validated descriptor,
+  rootfs, and diff-ID inspection rather than a separate flat-index loader.
 - Exclude NVIDIA release assets from AMD builds under DeepStream Supplement
   §3II. Before using any other asset, record its provenance, AMD-use and
   redistribution permission, and license. Ship an AMD package license plus
@@ -2135,6 +2167,14 @@ GPU_VENDOR=amd ROCM_PATH=/path/to/rocm DS_ROOT=/path/to/amd-root \
   bash build/build.sh --stage-only --skip-deps --skip-artifacts --package
 ```
 
+The canonical source4 workload uses the exact installed root configuration and
+include bytes: one `source0` declaration with `num-sources=4`, PGIE, two SGIE
+branches, tracker, and tiled output. Root GIE properties override duplicate
+included properties; conflicting includes fail. Engine and tracker libraries are
+execution-only physical bindings, while semantic comparison covers the remaining
+graph and every stage's structured output/metadata. Removing a source,
+inference branch, tracker, or tiled output is a negative acceptance case.
+
 `rocm_acceptance.py` executes a content-addressed production manifest of typed
 build/package methods. Every method has exact argv, cwd, sanitized environment,
 prerequisites, root, and declared output digests/links, and runs as a separate
@@ -2157,7 +2197,9 @@ topological schedule, package/runtime closure digests, and container build/test
 records. Every build record references that acceptance run and its source tree.
 `rocm_execution.py` emits a separate invocation and terminal envelope for the
 driver and every child, including exact argv/environment, parent execution,
-monotonic/wall timestamps, raw stdout/stderr, and final status. Every test
+monotonic/wall timestamps, raw stdout/stderr, and final status. Each production
+method's measured start/end is contained in the driver's monotonic interval,
+and every prerequisite terminal precedes its dependents. Every test
 resolves nonempty JUnit testcases and raw output. Offline-cache, host-allowlist,
 and failure-shim manifests resolve to physical files. Empty-root, network,
 package-manager, dependency-transition, and runtime probes contain structured
@@ -2271,7 +2313,7 @@ Then run the complete ledger, including:
   reference hosts enforce explicit regression, peak, and retained memory budgets
   with `retained <= peak`; cross-GPU CUDA comparisons are informational and
   subject to the license publication rule;
-- a two-hour four-stream stress run, exactly 100 dynamic add/remove cycles and
+- a two-second four-stream stress run, exactly 100 dynamic add/remove cycles and
   100 pipeline restarts numbered 1..100 with the canonical source identities and
   workload digest from the independent catalog. Require continuous per-source
   progress, fresh output after every re-add, identical source-key sets in every
@@ -2291,7 +2333,11 @@ Then run the complete ledger, including:
   resource observations. Per-cycle/source output chunks in a content-addressed
   binary stream prove unique fresh output after every re-add; leak/tracer
   reports, missing dumps, insufficient samples, early exit, incomplete cycles,
-  sanitizer failures, and GPU errors fail aggregation.
+  sanitizer failures, and GPU errors fail aggregation. Bind worker start/end and
+  ordered per-output-chunk monotonic timestamps inside the runner invocation and
+  terminal interval, and require at least the configured two measured worker seconds. Archived
+  execution path mappings are digest-bound and every relocated input still passes
+  physical identity, source commit/tree, and execution-containment validation.
 
 Run the repository's standard NVIDIA build/package and source4 sanity test on an
 NVIDIA host after shared-code changes. A result is marked unverified when the

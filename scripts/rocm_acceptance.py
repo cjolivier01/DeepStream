@@ -69,6 +69,10 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
             source_commit=manifest["evaluation_commit"],
             source_tree_digest=manifest["source_tree_digest"],
         )
+        if execution["exit_code"] != 0:
+            terminal = json.loads(Path(execution["terminal_path"]).read_text())
+            stderr = Path(terminal["stderr_path"]).read_text(errors="replace")
+            raise ValueError(f"acceptance method {method_id} exited {execution['exit_code']}: {stderr}")
         evidence = validate_execution_record(
             execution,
             acceptance_run_id=manifest["acceptance_run_id"],
@@ -91,7 +95,7 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
             raise ValueError(f"acceptance method {method_id} modified an earlier output")
         for path, digest in expected_files.items():
             if actual_files.get(path) != digest:
-                raise ValueError(f"acceptance method {method_id} output digest mismatch for {path}")
+                raise ValueError(f"acceptance method {method_id} output digest mismatch for {path}: actual={actual_files.get(path)} expected={digest}")
         for path, target in expected_links.items():
             if actual_links.get(path) != target:
                 raise ValueError(f"acceptance method {method_id} symlink mismatch for {path}")

@@ -16,6 +16,7 @@ import stat
 import tarfile
 import time
 import uuid
+import zstandard
 from contextlib import nullcontext
 from functools import wraps
 from pathlib import Path, PurePosixPath
@@ -34,22 +35,11 @@ from scripts.rocm_oci_evidence import inspect_oci_layout
 __all__ = ["build_image", "run_container", "run_host_driver_confinement"]
 
 _OCI_RUNTIME_SCHEMA_VERSION = 1
-_REFERENCE_ANNOTATION = "org.opencontainers.image.ref.name"
 _SAFE_ENVIRONMENT = (
     "PATH", "HOME", "XDG_RUNTIME_DIR", "DOCKER_CONFIG", "DOCKER_CONTEXT",
     "DOCKER_HOST", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "DOCKER_API_VERSION",
     "BUILDX_CONFIG",
 )
-_OCI_LAYER_MEDIA_TYPES = {
-    prefix + suffix
-    for prefix in (
-        "application/vnd.oci.image.layer.v1.tar",
-        "application/vnd.oci.image.layer.nondistributable.v1.tar",
-    )
-    for suffix in ("", "+gzip", "+bzip2", "+xz", "+zstd")
-}
-
-
 def _slug(value: str) -> str:
     result = re.sub(r"[^a-z0-9_.-]+", "-", value.lower()).strip("-.")
     return (result or "execution")[:64]
@@ -330,15 +320,7 @@ def _extract_oci_archive(archive_path: Path, layout_path: Path) -> None:
 
 
 def _image_reference_annotations(inspection: dict[str, Any]) -> list[str]:
-    references = []
-    index = inspection["index"]
-    if isinstance(index.get("annotations"), dict) and _REFERENCE_ANNOTATION in index["annotations"]:
-        references.append(index["annotations"][_REFERENCE_ANNOTATION])
-    for manifest in index["manifests"]:
-        annotations = manifest.get("annotations", {})
-        if _REFERENCE_ANNOTATION in annotations:
-            references.append(annotations[_REFERENCE_ANNOTATION])
-    return sorted(set(references))
+    return inspection["image_reference_annotations"]
 
 
 def build_image(
@@ -695,83 +677,7 @@ def _manifest_from_image_inspection(inspection: Mapping[str, Any]) -> str | None
 
 
 def _load_oci_descriptors(layout: Path, expected_manifest_digest: str | None) -> dict[str, Any]:
-    def read_json(path: Path, label: str) -> tuple[dict[str, Any], bytes]:
-        if not path.is_file() or path.stat().st_size > 64 * 1024 * 1024:
-            raise ValueError(f"missing or oversized {label}")
-        data = path.read_bytes()
-        value = _json_output(data, label)
-        if not isinstance(value, dict):
-            raise ValueError(f"{label} must be an object")
-        return value, data
-
-    def blob(descriptor: Any, label: str) -> tuple[Path, dict[str, Any]]:
-        if not isinstance(descriptor, dict):
-            raise ValueError(f"{label} must be a descriptor object")
-        digest = descriptor.get("digest")
-        size = descriptor.get("size")
-        if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-            raise ValueError(f"{label} has an invalid sha256 digest")
-        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
-            raise ValueError(f"{label} has an invalid size")
-        path = layout / "blobs" / "sha256" / digest.removeprefix("sha256:")
-        if not path.is_file() or path.stat().st_size != size or file_digest(path) != digest:
-            raise ValueError(f"{label} physical blob identity mismatch")
-        return path, descriptor
-
-    layout_document, _ = read_json(layout / "oci-layout", "oci-layout")
-    if layout_document.get("imageLayoutVersion") != "1.0.0":
-        raise ValueError("unsupported OCI layout version")
-    index, _ = read_json(layout / "index.json", "OCI index")
-    if index.get("schemaVersion") != 2 or index.get("mediaType") != "application/vnd.oci.image.index.v1+json":
-        raise ValueError("unsupported OCI index")
-    candidates = []
-    for value in index.get("manifests") or []:
-        if not isinstance(value, dict) or value.get("mediaType") != "application/vnd.oci.image.manifest.v1+json":
-            continue
-        platform = value.get("platform") or {}
-        if expected_manifest_digest is not None:
-            if value.get("digest") == expected_manifest_digest:
-                candidates.append(value)
-        elif platform.get("os") == "linux" and platform.get("architecture") == "amd64":
-            candidates.append(value)
-    if len(candidates) != 1:
-        raise ValueError(f"expected exactly one selected linux/amd64 OCI manifest, found {len(candidates)}")
-    manifest_path, manifest_descriptor = blob(candidates[0], "OCI manifest")
-    manifest, _ = read_json(manifest_path, "OCI manifest")
-    if manifest.get("schemaVersion") != 2 or manifest.get("mediaType") != "application/vnd.oci.image.manifest.v1+json":
-        raise ValueError("unsupported selected OCI manifest")
-    config_descriptor = manifest.get("config")
-    if not isinstance(config_descriptor, dict) or config_descriptor.get("mediaType") != "application/vnd.oci.image.config.v1+json":
-        raise ValueError("unsupported OCI config descriptor")
-    config_path, config_descriptor = blob(config_descriptor, "OCI config")
-    config, _ = read_json(config_path, "OCI config")
-    if config.get("os") != "linux" or config.get("architecture") != "amd64":
-        raise ValueError("selected OCI config is not linux/amd64")
-    rootfs = config.get("rootfs") or {}
-    diff_ids = rootfs.get("diff_ids")
-    layer_descriptors = []
-    for index_value, descriptor in enumerate(manifest.get("layers") or []):
-        if not isinstance(descriptor, dict) or descriptor.get("mediaType") not in _OCI_LAYER_MEDIA_TYPES:
-            raise ValueError(f"invalid OCI layer descriptor {index_value}")
-        _, descriptor = blob(descriptor, f"OCI layer {index_value}")
-        layer_descriptors.append(descriptor)
-    if not isinstance(diff_ids, list) or len(diff_ids) != len(layer_descriptors):
-        raise ValueError("OCI config diff IDs do not cover the selected layers")
-    for diff_id in diff_ids:
-        if not isinstance(diff_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", diff_id):
-            raise ValueError("invalid OCI diff ID")
-    return {
-        "index": index,
-        "index_digest": file_digest(layout / "index.json"),
-        "manifest_descriptor": manifest_descriptor,
-        "manifest": manifest,
-        "manifest_digest": manifest_descriptor["digest"],
-        "config_descriptor": config_descriptor,
-        "config": config,
-        "config_digest": config_descriptor["digest"],
-        "layer_descriptors": layer_descriptors,
-        "diff_ids": diff_ids,
-    }
+    return inspect_oci_layout(layout, expected_manifest_digest=expected_manifest_digest)
 
 
 def _docker_archive_from_oci(
@@ -811,8 +717,6 @@ def _docker_archive_from_oci(
         destination = work / layer_name
         media_type = descriptor["mediaType"]
         compression = "gzip" if media_type.endswith("+gzip") else "bzip2" if media_type.endswith("+bzip2") else "xz" if media_type.endswith("+xz") else "zstd" if media_type.endswith("+zstd") else "none"
-        if compression == "zstd":
-            raise ValueError("zstd OCI layers cannot be adapted by the Python standard library")
         uncompressed = hashlib.sha256()
         with source.open("rb") as raw:
             if compression == "none":
@@ -821,8 +725,10 @@ def _docker_archive_from_oci(
                 context = gzip.GzipFile(fileobj=raw, mode="rb")
             elif compression == "bzip2":
                 context = bz2.BZ2File(raw, mode="rb")
-            else:
+            elif compression == "xz":
                 context = lzma.LZMAFile(raw, mode="rb")
+            else:
+                context = zstandard.ZstdDecompressor().stream_reader(raw, read_across_frames=True)
             with context as stream, destination.open("xb") as output:
                 while True:
                     chunk = stream.read(1024 * 1024)

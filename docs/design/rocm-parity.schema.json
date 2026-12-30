@@ -7,7 +7,7 @@
   "required": [
     "schema_version", "evaluation_commit", "evaluation_platforms", "baseline_catalog",
     "acceptance_run", "asset_documents", "container_records", "baseline_items", "baseline_runs",
-    "numerical_samples", "distribution_evidence", "performance_samples", "memory_evidence", "stress_evidence", "install_manifests", "build_records",
+    "numerical_samples", "distribution_evidence", "performance_samples", "memory_evidence", "stress_evidence", "rdma_evidence", "install_manifests", "build_records",
     "package_records", "components"
   ],
   "properties": {
@@ -37,6 +37,18 @@
     "baseline_catalog": { "$ref": "#/$defs/baseline_catalog" },
     "acceptance_run": { "$ref": "#/$defs/acceptance_run" },
     "asset_documents": {
+      "type": "object",
+      "additionalProperties": { "type": "string", "minLength": 1 }
+    },
+    "grant_bodies": {
+      "type": "object",
+      "additionalProperties": { "type": "string", "minLength": 1 }
+    },
+    "grant_signatures": {
+      "type": "object",
+      "additionalProperties": { "type": "string", "minLength": 1 }
+    },
+    "trusted_keys": {
       "type": "object",
       "additionalProperties": { "type": "string", "minLength": 1 }
     },
@@ -132,6 +144,10 @@
       }
     },
     "stress_evidence": {
+      "type": "object",
+      "additionalProperties": { "type": "object" }
+    },
+    "rdma_evidence": {
       "type": "object",
       "additionalProperties": { "type": "object" }
     },
@@ -707,7 +723,7 @@
       "type": "object",
       "required": [
         "image_id", "context_digest", "definition_inventory_id", "definition_digest",
-        "base_inventory_id", "base_image_digest", "image_digest", "package_digest",
+        "base_inventory_id", "base_reference_digest", "base_image_digest", "image_digest", "package_digest",
         "context_path", "context_entries", "oci_layout_path", "oci_index_digest",
         "config_digest", "layer_digests", "diff_ids", "base_payload_entries", "build_execution", "image_reference", "oci_archive_path", "validation_run_id", "backend"
       ],
@@ -734,6 +750,7 @@
         "definition_inventory_id": { "$ref": "#/$defs/id" },
         "definition_digest": { "$ref": "#/$defs/digest" },
         "base_inventory_id": { "$ref": "#/$defs/id" },
+        "base_reference_digest": { "$ref": "#/$defs/digest" },
         "base_image_digest": { "$ref": "#/$defs/digest" },
         "image_digest": { "$ref": "#/$defs/digest" },
         "package_digest": { "$ref": "#/$defs/digest" },
@@ -2312,6 +2329,10 @@
         "rdma_interfaces": {
           "type": "object", "minProperties": 2, "maxProperties": 2,
           "additionalProperties": { "type": "string", "minLength": 1 }
+        },
+        "rdma_evidence_digests": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/digest" }
         },
         "oci_runtime": { "type": "object" },
         "stage_evidence": {

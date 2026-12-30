@@ -266,8 +266,22 @@ def validate_execution_record(
         raise ValueError(f"execution acceptance identity mismatch for {execution_id}")
     if record["parent_execution_id"] != parent_execution_id:
         raise ValueError(f"execution parent mismatch for {execution_id}")
-    invocation = _load_json(Path(record["invocation_path"]), record["invocation_digest"], "execution invocation")
-    terminal = _load_json(Path(record["terminal_path"]), record["terminal_digest"], "execution terminal")
+    for prefix, target in (path_mappings or {}).items():
+        for value in (prefix, target):
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"invalid execution path mapping: {prefix!r} -> {target!r}")
+            path = Path(value)
+            if path.as_posix() != value or not path.is_absolute() or value == "/" or ".." in path.parts:
+                raise ValueError(f"invalid execution path mapping: {prefix!r} -> {target!r}")
+
+    def mapped_path(value: str) -> Path:
+        for prefix, target in sorted((path_mappings or {}).items(), key=lambda item: len(item[0]), reverse=True):
+            if value == prefix or value.startswith(prefix.rstrip("/") + "/"):
+                return Path(target) / value.removeprefix(prefix).lstrip("/")
+        return Path(value)
+
+    invocation = _load_json(mapped_path(record["invocation_path"]), record["invocation_digest"], "execution invocation")
+    terminal = _load_json(mapped_path(record["terminal_path"]), record["terminal_digest"], "execution terminal")
     common_fields = (
         "schema_version", "execution_id", "acceptance_run_id", "parent_execution_id",
         "execution_backend", "image_manifest_digest", "image_config_digest",
@@ -301,17 +315,15 @@ def validate_execution_record(
         raise ValueError(f"missing OCI execution identities for {execution_id}")
     if invocation["execution_backend"] == "host" and (invocation["image_manifest_digest"] is not None or invocation["image_config_digest"] is not None):
         raise ValueError(f"host execution carries OCI identities for {execution_id}")
-    runner_value = invocation["runner_path"]
-    runner_path = Path(runner_value)
-    for prefix, target in sorted((path_mappings or {}).items(), key=lambda item: len(item[0]), reverse=True):
-        if runner_value == prefix or runner_value.startswith(prefix.rstrip("/") + "/"):
-            runner_path = Path(target) / runner_value.removeprefix(prefix).lstrip("/")
-            break
+    runner_path = mapped_path(invocation["runner_path"])
     if file_digest(runner_path) != invocation["runner_digest"]:
         raise ValueError(f"execution runner digest mismatch for {execution_id}")
     if not invocation["argv"] or invocation["command"] != shlex.join(invocation["argv"]):
         raise ValueError(f"execution argv mismatch for {execution_id}")
-    resolved = resolve_executable(invocation["argv"][0], Path(invocation["cwd"]), invocation["environment"])
+    executable = invocation["argv"][0]
+    if "/" in executable:
+        executable = str(mapped_path(executable))
+    resolved = resolve_executable(executable, mapped_path(invocation["cwd"]), invocation["environment"])
     if file_digest(resolved) != invocation["executable_digest"]:
         raise ValueError(f"resolved executable identity mismatch for {execution_id}")
     if not Path(invocation["executable_path"]).is_absolute():
@@ -328,9 +340,9 @@ def validate_execution_record(
         raise ValueError(f"invalid source tree digest for {execution_id}")
     if invocation["stdout_digest"] is not None or invocation["stderr_digest"] is not None:
         raise ValueError(f"pre-spawn invocation unexpectedly contains output digests for {execution_id}")
-    if file_digest(Path(terminal["stdout_path"])) != terminal["stdout_digest"]:
+    if file_digest(mapped_path(terminal["stdout_path"])) != terminal["stdout_digest"]:
         raise ValueError(f"execution stdout digest mismatch for {execution_id}")
-    if file_digest(Path(terminal["stderr_path"])) != terminal["stderr_digest"]:
+    if file_digest(mapped_path(terminal["stderr_path"])) != terminal["stderr_digest"]:
         raise ValueError(f"execution stderr digest mismatch for {execution_id}")
     if invocation["started_wall_ns"] > terminal["ended_wall_ns"] or invocation["started_monotonic_ns"] > terminal["ended_monotonic_ns"]:
         raise ValueError(f"execution time ordering mismatch for {execution_id}")

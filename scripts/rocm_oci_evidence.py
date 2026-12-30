@@ -29,6 +29,7 @@ import re
 import stat
 import tarfile
 import zlib
+import zstandard
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 
@@ -444,7 +445,7 @@ def _decompress(stream: _HashingReader, compression: str, label: str) -> BinaryI
     if compression == "xz":
         return lzma.LZMAFile(stream, mode="rb")
     if compression == "zstd":
-        raise ValueError(f"zstd OCI layer cannot be inspected with this Python standard library: {label}")
+        return zstandard.ZstdDecompressor().stream_reader(stream, read_across_frames=True)
     raise ValueError(f"unsupported layer compression {compression!r} for {label}")
 
 
@@ -552,7 +553,7 @@ def _scan_layer(
             store.finish(descriptor, compressed, label)
     except ValueError:
         raise
-    except (tarfile.TarError, EOFError, OSError, zlib.error, lzma.LZMAError) as error:
+    except (tarfile.TarError, EOFError, OSError, zlib.error, lzma.LZMAError, zstandard.ZstdError) as error:
         raise ValueError(f"invalid or unsupported {label}: {error}") from error
     _fail(set(retrieved) == set(wanted_members), f"missing final file source members while rereading {label}")
     return operations, retrieved
@@ -620,9 +621,8 @@ def _apply_layer(rootfs: dict[str, dict[str, Any]], operations: list[dict[str, A
         else:
             _remove_path(rootfs, path)
             rootfs[path] = dict(operation)
-    for operation in operations:
-        if operation["type"] == "hardlink":
-            _bind_hardlink(rootfs, operation["path"], set(), label)
+            if operation["type"] == "hardlink":
+                _bind_hardlink(rootfs, path, set(), label)
 
 
 def _validate_final_symlinks(rootfs: dict[str, dict[str, Any]]) -> None:
@@ -688,16 +688,15 @@ def inspect_oci_layout(
 ) -> dict[str, Any]:
     """Inspect an OCI layout without extraction, network access, or subprocesses.
 
-    The index must directly reference OCI image manifests; exactly one manifest
-    must satisfy linux/amd64 and any supplied image-id or manifest-digest
-    constraint. All index manifests and all their config/layer blobs are physically
-    verified. The selected config and layers are semantically validated and all
+    Root and nested indexes are recursively resolved; exactly one manifest must
+    satisfy linux/amd64 and any supplied image-id or manifest-digest constraint.
+    All reachable index, manifest, config, and layer blobs are physically verified.
+    The selected config and layers are semantically validated and all
     selected layers are applied in order.
 
-    OCI tar, gzip, bzip2, and xz layer media types are supported. The standard OCI
-    zstd media type is recognized but rejected when selected because Python's
-    standard library does not provide a portable zstd decoder across supported
-    versions. Returned environment is a key/value map; environment_list preserves
+    Nested OCI indexes are supported, with platform and annotations inherited by
+    their children. OCI tar, gzip, bzip2, xz, and zstd layer media types are
+    supported. Returned environment is a key/value map; environment_list preserves
     the original OCI entry order. native_elf_members contains path, digest, source
     identity, flattened ELF evidence, and the complete inspection object.
     """
@@ -734,53 +733,83 @@ def inspect_oci_layout(
     manifest_values = _list(index.get("manifests"), "index.json.manifests")
     _fail(bool(manifest_values), "index.json.manifests must not be empty")
 
-    records = []
-    for manifest_index, value in enumerate(manifest_values):
-        label = f"index.json.manifests[{manifest_index}]"
-        descriptor = store.register(_validate_descriptor(value, label, {_MANIFEST_MEDIA_TYPE}), label)
-        manifest = _parse_json(store.read_json_bytes(descriptor, label), f"manifest {descriptor['digest']}")
-        _fail(
-            manifest.get("schemaVersion") == 2 and not isinstance(manifest.get("schemaVersion"), bool),
-            f"manifest schemaVersion must be 2 for {descriptor['digest']}",
-        )
-        _fail(
-            manifest.get("mediaType") == _MANIFEST_MEDIA_TYPE,
-            f"manifest mediaType must be {_MANIFEST_MEDIA_TYPE} for {descriptor['digest']}",
-        )
-        if "annotations" in manifest:
-            _string_map(manifest["annotations"], f"manifest {descriptor['digest']}.annotations")
-        config_label = f"manifest {descriptor['digest']}.config"
-        config_descriptor = store.register(
-            _validate_descriptor(manifest.get("config"), config_label, {_CONFIG_MEDIA_TYPE}),
-            config_label,
-        )
-        layer_values = _list(manifest.get("layers"), f"manifest {descriptor['digest']}.layers")
-        layer_descriptors = []
-        for layer_index, layer_value in enumerate(layer_values):
-            layer_label = f"manifest {descriptor['digest']}.layers[{layer_index}]"
-            layer_descriptor = _validate_descriptor(layer_value, layer_label, set(_LAYER_MEDIA_TYPES))
-            layer_descriptors.append(store.register(layer_descriptor, layer_label))
-        if "subject" in manifest:
-            subject_label = f"manifest {descriptor['digest']}.subject"
-            subject = _validate_descriptor(manifest["subject"], subject_label, {_INDEX_MEDIA_TYPE, _MANIFEST_MEDIA_TYPE})
-            store.register(subject, subject_label)
-        records.append({
-            "descriptor": descriptor,
-            "manifest": manifest,
-            "config_descriptor": config_descriptor,
-            "layer_descriptors": layer_descriptors,
-        })
+    reference_annotations = set()
+
+    def collect_references(document=None, descriptor=None):
+        for candidate in (document or {}, descriptor or {}):
+            annotations = candidate.get("annotations", {})
+            reference = annotations.get("org.opencontainers.image.ref.name")
+            if reference is not None:
+                reference_annotations.add(reference)
+
+    def read_index(index_document, values, inherited_platform=None, inherited_annotations=None, ancestors=frozenset()):
+        collect_references(index_document)
+        records = []
+        for manifest_index, value in enumerate(values):
+            label = f"index.json.manifests[{manifest_index}]"
+            descriptor = store.register(_validate_descriptor(value, label, {_INDEX_MEDIA_TYPE, _MANIFEST_MEDIA_TYPE}), label)
+            collect_references(descriptor=descriptor)
+            platform = descriptor.get("platform", inherited_platform)
+            annotations = {**(inherited_annotations or {}), **descriptor.get("annotations", {})}
+            if descriptor["mediaType"] == _INDEX_MEDIA_TYPE:
+                _fail(descriptor["digest"] not in ancestors, f"recursive OCI index at {descriptor['digest']}")
+                nested = _parse_json(store.read_json_bytes(descriptor, label), f"nested index {descriptor['digest']}")
+                _fail(nested.get("schemaVersion") == 2 and not isinstance(nested.get("schemaVersion"), bool), f"nested index schemaVersion must be 2 for {descriptor['digest']}")
+                _fail(nested.get("mediaType") == _INDEX_MEDIA_TYPE, f"nested index mediaType must be {_INDEX_MEDIA_TYPE} for {descriptor['digest']}")
+                if "annotations" in nested:
+                    _string_map(nested["annotations"], f"nested index {descriptor['digest']}.annotations")
+                nested_values = _list(nested.get("manifests"), f"nested index {descriptor['digest']}.manifests")
+                _fail(bool(nested_values), f"nested index manifests must not be empty for {descriptor['digest']}")
+                records.extend(read_index(nested, nested_values, platform, annotations, ancestors | {descriptor["digest"]}))
+                continue
+            manifest = _parse_json(store.read_json_bytes(descriptor, label), f"manifest {descriptor['digest']}")
+            _fail(
+                manifest.get("schemaVersion") == 2 and not isinstance(manifest.get("schemaVersion"), bool),
+                f"manifest schemaVersion must be 2 for {descriptor['digest']}",
+            )
+            _fail(
+                manifest.get("mediaType") == _MANIFEST_MEDIA_TYPE,
+                f"manifest mediaType must be {_MANIFEST_MEDIA_TYPE} for {descriptor['digest']}",
+            )
+            if "annotations" in manifest:
+                _string_map(manifest["annotations"], f"manifest {descriptor['digest']}.annotations")
+            config_label = f"manifest {descriptor['digest']}.config"
+            config_descriptor = store.register(
+                _validate_descriptor(manifest.get("config"), config_label, {_CONFIG_MEDIA_TYPE}),
+                config_label,
+            )
+            layer_values = _list(manifest.get("layers"), f"manifest {descriptor['digest']}.layers")
+            layer_descriptors = []
+            for layer_index, layer_value in enumerate(layer_values):
+                layer_label = f"manifest {descriptor['digest']}.layers[{layer_index}]"
+                layer_descriptor = _validate_descriptor(layer_value, layer_label, set(_LAYER_MEDIA_TYPES))
+                layer_descriptors.append(store.register(layer_descriptor, layer_label))
+            if "subject" in manifest:
+                subject_label = f"manifest {descriptor['digest']}.subject"
+                subject = _validate_descriptor(manifest["subject"], subject_label, {_INDEX_MEDIA_TYPE, _MANIFEST_MEDIA_TYPE})
+                store.register(subject, subject_label)
+            records.append({
+                "descriptor": descriptor,
+                "manifest": manifest,
+                "config_descriptor": config_descriptor,
+                "layer_descriptors": layer_descriptors,
+                "platform": platform,
+                "annotations": annotations,
+            })
+        return records
+
+    records = read_index(index, manifest_values, ancestors={index_reader.digest})
 
     store.assert_closure()
     candidates = []
     for record in records:
         descriptor = record["descriptor"]
-        platform = descriptor.get("platform")
+        platform = record["platform"]
         if not isinstance(platform, dict):
             continue
         if platform.get("os") != "linux" or platform.get("architecture") != "amd64":
             continue
-        annotations = descriptor.get("annotations", {})
+        annotations = record["annotations"]
         if expected_image_id is not None and annotations.get(_IMAGE_ID_ANNOTATION) != expected_image_id:
             continue
         if expected_manifest_digest is not None and descriptor["digest"] != expected_manifest_digest:
@@ -788,9 +817,13 @@ def inspect_oci_layout(
         candidates.append(record)
     _fail(len(candidates) == 1, f"expected exactly one selected linux/amd64 OCI manifest, found {len(candidates)}")
     selected = candidates[0]
-    manifest_descriptor = selected["descriptor"]
+    manifest_descriptor = {
+        **selected["descriptor"],
+        "platform": selected["platform"],
+        "annotations": selected["annotations"],
+    }
     manifest = selected["manifest"]
-    annotations = manifest_descriptor.get("annotations", {})
+    annotations = selected["annotations"]
     image_id = annotations.get(_IMAGE_ID_ANNOTATION)
     if image_id is not None:
         _fail(isinstance(image_id, str) and bool(image_id), f"selected {_IMAGE_ID_ANNOTATION} annotation must be nonempty")
@@ -933,6 +966,7 @@ def inspect_oci_layout(
         "index_digest": index_reader.digest,
         "oci_layout": layout,
         "index": index,
+        "image_reference_annotations": sorted(reference_annotations),
         "manifest_descriptor": manifest_descriptor,
         "manifest": manifest,
         "config_descriptor": config_descriptor,

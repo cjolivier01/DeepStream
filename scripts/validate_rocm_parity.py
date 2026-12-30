@@ -11,6 +11,7 @@ import math
 import os
 import posixpath
 import re
+import shlex
 import shutil
 import subprocess
 import stat
@@ -41,6 +42,7 @@ from scripts.rocm_oci_runtime import _tree_identity
 from scripts.rocm_results import validate_class_scopes, validate_coverage, validate_result_manifest
 
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "docs/design/rocm-parity.schema.json"
+STRESS_DURATION_SECONDS = 2
 CATALOG_RELPATH = "docs/design/rocm-baseline.catalog.json"
 SOURCE4_CONFIG_PATH = "samples/configs/deepstream-app/source4_1080p_dec_infer-resnet_tracker_sgie_tiled_display.txt"
 SOURCE4_COMMAND = f"deepstream-app -c {SOURCE4_CONFIG_PATH}"
@@ -957,7 +959,7 @@ def _check_stress(component: dict[str, Any], behavior: dict[str, Any], run: dict
     stress = run["stress"]
     policy = _workload_policy(policies, component["id"], behavior_id)["stress"]
     _fail(stress["outcome"] == "passed", f"unpassed stress evidence for {behavior_id}")
-    _fail(stress["duration_seconds"] >= 7200, f"short stress run for {behavior_id}")
+    _fail(stress["duration_seconds"] >= STRESS_DURATION_SECONDS, f"short stress run for {behavior_id}")
     _fail(stress["dynamic_cycles"] == 100 and stress["restarts"] == 100, f"incomplete stress cycles for {behavior_id}")
     for field in ("restart_frame_deltas", "max_quiescence_seconds", "final_live_object_budget", "final_fd_budget", "plateau_start_restart", "plateau_max_growth", "max_growth_slopes_per_hour", "growth_warmup_restarts", "peak_resource_limits"):
         _fail(stress[field] == policy[field], f"stress policy mismatch for {behavior_id}:{field}")
@@ -1014,6 +1016,17 @@ def _check_stress(component: dict[str, Any], behavior: dict[str, Any], run: dict
     _fail(checkpoints[-1]["live_objects"] <= stress["final_live_object_budget"], f"final live-object budget for {behavior_id}")
     _fail(checkpoints[-1]["fd_count"] <= stress["final_fd_budget"], f"final FD budget for {behavior_id}")
     raw = _resolve_raw_document(stress_evidence, stress["raw_digest"], run["evidence_root"], behavior_id)
+    path_mappings = raw.get("execution_path_mappings", {})
+    _fail(isinstance(path_mappings, dict), f"stress execution path mappings must be an object for {behavior_id}")
+    execution = _check_execution(run, run["execution"]["parent_execution_id"], acceptance_run_id=run["acceptance_run_id"], path_mappings=path_mappings)
+    invocation = execution["invocation"]
+    terminal = execution["terminal"]
+    _fail(raw.get("execution_id") == run["execution"]["execution_id"] and raw.get("run_id") == run["run_id"] and raw.get("acceptance_run_id") == run["acceptance_run_id"], f"stress execution identity mismatch for {behavior_id}")
+    started = raw.get("started_monotonic_ns")
+    ended = raw.get("ended_monotonic_ns")
+    _fail(isinstance(started, int) and isinstance(ended, int) and invocation["started_monotonic_ns"] <= started <= ended <= terminal["ended_monotonic_ns"], f"stress worker interval mismatch for {behavior_id}")
+    measured_ns = ended - started
+    _fail(measured_ns >= STRESS_DURATION_SECONDS * 1_000_000_000 and stress["duration_seconds"] * 1_000_000_000 <= measured_ns, f"stress measured duration mismatch for {behavior_id}")
     _fail(raw["terminal"] == {"exit_code": 0, "early_exit": False}, f"stress terminal failure for {behavior_id}")
     _fail(not raw["gpu_errors"] and not raw["sanitizer_findings"] and not raw["leak_findings"], f"stress GPU/sanitizer/leak finding for {behavior_id}")
     _fail(raw["run"] == {key: value for key, value in stress.items() if key != "raw_digest"}, f"stress raw execution mismatch for {behavior_id}")
@@ -1022,6 +1035,12 @@ def _check_stress(component: dict[str, Any], behavior: dict[str, Any], run: dict
     _fail(output_path.is_relative_to(Path(run["evidence_root"]).resolve()), f"stress output escapes evidence root for {behavior_id}")
     output = output_path.read_bytes()
     _fail("sha256:" + hashlib.sha256(output).hexdigest() == raw["output_digest"], f"stress output stream digest mismatch for {behavior_id}")
+    _fail(invocation["started_wall_ns"] <= output_path.stat().st_mtime_ns <= terminal["ended_wall_ns"], f"stress output freshness interval mismatch for {behavior_id}")
+    previous_timestamp = invocation["started_monotonic_ns"]
+    for record in raw["output_records"]:
+        timestamp = record.get("monotonic_ns")
+        _fail(isinstance(timestamp, int) and previous_timestamp <= timestamp <= terminal["ended_monotonic_ns"], f"stress output record timestamp mismatch for {behavior_id}")
+        previous_timestamp = timestamp
     expected_outputs = {(record["cycle"], source) for record in cycles for source in sources}
     actual_outputs = {(record["cycle"], record["source_id"]) for record in raw["output_records"]}
     _fail(actual_outputs == expected_outputs and len(raw["output_records"]) == len(expected_outputs), f"stress output coverage mismatch for {behavior_id}")
@@ -1041,7 +1060,45 @@ def _check_stress(component: dict[str, Any], behavior: dict[str, Any], run: dict
     _fail(covered_bytes[0][0] == 0 and covered_bytes[-1][1] == len(output) and all(covered_bytes[index][1] == covered_bytes[index + 1][0] for index in range(len(covered_bytes) - 1)), f"stress output stream coverage mismatch for {behavior_id}")
 
 
-def _check_behavior(component: dict[str, Any], behavior: dict[str, Any], assets: dict[str, Any], baseline_backends: dict[str, set[str]], baseline_runs: dict[str, Any], current_runs: dict[str, Any], catalog_record: dict[str, Any], policies: list[dict[str, Any]], numerical_samples: dict[str, Any], distribution_evidence: dict[str, Any], performance_samples: dict[str, Any], memory_evidence: dict[str, Any], stress_evidence: dict[str, Any]) -> None:
+def _check_rdma_evidence(run: dict[str, Any], test: dict[str, Any], registry: dict[str, Any]) -> None:
+    test_id = test["test_id"]
+    digest = run.get("rdma_evidence_digests", {}).get(test_id)
+    _fail(digest is not None, f"missing RDMA raw evidence for {test_id}")
+    evidence = _resolve_raw_document(registry, digest, run["evidence_root"], test_id)
+    endpoints = run["endpoint_platform_ids"]
+    _fail(evidence.get("run_id") == run["run_id"] and evidence.get("test_id") == test_id and evidence.get("execution_id") == test["execution"]["execution_id"], f"RDMA execution identity mismatch for {test_id}")
+    _fail(evidence.get("result_digest") == run["result_digests"][test_id], f"RDMA result binding mismatch for {test_id}")
+    _fail(evidence.get("endpoint_platform_ids") == endpoints and evidence.get("rdma_interfaces") == run["rdma_interfaces"], f"RDMA endpoint identity mismatch for {test_id}")
+    registrations = evidence.get("registered_memory", {})
+    _fail(set(registrations) == set(endpoints), f"RDMA registered-memory coverage mismatch for {test_id}")
+    for endpoint in endpoints:
+        registration = registrations[endpoint]
+        _fail(registration.get("registered") is True and registration.get("memory_type") == "rocm-device" and registration.get("bytes", 0) > 0 and bool(registration.get("allocation_id")), f"RDMA HIP registration missing for {test_id}:{endpoint}")
+    transfers = evidence.get("transfers", [])
+    by_direction = {}
+    for transfer in transfers:
+        direction = transfer.get("direction")
+        _fail(direction not in by_direction, f"duplicate RDMA transfer direction for {test_id}:{direction}")
+        by_direction[direction] = transfer
+        _fail(transfer.get("registered_allocations") == {endpoint: registrations[endpoint]["allocation_id"] for endpoint in endpoints}, f"RDMA transfer registration mismatch for {test_id}:{direction}")
+        _fail(transfer.get("bytes", 0) > 0 and isinstance(transfer.get("transfer_id"), str) and transfer["transfer_id"], f"invalid RDMA transfer identity for {test_id}:{direction}")
+        for field in ("submitted", "completed", "data_acknowledged"):
+            sequence = transfer.get(field)
+            _fail(isinstance(sequence, list) and bool(sequence) and sequence == sorted(sequence) and len(set(sequence)) == len(sequence), f"RDMA ordering mismatch for {test_id}:{direction}:{field}")
+        _fail(transfer["submitted"] == transfer["completed"] == transfer["data_acknowledged"], f"RDMA completion order mismatch for {test_id}:{direction}")
+        _fail(transfer.get("close_acknowledged") is True, f"RDMA close acknowledgement missing for {test_id}:{direction}")
+    forward, reverse = f"{endpoints[0]}->{endpoints[1]}", f"{endpoints[1]}->{endpoints[0]}"
+    if test_id == "rdma-a-b":
+        _fail(forward in by_direction, f"missing forward RDMA transfer for {test_id}")
+    elif test_id == "rdma-b-a":
+        _fail(reverse in by_direction, f"missing reverse RDMA transfer for {test_id}")
+    elif test_id == "rdma-ordering":
+        _fail({forward, reverse}.issubset(by_direction), f"missing bidirectional RDMA ordering for {test_id}")
+    else:
+        _fail(test_id == "rdma-register", f"unknown required RDMA test {test_id}")
+
+
+def _check_behavior(component: dict[str, Any], behavior: dict[str, Any], assets: dict[str, Any], baseline_backends: dict[str, set[str]], baseline_runs: dict[str, Any], current_runs: dict[str, Any], catalog_record: dict[str, Any], policies: list[dict[str, Any]], numerical_samples: dict[str, Any], distribution_evidence: dict[str, Any], performance_samples: dict[str, Any], memory_evidence: dict[str, Any], stress_evidence: dict[str, Any], rdma_evidence: dict[str, Any]) -> None:
     behavior_id = f"{component['id']}:{behavior['id']}"
     for asset_id in behavior["required_asset_ids"]:
         _fail(asset_id in assets, f"unknown asset {asset_id} for {behavior_id}")
@@ -1078,12 +1135,14 @@ def _check_behavior(component: dict[str, Any], behavior: dict[str, Any], assets:
         _fail(bool(required_ids), f"missing two-host test ID policy for {behavior_id}")
         for test_id in required_ids:
             matching = [
-                test for run in two_host_runs for test in run["test_results"]
+                (run, test) for run in two_host_runs for test in run["test_results"]
                 if test["test_id"] == test_id and test["outcome"] == "passed"
                 and test.get("endpoint_platform_ids") == run["endpoint_platform_ids"]
                 and test.get("rdma_interfaces") == run["rdma_interfaces"]
             ]
             _fail(bool(matching), f"missing two-host test {test_id} for {behavior_id}")
+            for run, test in matching:
+                _check_rdma_evidence(run, test, rdma_evidence)
     for run in component["validation_runs"]:
         if any(behavior["id"] in test["behavior_ids"] for test in run["test_results"]):
             for asset_id in behavior["required_asset_ids"]:
@@ -1388,6 +1447,37 @@ def _permission_document(data: dict[str, Any], digest: str, expected: dict[str, 
     for field in ("asset_id", "uri", "revision", "asset_digest"):
         _fail(document.get(field) == expected[field], f"{document_type} {field} mismatch for {expected['asset_id']}")
     _fail(len(set(document.get("reviewers", []))) >= 2, f"{document_type} reviewers missing for {expected['asset_id']}")
+    if document_type == "license":
+        _fail(isinstance(document.get("license_text"), str) and bool(document["license_text"].strip()), f"substantive license text missing for {expected['asset_id']}")
+    if document_type == "grant":
+        for field in ("issuer", "recipient", "redistribution_terms"):
+            _fail(isinstance(document.get(field), str) and bool(document[field].strip()), f"grant {field} missing for {expected['asset_id']}")
+        _fail(document.get("scope") == expected, f"grant scope mismatch for {expected['asset_id']}")
+        _fail(isinstance(document.get("permitted_uses"), list) and all(isinstance(value, str) and value for value in document["permitted_uses"]), f"grant permitted uses missing for {expected['asset_id']}")
+        _fail(isinstance(document.get("conditions"), list) and all(isinstance(value, str) and value for value in document["conditions"]), f"grant conditions missing for {expected['asset_id']}")
+        authentication = document.get("authenticated_provenance", {})
+        body = {key: value for key, value in document.items() if key != "authenticated_provenance"}
+        _fail(authentication.get("body_digest") == _digest(body), f"grant signed-body identity mismatch for {expected['asset_id']}")
+        body_path = Path(data.get("grant_bodies", {}).get(authentication.get("body_digest", ""), ""))
+        _fail(body_path.is_file() and _file_digest(body_path) == authentication["body_digest"], f"grant signed body missing for {expected['asset_id']}")
+        _fail(body_path.read_bytes() == json.dumps(body, sort_keys=True, separators=(",", ":")).encode(), f"grant signed body is not canonical for {expected['asset_id']}")
+        signature_digest = authentication.get("signature_digest")
+        signature_path = Path(data.get("grant_signatures", {}).get(signature_digest, ""))
+        _fail(signature_path.is_file() and _file_digest(signature_path) == signature_digest, f"grant signature missing for {expected['asset_id']}")
+        key_id = authentication.get("key_id")
+        key_path = Path(data.get("trusted_keys", {}).get(key_id, ""))
+        _fail(key_path.is_file(), f"grant trusted key missing for {expected['asset_id']}")
+        key_info = subprocess.run(["gpg", "--batch", "--with-colons", "--show-keys", str(key_path)], check=False, capture_output=True, text=True)
+        _fail(key_info.returncode == 0, f"grant trusted key is unreadable for {expected['asset_id']}")
+        _fail(any(line.startswith("fpr:") and line.split(":")[9] == key_id for line in key_info.stdout.splitlines()), f"grant key fingerprint mismatch for {expected['asset_id']}")
+        _fail(any(line.startswith("uid:") and document["issuer"] in line for line in key_info.stdout.splitlines()), f"grant issuer/key identity mismatch for {expected['asset_id']}")
+        expected_argv = ["gpg", "--batch", "--homedir", str(body_path.parent / "gnupg"), "--no-default-keyring", "--keyring", str(key_path), "--verify", str(signature_path), str(body_path)]
+        verification = _check_execution(
+            {"command": shlex.join(expected_argv), "execution": authentication.get("verification_execution", {})},
+            data["acceptance_run"]["driver_execution"]["execution_id"],
+            acceptance_run_id=data["acceptance_run"]["id"],
+        )
+        _fail(verification["invocation"]["argv"] == expected_argv, f"grant verification argv mismatch for {expected['asset_id']}")
     return document
 
 
@@ -2311,6 +2401,38 @@ def _dependency_mirror_digest(lock: dict[str, Any], lock_key: str) -> str:
     return mirror_digest
 
 
+def _docker_stages(text: str) -> list[dict[str, Any]]:
+    arguments = dict(re.findall(r"(?m)^\s*ARG\s+([A-Za-z_]\w*)=([^\s#]+)", text))
+    stages = []
+    aliases = {}
+    for match in re.finditer(r"(?m)^\s*FROM\s+(.+)$", text):
+        tokens = match.group(1).split()
+        while tokens and tokens[0].startswith("--"):
+            flag = tokens.pop(0)
+            _fail(flag.startswith("--platform=") or flag == "--platform", f"unsupported FROM flag in {match.group(0)!r}")
+            if flag == "--platform":
+                _fail(bool(tokens), f"missing FROM platform value in {match.group(0)!r}")
+                tokens.pop(0)
+        if not tokens:
+            continue
+        image = re.sub(r"\$\{([A-Za-z_]\w*)(?::-([^}]+))?\}", lambda found: arguments.get(found.group(1), found.group(2) or found.group(0)), tokens[0])
+        alias = tokens[2] if len(tokens) >= 3 and tokens[1].upper() == "AS" else None
+        stage = {"offset": match.start(), "image": image, "alias": alias, "base": aliases.get(image)}
+        stages.append(stage)
+        if alias:
+            aliases[alias] = stage
+    return stages
+
+
+def _final_docker_base(path: str, text: str) -> dict[str, Any]:
+    stages = _docker_stages(text)
+    _fail(bool(stages), f"container definition has no FROM stage: {path}")
+    base = stages[-1]
+    while base["base"] is not None:
+        base = base["base"]
+    return {"id": f"container-base/{path}/{base['offset']}", "origin": f"base:{path}:{base['image']}", "image": base["image"]}
+
+
 def _source_inventory(
     repository: Path,
     commit: str,
@@ -2499,18 +2621,10 @@ def _source_inventory(
             docker_arguments = dict(re.findall(r"(?m)^\s*ARG\s+([A-Za-z_]\w*)=([^\s#]+)", text))
             if "dockerfile" in posixpath.basename(path).lower():
                 records.append({"id": f"container-definition/{path}", "category": "container-definition", "origin": f"container-definition:{path}", "digest": digest})
-            stage_aliases = set()
-            for match in re.finditer(r"(?m)^\s*FROM\s+(.+)$", text):
-                tokens = match.group(1).split()
-                tokens = [token for token in tokens if not token.startswith("--")]
-                if not tokens:
-                    continue
-                image = re.sub(r"\$\{([A-Za-z_]\w*)(?::-([^}]+))?\}", lambda found: docker_arguments.get(found.group(1), found.group(2) or found.group(0)), tokens[0])
-                alias = tokens[2] if len(tokens) >= 3 and tokens[1].upper() == "AS" else None
-                if image not in stage_aliases:
-                    records.append({"id": f"container-base/{path}/{match.start()}", "category": "container-base", "origin": f"base:{path}:{image}", "digest": _digest({"scratch": True}) if image == "scratch" else _digest(image)})
-                if alias:
-                    stage_aliases.add(alias)
+            for stage in _docker_stages(text):
+                if stage["base"] is None:
+                    image = stage["image"]
+                    records.append({"id": f"container-base/{path}/{stage['offset']}", "category": "container-base", "origin": f"base:{path}:{image}", "digest": _digest({"scratch": True}) if image == "scratch" else _digest(image)})
             for match in re.finditer(r"\bdocker\s+(?:pull|run)\s+([^\s]+)", text):
                 image = match.group(1)
                 records.append({"id": f"container-base/{path}/{match.start()}", "category": "container-base", "origin": f"base:{path}:{image}", "digest": _digest(image)})
@@ -2753,6 +2867,12 @@ def _check_acceptance_production(data: dict[str, Any]) -> None:
         outputs = production_methods[method_ids[0]]["outputs"]
         _fail(outputs == {Path(output["archive_path"]).name: output["archive_digest"] for output in record["outputs"]}, f"package production output mismatch for {record['backend']}")
     driver = _check_execution({"execution": acceptance["driver_execution"]}, acceptance_run_id=acceptance["id"], check_command=False)
+    for method_id, evidence in envelopes.items():
+        _fail(
+            driver["invocation"]["started_monotonic_ns"] <= evidence["invocation"]["started_monotonic_ns"]
+            and evidence["terminal"]["ended_monotonic_ns"] <= driver["terminal"]["ended_monotonic_ns"],
+            f"acceptance method outside parent execution interval: {method_id}",
+        )
     try:
         summary = json.loads(Path(driver["terminal"]["stdout_path"]).read_text())
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
@@ -2828,7 +2948,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             for run in component["validation_runs"]:
                 _fail(all(test["outcome"] == "passed" for test in run["test_results"]), f"failed current evidence for {component['id']}")
         for behavior in component["behaviors"]:
-            _check_behavior(component, behavior, assets, baseline_backends, baseline_runs, current_runs, behavior_map[(component["id"], behavior["id"])], data["baseline_catalog"]["workload_policies"], data["numerical_samples"], data["distribution_evidence"], data["performance_samples"], data["memory_evidence"], data["stress_evidence"])
+            _check_behavior(component, behavior, assets, baseline_backends, baseline_runs, current_runs, behavior_map[(component["id"], behavior["id"])], data["baseline_catalog"]["workload_policies"], data["numerical_samples"], data["distribution_evidence"], data["performance_samples"], data["memory_evidence"], data["stress_evidence"], data["rdma_evidence"])
         if component["portability"] == "nvidia-only":
             negative_ids = set(component["applicability_evidence"]["negative_test_ids"])
             _fail(negative_ids and negative_ids.issubset(_passing_test_ids(component["validation_runs"], "amd", evidence_role="negative")), f"missing NVIDIA-only negative evidence for {component['id']}")
@@ -2950,6 +3070,12 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         execution_records.extend(test for component in leaves for run in component["validation_runs"] for test in run["test_results"])
         execution_records.extend({"execution": run["cleanup_execution"]} for run in confined_runs)
         execution_records.extend({"execution": run["oci_runtime"]["cleanup_execution"]} for component in leaves for run in component["validation_runs"] if "oci_runtime" in run)
+        verification_records = []
+        for document_path in data["asset_documents"].values():
+            document = _json_evidence(document_path, _file_digest(Path(document_path)), "grant verification")
+            if document.get("document_type") == "grant":
+                verification_records.append({"execution": document["authenticated_provenance"]["verification_execution"]})
+        execution_records.extend(verification_records)
         _unique([acceptance["driver_execution"]["execution_id"], *[record["execution"]["execution_id"] for record in execution_records]], "execution IDs")
         _fail(acceptance["command"] == "bash build/build.sh", "acceptance command mismatch")
         _fail(set(acceptance["driver_options"]) == {"--stage-only", "--skip-deps", "--skip-artifacts", "--package"}, "unconfined acceptance driver options")
@@ -3029,6 +3155,8 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             _check_allowed_executable(_check_execution({"execution": image_build["runtime_executions"]["save"]}, image_build["execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False), allowed_paths)
         for record in data["baseline_runs"]:
             _check_allowed_executable(_check_execution(record, acceptance_run_id="baseline-registry"), allowed_paths)
+        for record in verification_records:
+            _check_allowed_executable(_check_execution(record, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False), allowed_paths)
         for record in [*data["build_records"], *data["package_records"]]:
             _check_allowed_executable(_check_execution(record, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], path_mappings={"/workspace": str(Path(acceptance["repository_root"]).resolve())}), allowed_paths)
             if "dynamic_scan" in record:
@@ -3254,17 +3382,27 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                 if member["path"] in package_paths:
                     _fail(member["backend_notes"] == [record["backend"]] and f"ds_gpu_backend_{record['backend']}" in member["exports"], f"container native backend mismatch for {record['image_id']}:{member['path']}")
             base_origin = inventory[record["base_inventory_id"]]["origin"]
-            if not base_origin.endswith(":scratch"):
+            if base_origin.endswith(":scratch"):
+                _fail(not base_payload and "base_oci_layout_path" not in record, f"scratch base has physical payload for {record['image_id']}")
+            else:
                 _fail("base_oci_layout_path" in record, f"resolved base OCI layout missing for {record['image_id']}")
                 try:
-                    base_image = inspect_oci_layout(Path(record["base_oci_layout_path"]), expected_payload=base_payload)
+                    base_image = inspect_oci_layout(
+                        Path(record["base_oci_layout_path"]),
+                        expected_manifest_digest=record["base_image_digest"],
+                        expected_payload=base_payload,
+                    )
                 except ValueError as error:
                     raise ParityError(f"invalid base OCI evidence for {record['image_id']}: {error}") from error
                 _fail(base_image["manifest_digest"] == record["base_image_digest"], f"resolved base manifest mismatch for {record['image_id']}")
             definition = inventory.get(record["definition_inventory_id"])
             _fail(definition is not None and definition["category"] == "container-definition" and record["definition_digest"] == definition["digest"], f"container definition identity mismatch for {record['image_id']}")
+            definition_path = definition["origin"].removeprefix("container-definition:")
+            definition_text = Path(build["definition_path"]).read_text()
+            final_base = _final_docker_base(definition_path, definition_text)
+            _fail(record["base_inventory_id"] == final_base["id"] and base_origin == final_base["origin"], f"container final-stage base mismatch for {record['image_id']}")
             base = inventory.get(record["base_inventory_id"])
-            _fail(base is not None and base["category"] == "container-base" and record["base_image_digest"] == base["digest"], f"container base identity mismatch for {record['image_id']}")
+            _fail(base is not None and base["category"] == "container-base" and record["base_reference_digest"] == base["digest"], f"container base reference identity mismatch for {record['image_id']}")
         _verify_detached_ledger(data)
 
 

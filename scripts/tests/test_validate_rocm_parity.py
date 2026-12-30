@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import base64
+import concurrent.futures
 import copy
 import hashlib
 import io
 import json
 import math
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -19,11 +21,13 @@ from pathlib import Path
 
 import packaging
 import pytest
+import zstandard
 
 from scripts.rocm_binary_evidence import inspect_archive, inspect_elf_bytes, inspect_wheel, snapshot_tree
 from scripts.rocm_config import canonicalize_configuration, canonicalize_pair, canonicalizer_digest
-from scripts.rocm_execution import execute
-from scripts.rocm_oci_runtime import build_image_classic, run_container, run_host_driver_confinement
+from scripts.rocm_execution import execute, validate_execution_record
+from scripts.rocm_oci_runtime import _docker_archive_from_oci, build_image_classic, run_container, run_host_driver_confinement
+from scripts.rocm_oci_evidence import _apply_layer, inspect_oci_layout
 from scripts.rocm_numerical import compute_metric
 from scripts.rocm_loader import loader_dependencies, resolve_library
 from scripts.rocm_results import build_result_artifact, build_result_manifest, validate_class_scopes, validate_coverage, validate_result_manifest
@@ -31,8 +35,10 @@ from scripts.validate_rocm_parity import (
     CATALOG_RELPATH,
     SOURCE4_COMMAND,
     SOURCE4_CONFIG_PATH,
+    STRESS_DURATION_SECONDS,
     ParityError,
     _digest,
+    _final_docker_base,
     _check_package_outputs,
     _inventory_generator_digest,
     _repository_entries,
@@ -269,9 +275,9 @@ def set_oracle_coverage(oracle, profile, sample, computed, item, policy=None):
 def source4_configuration_files(backend):
     return {
         SOURCE4_CONFIG_PATH: source4_config(backend),
-        source4_include_path("primary_gie.txt"): source4_include_config("primary_gie.txt"),
-        source4_include_path("secondary_gie0.txt"): source4_include_config("secondary_gie0.txt"),
-        source4_include_path("secondary_gie1.txt"): source4_include_config("secondary_gie1.txt"),
+        source4_include_path("config_infer_primary.txt"): source4_include_config("config_infer_primary.txt", backend),
+        source4_include_path("config_infer_secondary_vehicletypes.txt"): source4_include_config("config_infer_secondary_vehicletypes.txt", backend),
+        source4_include_path("config_infer_secondary_vehiclemake.txt"): source4_include_config("config_infer_secondary_vehiclemake.txt", backend),
     }
 
 
@@ -311,30 +317,43 @@ def refresh_baseline(record):
 
 
 def configuration_mappings():
-    return [{
-        "id": "backend-inference-cache",
-        "semantic_group": "primary-gie",
-        "semantic_key": "model-engine-file",
-        "semantic_value": "execution-only",
-        "amd_value": "migraphx.cache",
-        "nvidia_value": "tensorrt.engine",
-        "execution_only": True,
-        "reviewers": ["reviewer-a", "reviewer-b"],
-        "configuration_root": SOURCE4_CONFIG_PATH,
-        "backend_input_key": "model-engine-cache",
-        "backend_sidecar_key": "model-engine-sidecar",
-    }, *[{
-        "id": f"source{index}-uri",
-        "semantic_group": f"source{index}",
-        "semantic_key": "uri",
-        "semantic_value": f"asset:source{index}",
-        "amd_value": f"file:///streams/source{index}.h264",
-        "nvidia_value": f"file:///streams/source{index}.h264",
-        "execution_only": False,
-        "reviewers": ["reviewer-a", "reviewer-b"],
-        "configuration_root": SOURCE4_CONFIG_PATH,
-        "backend_input_key": f"source{index}",
-    } for index in range(4)]]
+    def execution(identifier, group, key, root, amd_value, nvidia_value, input_key, sidecar_key=""):
+        return {
+            "id": identifier,
+            "semantic_group": group,
+            "semantic_key": key,
+            "semantic_value": "execution-only",
+            "amd_value": amd_value,
+            "nvidia_value": nvidia_value,
+            "execution_only": True,
+            "reviewers": ["reviewer-a", "reviewer-b"],
+            "configuration_root": root,
+            "backend_input_key": input_key,
+            "backend_sidecar_key": sidecar_key,
+        }
+
+    mappings = [
+        execution("primary-cache-root", "primary-gie", "model-engine-file", SOURCE4_CONFIG_PATH, "migraphx-primary.cache", "../../models/Primary_Detector/resnet18_trafficcamnet_pruned.onnx_b4_gpu0_fp16.engine", "primary-cache", "primary-cache-sidecar"),
+        execution("primary-cache-include", "property", "model-engine-file", source4_include_path("config_infer_primary.txt"), "migraphx-primary.cache", "../../models/Primary_Detector/resnet18_trafficcamnet_pruned.onnx_b30_gpu0_fp16.engine", "primary-cache", "primary-cache-sidecar"),
+        execution("vehicletypes-cache-root", "secondary-gie0", "model-engine-file", SOURCE4_CONFIG_PATH, "migraphx-vehicletypes.cache", "../../models/Secondary_VehicleTypes/resnet18_vehicletypenet_pruned.onnx_b16_gpu0_fp16.engine", "vehicletypes-cache", "vehicletypes-cache-sidecar"),
+        execution("vehicletypes-cache-include", "property", "model-engine-file", source4_include_path("config_infer_secondary_vehicletypes.txt"), "migraphx-vehicletypes.cache", "../../models/Secondary_VehicleTypes/resnet18_vehicletypenet_pruned.onnx_b16_gpu0_fp16.engine", "vehicletypes-cache", "vehicletypes-cache-sidecar"),
+        execution("vehiclemake-cache-root", "secondary-gie1", "model-engine-file", SOURCE4_CONFIG_PATH, "migraphx-vehiclemake.cache", "../../models/Secondary_VehicleMake/resnet18_vehiclemakenet_pruned.onnx_b16_gpu0_fp16.engine", "vehiclemake-cache", "vehiclemake-cache-sidecar"),
+        execution("vehiclemake-cache-include", "property", "model-engine-file", source4_include_path("config_infer_secondary_vehiclemake.txt"), "migraphx-vehiclemake.cache", "../../models/Secondary_VehicleMake/resnet18_vehiclemakenet_pruned.onnx_b16_gpu0_fp16.engine", "vehiclemake-cache", "vehiclemake-cache-sidecar"),
+        execution("tracker-library", "tracker", "ll-lib-file", SOURCE4_CONFIG_PATH, "libds_amdobjecttracker.so", "/opt/nvidia/deepstream/deepstream/lib/libnvds_nvmultiobjecttracker.so", "tracker-library"),
+        {
+            "id": "source0-uri",
+            "semantic_group": "source0",
+            "semantic_key": "uri",
+            "semantic_value": "asset:source0",
+            "amd_value": "file://../../streams/sample_1080p_h264.mp4",
+            "nvidia_value": "file://../../streams/sample_1080p_h264.mp4",
+            "execution_only": False,
+            "reviewers": ["reviewer-a", "reviewer-b"],
+            "configuration_root": SOURCE4_CONFIG_PATH,
+            "backend_input_key": "source0",
+        },
+    ]
+    return mappings
 
 
 def catalog():
@@ -393,12 +412,12 @@ def catalog():
             "nvidia_sanity_test_id": "source4-nvidia-sanity",
             "policy_id": "policy-probe",
             "required_stage_contract": {
-                **{f"source{index}": ["uri"] for index in range(4)},
+                "source0": ["uri", "num-sources"],
                 "streammux": ["batch-size"],
-                "primary-gie": ["model-file"],
-                "secondary-gie0": ["model-file"],
-                "secondary-gie1": ["model-file"],
-                "tracker": ["ll-lib-file", "tracker-type"],
+                "primary-gie": ["onnx-file"],
+                "secondary-gie0": ["onnx-file"],
+                "secondary-gie1": ["onnx-file"],
+                "tracker": ["ll-config-file"],
                 "tiled-display": ["rows", "columns"],
             },
             "reviewers": ["reviewer-a", "reviewer-b"],
@@ -540,6 +559,7 @@ def ledger():
                 "definition_inventory_id": "inventory/container-definition",
                 "definition_digest": DIGEST,
                 "base_inventory_id": "inventory/container-base",
+                "base_reference_digest": DIGEST,
                 "base_image_digest": DIGEST,
                 "image_digest": DIGEST,
                 "package_digest": DIGEST,
@@ -652,6 +672,7 @@ def ledger():
     _refresh_numerical_files(data)
     _refresh_profiler_files(data)
     _refresh_elf_scans(data)
+    _refresh_rdma_evidence(data)
     _refresh_baseline_registry(data)
     _refresh_detached_ledger(data)
     return data
@@ -712,14 +733,14 @@ def validation_run(kind="unit", outcome="passed"):
     if kind == "stress":
         sources = {f"source{index}": 10 for index in range(4)}
         run["stress"] = {
-            "duration_seconds": 7200,
+            "duration_seconds": STRESS_DURATION_SECONDS,
             "dynamic_cycles": 100,
             "restarts": 100,
             "source_progress": {source: 1000 for source in sources},
             "restart_frame_deltas": copy.deepcopy(sources),
             "checkpoints": [
                 {
-                    "elapsed_seconds": index * 72,
+                    "elapsed_seconds": index * STRESS_DURATION_SECONDS / 100,
                     "cycle": index,
                     "restart": index,
                     "source_progress": {source: index * 10 for source in sources},
@@ -737,7 +758,7 @@ def validation_run(kind="unit", outcome="passed"):
             "cycle_records": [
                 {
                     "cycle": index,
-                    "elapsed_seconds": index * 72,
+                    "elapsed_seconds": index * STRESS_DURATION_SECONDS / 100,
                     "source_progress": copy.deepcopy(sources),
                     "cumulative_progress": {source: index * 10 for source in sources},
                     "fresh": True,
@@ -747,7 +768,7 @@ def validation_run(kind="unit", outcome="passed"):
             "restart_records": [
                 {
                     "restart": index,
-                    "elapsed_seconds": index * 72,
+                    "elapsed_seconds": index * STRESS_DURATION_SECONDS / 100,
                     "source_progress": copy.deepcopy(sources),
                     "cumulative_progress": {source: index * 10 for source in sources},
                     "quiescence_seconds": 1,
@@ -832,6 +853,15 @@ def validation_run(kind="unit", outcome="passed"):
             },
         }
     return run
+
+
+def _shared_fixture_root():
+    root = Path(tempfile.gettempdir()) / f"deepstream-parity-shared-v1-{os.getuid()}"
+    root.mkdir(mode=0o700, exist_ok=True)
+    metadata = root.lstat()
+    if not root.is_dir() or root.is_symlink() or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+        raise ValueError(f"unsafe shared fixture root: {root}")
+    return root
 
 
 def _evidence_root(data):
@@ -977,6 +1007,58 @@ def _refresh_stress_evidence(data):
             stress["raw_digest"] = digest
 
 
+def _refresh_rdma_evidence(data):
+    data.setdefault("rdma_evidence", {})
+    for component in _iter_leaves(data["components"]):
+        for run in component["validation_runs"]:
+            endpoints = run.get("endpoint_platform_ids")
+            if not endpoints:
+                continue
+            digests = {}
+            registrations = {
+                endpoint: {
+                    "registered": True,
+                    "memory_type": "rocm-device",
+                    "bytes": 4096,
+                    "allocation_id": f"hip-allocation-{index}",
+                }
+                for index, endpoint in enumerate(endpoints)
+            }
+            transfers = []
+            for index, direction in enumerate((f"{endpoints[0]}->{endpoints[1]}", f"{endpoints[1]}->{endpoints[0]}")):
+                transfers.append({
+                    "direction": direction,
+                    "registered_allocations": {endpoint: registrations[endpoint]["allocation_id"] for endpoint in endpoints},
+                    "bytes": 4096,
+                    "transfer_id": f"transfer-{index}",
+                    "submitted": [1, 2, 3],
+                    "completed": [1, 2, 3],
+                    "data_acknowledged": [1, 2, 3],
+                    "close_acknowledged": True,
+                })
+            for test in run["test_results"]:
+                if not test["test_id"].startswith("rdma-"):
+                    continue
+                document = {
+                    "evidence_path": f"{run['run_id']}/{test['test_id']}-rdma.json",
+                    "run_id": run["run_id"],
+                    "test_id": test["test_id"],
+                    "execution_id": test["execution"]["execution_id"],
+                    "result_digest": run["result_digests"][test["test_id"]],
+                    "endpoint_platform_ids": copy.deepcopy(endpoints),
+                    "rdma_interfaces": copy.deepcopy(run["rdma_interfaces"]),
+                    "registered_memory": copy.deepcopy(registrations),
+                    "transfers": copy.deepcopy(transfers),
+                }
+                path = Path(run["evidence_root"]) / document["evidence_path"]
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+                digest = _digest(document)
+                data["rdma_evidence"][digest] = document
+                digests[test["test_id"]] = digest
+            run["rdma_evidence_digests"] = digests
+
+
 def _refresh_profiler_files(data):
     runs = [*data["baseline_runs"], *[run for component in _iter_leaves(data["components"]) for run in component["validation_runs"]]]
     for run in runs:
@@ -1010,7 +1092,14 @@ def _refresh_detached_ledger(data):
     manifest_path = root / "generated-files.json"
     acceptance["populated_ledger_path"] = str(ledger_path)
     generated_roots = {root}
+    for component in _iter_leaves(data["components"]):
+        for run in component["validation_runs"]:
+            if run["kind"] == "stress":
+                stress_root = _stress_root(data, run)
+                if stress_root.is_dir():
+                    generated_roots.add(stress_root)
     generated_roots.update(Path(manifest["root"]) for manifest in data["install_manifests"] if Path(manifest["root"]).is_dir())
+    generated_roots.update(Path(manifest["toolchain"]["runtime_root"]) for manifest in data["install_manifests"] if Path(manifest["toolchain"]["runtime_root"]).is_dir())
     generated_roots.update(Path(environment["package_staging_root"]) for environment in acceptance["backend_environments"].values() if Path(environment["package_staging_root"]).is_dir())
     for asset in acceptance.get("offline_assets", {}).values():
         generated_roots.add(Path(asset["path"]).parent)
@@ -1047,6 +1136,98 @@ def _iter_leaves(nodes):
             yield node
         else:
             yield from _iter_leaves(node["children"])
+
+
+def _stress_root(data, run):
+    return _shared_fixture_root() / f"run-{run['run_id']}" / data["evaluation_commit"]
+
+
+def _shared_stress_execution(data, run):
+    execution_id = f"run-{run['run_id']}"
+    root = _stress_root(data, run)
+    if root.exists():
+        shutil.rmtree(root)
+    root.mkdir(parents=True)
+    worker_source = Path(__file__).with_name("fixture_stress_worker.py")
+    worker = root / "fixture_stress_worker.py"
+    worker.write_bytes(worker_source.read_bytes())
+    runner_source = worker_source.parent.parent / "rocm_execution.py"
+    (root / "runner.py").write_bytes(runner_source.read_bytes())
+    stress = {key: copy.deepcopy(value) for key, value in run["stress"].items() if key != "raw_digest"}
+    spec = {
+        "stress": stress,
+        "execution_id": execution_id,
+        "run_id": run["run_id"],
+        "acceptance_run_id": run["acceptance_run_id"],
+    }
+    spec_path = root / "stress-spec.json"
+    spec_path.write_bytes(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode())
+    backend_environment = data["acceptance_run"]["backend_environments"][run["backend"]]
+    environment = {
+        "PATH": "/usr/bin:/bin",
+        "GPU_VENDOR": run["backend"],
+        "DS_ROOT": backend_environment["ds_root"],
+        "DEPS_ROOT": backend_environment["deps_root"],
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    if run["backend"] == "amd":
+        environment["ROCM_PATH"] = backend_environment["rocm_path"]
+    else:
+        environment["CUDA_PATH"] = backend_environment["cuda_path"]
+    execution = execute(
+        ["/usr/bin/python3", str(worker), str(spec_path)],
+        cwd=root,
+        evidence_root=root,
+        execution_id=execution_id,
+        acceptance_run_id=run["acceptance_run_id"],
+        parent_execution_id="driver",
+        environment=environment,
+        source_commit=data["evaluation_commit"],
+        source_tree_digest=data["baseline_catalog"]["source_tree_digest"],
+    )
+    runner_path = json.loads(Path(execution["invocation_path"]).read_text())["runner_path"]
+    mappings = {str(root): str(root), runner_path: str(root / "runner.py")}
+    evidence = validate_execution_record(
+        execution,
+        acceptance_run_id=run["acceptance_run_id"],
+        expected_execution_id=execution_id,
+        parent_execution_id="driver",
+        path_mappings=mappings,
+    )
+    invocation = evidence["invocation"]
+    terminal = evidence["terminal"]
+    if (invocation["source_commit"], invocation["source_tree_digest"]) != (data["evaluation_commit"], data["baseline_catalog"]["source_tree_digest"]) or invocation["runner_path"] != runner_path or invocation["environment"] != environment:
+        raise ValueError("stress execution source/environment mismatch")
+    expected_argv = ["/usr/bin/python3", str(worker), str(spec_path)]
+    if invocation["argv"] != expected_argv or invocation["cwd"] != str(root):
+        raise ValueError("stress execution command mismatch")
+    document = json.loads((root / "stress.json").read_text())
+    started = document.get("started_monotonic_ns")
+    ended = document.get("ended_monotonic_ns")
+    if not isinstance(started, int) or not isinstance(ended, int) or not invocation["started_monotonic_ns"] <= started <= ended <= terminal["ended_monotonic_ns"]:
+        raise ValueError("stress worker interval is invalid")
+    if ended - started < STRESS_DURATION_SECONDS * 1_000_000_000 or terminal["monotonic_duration_ns"] < STRESS_DURATION_SECONDS * 1_000_000_000:
+        raise ValueError("stress execution is shorter than the configured duration")
+    if document.get("run") != stress or document.get("execution_id") != execution_id or document.get("run_id") != run["run_id"] or document.get("acceptance_run_id") != run["acceptance_run_id"]:
+        raise ValueError("stress evidence identity mismatch")
+    output = (root / "stress-output.bin").read_bytes()
+    if document.get("output_digest") != "sha256:" + hashlib.sha256(output).hexdigest():
+        raise ValueError("stress output digest mismatch")
+    document["evidence_path"] = f"{run['run_id']}-stress.json"
+    document["output_path"] = f"{run['run_id']}-stress-output.bin"
+    document["execution_path_mappings"] = mappings
+    (root / "stress.json").write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+    digest = _digest(document)
+    run["execution"] = execution
+    run["command"] = invocation["command"]
+    run["stress"]["raw_digest"] = digest
+    data.setdefault("stress_evidence", {})[digest] = copy.deepcopy(document)
+    for source_name, destination_name in (("stress.json", document["evidence_path"]), ("stress-output.bin", document["output_path"])):
+        destination = Path(run["evidence_root"]) / destination_name
+        if source_name == "stress.json":
+            destination.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+        else:
+            shutil.copy2(root / source_name, destination)
 
 
 def _normalize_driver_output_permissions(data):
@@ -1093,18 +1274,60 @@ def _production_manifest(data):
             "DEPS_ROOT": environment["deps_root"],
             "PACKAGE_STAGING_ROOT": environment["package_staging_root"],
         }
-        compile_methods = [
-            (
+        compile_methods = []
+        if "libprobe.so" in build["artifact_digests"]:
+            output = Path(manifest["root"]) / "libprobe.so"
+            arguments = ["/usr/bin/cc", "-shared", "-nostdlib"]
+            linked = next((dependency for dependency in build.get("elf_dependencies", []) if dependency["relationship"] == "direct" and dependency["resolved_path"] in build.get("dependency_objects", {})), None)
+            audited = next((dependency for dependency in build.get("elf_dependencies", []) if dependency["relationship"] == "audit" and dependency["resolved_path"] in build.get("dependency_objects", {})), None)
+            if linked is not None or audited is not None:
+                dependency = audited or linked
+                dependency_path = Path(build["dependency_objects"][dependency["resolved_path"]]["path"])
+                arguments.extend([str(repository / f"src/probe_{backend}_linked.s"), "-Wl,--no-as-needed,-soname,libprobe.so"])
+                if audited is not None:
+                    arguments.append(f"-Wl,--audit,{dependency_path}")
+                else:
+                    arguments.extend([f"-Wl,-rpath,{dependency_path.parent}", f"-L{dependency_path.parent}", "-l:libfoo.so"])
+                arguments.extend(["-o", str(output)])
+                command = shlex.join(arguments) + " && /bin/chmod 777 " + shlex.quote(str(output))
+            else:
+                arguments.extend(["-Wl,-soname,libprobe.so", "-x", "assembler", str(repository / f"src/probe_{backend}.s"), "-o", str(output)])
+                command = shlex.join(arguments) + " && /usr/bin/strip --strip-unneeded " + shlex.quote(str(output)) + " && /bin/chmod 777 " + shlex.quote(str(output))
+            compile_methods.append((
                 f"compile-{backend}-libprobe",
-                ["/bin/sh", "-c", shlex.join(["/usr/bin/cc", "-shared", "-nostdlib", "-Wl,-soname,libprobe.so", "-x", "assembler", str(repository / f"src/probe_{backend}.s"), "-o", str(Path(manifest["root"]) / "libprobe.so")]) + " && /usr/bin/strip --strip-unneeded " + shlex.quote(str(Path(manifest["root"]) / "libprobe.so")) + " && /bin/chmod 777 " + shlex.quote(str(Path(manifest["root"]) / "libprobe.so"))],
+                ["/bin/sh", "-c", command],
                 {"libprobe.so": build["artifact_digests"]["libprobe.so"]},
                 [],
-            ),
+            ))
+        for artifact in manifest["artifacts"]:
+            artifact_path = artifact["path"]
+            if artifact["file_type"] != "wheel" or artifact_path not in build["artifact_digests"]:
+                continue
+            native = bool(artifact.get("native_members")) or any(tag != "py3-none-any" for tag in artifact.get("wheel_tags", []))
+            argv = [
+                "/usr/bin/python3", str(repository / "build/fixture_wheel_worker.py"),
+                "--output", str(Path(manifest["root"]) / artifact_path),
+                "--name", artifact["wheel_name"], "--version", artifact["wheel_version"],
+                "--tag", artifact["wheel_tags"][0], "--backend", backend,
+            ]
+            for requirement in artifact.get("requires_dist", []):
+                argv.extend(["--require", requirement])
+            if native:
+                argv.append("--native")
+            if native and artifact.get("origin") == "third-party":
+                argv.append("--third-party")
+            compile_methods.append((
+                f"build-{backend}-wheel-{hashlib.sha256(artifact_path.encode()).hexdigest()[:16]}",
+                argv,
+                {artifact_path: build["artifact_digests"][artifact_path]},
+                [],
+            ))
+        compile_methods.extend([
             (
                 f"compile-{backend}-source4-app",
                 ["/bin/sh", "-c", shlex.join(["/usr/bin/cc", "-static-pie", "-nostdlib", "-Wl,--export-dynamic", "-x", "assembler", str(repository / f"src/app_{backend}.s"), "-o", str(Path(manifest["root"]) / SOURCE4_APP_PATH)]) + " && /usr/bin/strip --strip-unneeded " + shlex.quote(str(Path(manifest["root"]) / SOURCE4_APP_PATH)) + " && /bin/chmod 777 " + shlex.quote(str(Path(manifest["root"]) / SOURCE4_APP_PATH))],
                 {SOURCE4_APP_PATH: build["artifact_digests"][SOURCE4_APP_PATH]},
-                [f"compile-{backend}-libprobe"],
+                [f"compile-{backend}-libprobe"] if "libprobe.so" in build["artifact_digests"] else [],
             ),
             (
                 f"copy-{backend}-source4-config",
@@ -1112,14 +1335,21 @@ def _production_manifest(data):
                 {SOURCE4_CONFIG_PATH: build["artifact_digests"][SOURCE4_CONFIG_PATH]},
                 [f"compile-{backend}-source4-app"],
             ),
-        ]
+        ])
+        directories = package.get("directories", [])
+        if directories:
+            script = "from pathlib import Path;" + ";".join(
+                f"Path({str(Path(manifest['root']) / directory)!r}).mkdir(parents=True, exist_ok=True)"
+                for directory in directories
+            )
+            compile_methods[-1][1][2] += " && " + shlex.join(["/usr/bin/python3", "-c", script])
         for method_id, argv, outputs, depends_on in compile_methods:
             methods.append({
                 "id": method_id,
                 "kind": "build",
                 "depends_on": depends_on,
                 "root": manifest["root"],
-                "cwd": manifest["root"] if method_id.startswith("compile-") else str(repository),
+                "cwd": manifest["root"] if method_id.startswith(("compile-", "build-")) else str(repository),
                 "environment": execution_environment,
                 "argv": argv,
                 "outputs": outputs,
@@ -1243,9 +1473,15 @@ def _refresh_execution_evidence(data):
             allowlisted_tools=[
                 {"source": str(repository), "target": "/workspace", "read_only": True},
                 {"source": str(repository), "target": str(repository), "read_only": True},
+                *{
+                    evidence["path"]: {"source": evidence["path"], "target": evidence["path"], "read_only": True}
+                    for record in data["build_records"]
+                    for evidence in record.get("dependency_objects", {}).values()
+                }.values(),
             ],
-            writable_mounts=[
-                *[
+            writable_mounts=list({
+                mount["target"]: mount
+                for mount in [
                     {"source": str(root), "target": str(root), "read_only": False},
                     *[
                         {"source": str(manifest["root"]), "target": str(manifest["root"]), "read_only": False}
@@ -1255,8 +1491,8 @@ def _refresh_execution_evidence(data):
                         {"source": str(environment["package_staging_root"]), "target": str(environment["package_staging_root"]), "read_only": False}
                         for environment in acceptance["backend_environments"].values()
                     ],
-                ],
-            ],
+                ]
+            }.values()),
             evidence_root=root,
             execution_id="driver",
             acceptance_run_id=acceptance["id"],
@@ -1273,6 +1509,11 @@ def _refresh_execution_evidence(data):
         )
         acceptance["driver_execution"] = confinement["driver"]["execution"]
         acceptance["driver_confinement"] = confinement
+        if confinement["driver"]["exit_code"] != 0:
+            output = confinement["driver"]["in_container_output"]
+            stderr = Path(output["stderr_path"]).read_text(errors="replace")
+            stdout = Path(output["stdout_path"]).read_text(errors="replace")
+            raise RuntimeError(f"acceptance driver exited {confinement['driver']['exit_code']}: {stderr}\n{stdout}")
     else:
         acceptance["driver_execution"] = execute(
             ["bash", "build/build.sh", *acceptance["driver_options"]],
@@ -1304,13 +1545,26 @@ def _refresh_execution_evidence(data):
         )
         stdout_path = root / (hashlib.sha256(reference["execution"]["execution_id"].encode()).hexdigest()[:24] + ".stdout")
         reference["output_digest"] = "sha256:" + hashlib.sha256(stdout_path.read_bytes()).hexdigest()
+    stress_runs = [
+        run
+        for component in _iter_leaves(data["components"])
+        for run in component["validation_runs"]
+        if run["kind"] == "stress" and repository.is_dir()
+    ]
+    if stress_runs:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(stress_runs)) as executor:
+            futures = [executor.submit(_shared_stress_execution, data, run) for run in stress_runs]
+            for future in futures:
+                future.result()
     for component in _iter_leaves(data["components"]):
         for run in component["validation_runs"]:
             run["evidence_root"] = str(root)
             container = next((item for item in data["container_records"] if item["validation_run_id"] == run["run_id"]), None)
             run_manifest = next(item for item in data["install_manifests"] if item["id"] == run["install_manifest_id"])
             run_cwd = Path(run_manifest["root"]) if run["command"] == SOURCE4_COMMAND and Path(run_manifest["root"]).is_dir() else cwd
-            if container and container.get("build_execution"):
+            if run["kind"] == "stress" and repository.is_dir():
+                pass
+            elif container and container.get("build_execution"):
                 if run.get("oci_runtime", {}).get("image_config_digest") != container["config_digest"]:
                     runtime = run_container(
                         image=container["image_reference"],
@@ -1407,9 +1661,10 @@ def _refresh_configurations(data):
         configuration_files = {root_path: {"path": str(evidence), "digest": raw_digest}}
         canonical_files = {root_path: content}
         if source4_mode:
-            for name in ("primary_gie.txt", "secondary_gie0.txt", "secondary_gie1.txt"):
-                include_content = source4_include_config(name)
-                include_path = evidence.parent / name
+            for name in ("config_infer_primary.txt", "config_infer_secondary_vehicletypes.txt", "config_infer_secondary_vehiclemake.txt"):
+                include_content = source4_include_config(name, record["backend"])
+                include_path = evidence.parent / record["run_id"] / name
+                include_path.parent.mkdir(parents=True, exist_ok=True)
                 include_path.write_bytes(include_content)
                 include_digest = "sha256:" + hashlib.sha256(include_content).hexdigest()
                 configuration_files[source4_include_path(name)] = {"path": str(include_path), "digest": include_digest}
@@ -1427,11 +1682,17 @@ def _refresh_configurations(data):
         backend_evidence = {}
         for binding in result["execution_bindings"]:
             value = binding["value"]
+            configured_path = value.removeprefix("file://")
+            if configured_path.startswith("/"):
+                resolved_path = posixpath.normpath(configured_path).lstrip("/")
+            else:
+                resolved_path = posixpath.normpath(posixpath.join(posixpath.dirname(binding["source"]), configured_path))
+            if resolved_path in {"", ".", ".."} or resolved_path.startswith("../"):
+                raise ValueError(f"execution input escapes the fixture root: {value}")
+            cache_path = evidence.parent / record["run_id"] / "inputs" / resolved_path
             if value.startswith("file://"):
-                cache_path = evidence.parent / value.removeprefix("file://").lstrip("/")
                 cache_bytes = f"{value} stream bytes\n".encode()
             else:
-                cache_path = evidence.parent / value
                 cache_bytes = f"{record['backend']} serialized program\n".encode()
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             cache_path.write_bytes(cache_bytes)
@@ -1442,7 +1703,7 @@ def _refresh_configurations(data):
             record["backend_input_digests"][binding["backend_input_key"]] = cache_digest
             if binding["backend_sidecar_key"]:
                 sidecar_value = f"{value}.sidecar"
-                sidecar_path = evidence.parent / sidecar_value
+                sidecar_path = cache_path.with_name(cache_path.name + ".sidecar")
                 sidecar_bytes = json.dumps({"format": "migraphx-cache-v1", "program_digest": cache_digest}, sort_keys=True).encode()
                 sidecar_path.write_bytes(sidecar_bytes)
                 sidecar_digest = "sha256:" + hashlib.sha256(sidecar_bytes).hexdigest()
@@ -1639,7 +1900,7 @@ def _refresh_confinement(data):
         path.write_text("#!/bin/sh\nexit 1\n")
         path.chmod(0o755)
     executable_paths = {
-        "/usr/bin/bash", "/bin/sh", "/usr/bin/cc", "/usr/bin/docker", "/usr/bin/python3", "/bin/cp", "/usr/bin/strip", "/bin/chmod", "/usr/bin/as", "/usr/bin/ld", acceptance["inventory_frontend"]["path"],
+        "/usr/bin/bash", "/bin/sh", "/usr/bin/cc", "/usr/bin/docker", "/usr/bin/python3", "/bin/cp", "/usr/bin/strip", "/bin/chmod", "/usr/bin/as", "/usr/bin/ld", "/usr/bin/gpg", acceptance["inventory_frontend"]["path"],
         *(str(root / "commands" / name) for name in ("run", "make", "deepstream-app", "runtime-inventory")),
         *(str(root / "commands" / f"deny-{manager}") for manager in shim_managers),
         *dynamic_paths,
@@ -1801,18 +2062,84 @@ def _refresh_asset_documents(data):
         documents[digest] = str(path)
         return digest
 
+    def write_grant(label, document):
+        root = _evidence_root(data) / "grant-signing"
+        root.mkdir(exist_ok=True)
+        home = root / "gnupg"
+        home.mkdir(exist_ok=True)
+        fingerprint_path = root / "fingerprint"
+        if not fingerprint_path.exists():
+            subprocess.run(
+                ["gpg", "--batch", "--homedir", str(home), "--pinentry-mode", "loopback", "--passphrase", "", "--quick-generate-key", "DeepStream Parity Grant <parity@example.invalid>", "rsa2048", "sign", "never"],
+                check=True,
+                capture_output=True,
+            )
+            fingerprint = next(
+                line.split(":")[9]
+                for line in subprocess.run(["gpg", "--homedir", str(home), "--list-keys", "--with-colons"], check=True, capture_output=True, text=True).stdout.splitlines()
+                if line.startswith("fpr:")
+            )
+            fingerprint_path.write_text(fingerprint)
+        else:
+            fingerprint = fingerprint_path.read_text()
+        public_key = root / "grant-public.key"
+        if not public_key.exists():
+            subprocess.run(["gpg", "--homedir", str(home), "--batch", "--yes", "--export", "--output", str(public_key), fingerprint], check=True, capture_output=True)
+        body = {
+            **document,
+            "instrument_id": label,
+            "issuer": "DeepStream Parity Grant <parity@example.invalid>",
+            "recipient": "DeepStream-amd contributors",
+            "scope": {key: document[key] for key in ("asset_id", "uri", "revision", "asset_digest")},
+            "permitted_uses": ["build", "inference", "test"] if document["amd_use"] else [],
+            "redistribution_terms": "AMD build and redistribution permitted" if document["redistribution"] else "No redistribution",
+            "conditions": ["Retain upstream copyright and license notices."],
+        }
+        body_path = root / f"{label}-body.json"
+        body_path.write_bytes(json.dumps(body, sort_keys=True, separators=(",", ":")).encode())
+        body_digest = _digest(body)
+        signature_path = root / f"{label}.sig"
+        subprocess.run(
+            ["gpg", "--homedir", str(home), "--batch", "--yes", "--pinentry-mode", "loopback", "--passphrase", "", "--local-user", fingerprint, "--detach-sign", "--output", str(signature_path), str(body_path)],
+            check=True,
+            capture_output=True,
+        )
+        signature_digest = "sha256:" + hashlib.sha256(signature_path.read_bytes()).hexdigest()
+        argv = ["gpg", "--batch", "--homedir", str(home), "--no-default-keyring", "--keyring", str(public_key), "--verify", str(signature_path), str(body_path)]
+        execution = execute(
+            argv,
+            cwd=root,
+            evidence_root=root,
+            execution_id=f"grant-verify-{label}",
+            acceptance_run_id=data["acceptance_run"]["id"],
+            parent_execution_id="driver",
+            environment={"PATH": "/usr/bin:/bin"},
+        )
+        data.setdefault("grant_bodies", {})[body_digest] = str(body_path)
+        data.setdefault("grant_signatures", {})[signature_digest] = str(signature_path)
+        data.setdefault("trusted_keys", {})[fingerprint] = str(public_key)
+        return write_document(label, {
+            **body,
+            "authenticated_provenance": {
+                "key_id": fingerprint,
+                "body_digest": body_digest,
+                "signature_digest": signature_digest,
+                "verification_execution": execution,
+            },
+        })
+
     for component in _iter_leaves(data["components"]):
         for asset in component["assets"]:
             expected = {"asset_id": asset["id"], "uri": asset["uri"], "revision": asset["revision"], "asset_digest": asset["digest"]}
             asset["license_evidence"] = write_document(
                 f"asset-{asset['id']}-license",
-                {"schema_version": 1, "document_type": "license", **expected, "license": asset["license"], "reviewers": ["test", "reviewer-b"]},
+                {"schema_version": 1, "document_type": "license", **expected, "license": asset["license"], "license_text": f"{asset['license']} license text and conditions\n", "reviewers": ["test", "reviewer-b"]},
             )
-            asset["amd_use"]["grant_evidence"] = write_document(
+            asset["amd_use"]["grant_evidence"] = write_grant(
                 f"asset-{asset['id']}-amd-grant",
                 {"schema_version": 1, "document_type": "grant", **expected, "amd_use": asset["amd_use"]["allowed"], "redistribution": asset["redistribution"]["allowed"], "reviewers": ["test", "reviewer-b"]},
             )
-            asset["redistribution"]["grant_evidence"] = write_document(
+            asset["redistribution"]["grant_evidence"] = write_grant(
                 f"asset-{asset['id']}-redistribution-grant",
                 {"schema_version": 1, "document_type": "grant", **expected, "amd_use": asset["amd_use"]["allowed"], "redistribution": asset["redistribution"]["allowed"], "reviewers": ["test", "reviewer-b"]},
             )
@@ -1832,13 +2159,13 @@ def _refresh_asset_documents(data):
         asset["revision"] = "1"
         asset["license_evidence"] = write_document(
             f"offline-{len(documents)}-license",
-            {"schema_version": 1, "document_type": "license", **expected, "license": "Apache-2.0" if allowed else "NVIDIA-Proprietary", "reviewers": ["test", "reviewer-b"]},
+            {"schema_version": 1, "document_type": "license", **expected, "license": "Apache-2.0" if allowed else "NVIDIA-Proprietary", "license_text": "Apache-2.0 license text and conditions\n" if allowed else "NVIDIA proprietary license text and conditions\n", "reviewers": ["test", "reviewer-b"]},
         )
-        asset["amd_use_grant"] = write_document(
+        asset["amd_use_grant"] = write_grant(
             f"offline-{len(documents)}-amd-grant",
             {"schema_version": 1, "document_type": "grant", **expected, "amd_use": allowed, "redistribution": allowed, "reviewers": ["test", "reviewer-b"]},
         )
-        asset["redistribution_grant"] = write_document(
+        asset["redistribution_grant"] = write_grant(
             f"offline-{len(documents)}-redistribution-grant",
             {"schema_version": 1, "document_type": "grant", **expected, "amd_use": allowed, "redistribution": allowed, "reviewers": ["test", "reviewer-b"]},
         )
@@ -1875,7 +2202,9 @@ def _prepare_host_tools(data):
 def _refresh_toolchains(data):
     for manifest in data["install_manifests"]:
         backend = manifest["backend"]
-        root = _evidence_root(data) / f"toolchain-{backend}"
+        root = _shared_fixture_root() / f"toolchain-{backend}"
+        if root.exists():
+            shutil.rmtree(root)
         compiler = root / "bin" / ("clang" if backend == "amd" else "nvcc")
         header = root / "include" / ("hip/hip_runtime.h" if backend == "amd" else "cuda_runtime.h")
         library = root / "lib" / ("libamdhip64.so" if backend == "amd" else "libcudart.so")
@@ -2013,6 +2342,7 @@ def refresh_acceptance(data):
     _refresh_catalog_digest(data)
     _refresh_profiler_files(data)
     _refresh_elf_scans(data)
+    _refresh_rdma_evidence(data)
     _refresh_baseline_registry(data)
     _refresh_detached_ledger(data)
 
@@ -2041,6 +2371,12 @@ def _refresh_distribution_evidence(data, component, behavior, catalog_behavior, 
     if not approval or len(set(approval.get("reviewers", []))) != 2:
         return
     profile = behavior["numerical_profile"]
+    try:
+        actual_binding = build_result_manifest(profile, sample, "amd", "amd.json")["output_binding_datatype"]
+        if oracle["binding_datatype"] != actual_binding:
+            raise ParityError(f"{profile} physical output datatype mismatch for {behavior['id']}")
+    except ValueError as error:
+        raise ParityError(str(error)) from error
     if profile in {"codec", "audio", "other"}:
         spec = next(
             record for record in catalog_behavior.get("specialized_oracles", [])
@@ -2056,7 +2392,10 @@ def _refresh_distribution_evidence(data, component, behavior, catalog_behavior, 
         "binding_datatype": oracle["binding_datatype"],
         "nan_inf_policy": oracle["nan_inf_policy"],
     }
-    computed = compute_metric(profile, oracle["metric"], oracle["scope"], sample, comparator_policy)
+    try:
+        computed = compute_metric(profile, oracle["metric"], oracle["scope"], sample, comparator_policy)
+    except ValueError as error:
+        raise ParityError(str(error)) from error
     observations = [{"key": key, "value": computed["scope_values"][key]} for key in sorted(computed["scope_values"])]
     values = [record["value"] for record in observations]
     ordered = sorted(values)
@@ -2326,7 +2665,7 @@ def test_short_passing_stress_is_rejected():
     data = ledger()
     set_stress_required(data)
     mark_passing(data, "stress")
-    data["components"][0]["validation_runs"][0]["stress"]["duration_seconds"] = 10
+    data["components"][0]["validation_runs"][0]["stress"]["duration_seconds"] = 1
     with pytest.raises(ParityError, match="short stress run"):
         validate_ledger(data)
 
@@ -2492,7 +2831,12 @@ def _refresh_catalog_digest(data):
 
 
 def _test_git(root, *args):
-    return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True).stdout.strip()
+    environment = os.environ.copy()
+    environment.update({
+        "GIT_AUTHOR_DATE": "2001-01-01T00:00:00+00:00",
+        "GIT_COMMITTER_DATE": "2001-01-01T00:00:00+00:00",
+    })
+    return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True, env=environment).stdout.strip()
 
 
 def _bind_commit(value, commit):
@@ -2545,6 +2889,7 @@ def _refresh_repository_metadata(data):
     _refresh_catalog_digest(data)
     _refresh_profiler_files(data)
     _refresh_elf_scans(data)
+    _refresh_rdma_evidence(data)
     _refresh_baseline_registry(data)
     _refresh_detached_ledger(data)
 
@@ -2902,7 +3247,6 @@ def _replace_artifact_bytes(data, backend, artifact_path, content):
             if run["backend"] == backend and artifact_path in run["artifact_digests"]:
                 run["artifact_digests"][artifact_path] = digest
     _refresh_archive(data, backend)
-    refresh_acceptance(data)
 
 
 def _static_app_fixture(backend):
@@ -2940,9 +3284,10 @@ def _static_app_fixture(backend):
 
 def _materialize_installs(data):
     for backend in ("amd", "nvidia"):
-        temporary = tempfile.TemporaryDirectory(prefix=f"parity-install-{backend}-")
-        REPOSITORY_TEMPS.append(temporary)
-        root = Path(temporary.name)
+        root = _shared_fixture_root() / f"install-{backend}"
+        if root.exists():
+            shutil.rmtree(root)
+        root.mkdir(parents=True)
         _record_empty_root(data, backend, "ds_root", root)
         manifest = next(item for item in data["install_manifests"] if item["backend"] == backend)
         manifest["root"] = str(root)
@@ -2950,10 +3295,12 @@ def _materialize_installs(data):
         if backend == "amd":
             data["acceptance_run"]["ds_root"] = str(root)
         package = next(item for item in data["package_records"] if item["backend"] == backend)
-        staging = tempfile.TemporaryDirectory(prefix=f"parity-package-{backend}-")
-        REPOSITORY_TEMPS.append(staging)
-        data["acceptance_run"]["backend_environments"][backend]["package_staging_root"] = staging.name
-        _record_empty_root(data, backend, "package_staging_root", staging.name)
+        staging = _shared_fixture_root() / f"package-{backend}"
+        if staging.exists():
+            shutil.rmtree(staging)
+        staging.mkdir(parents=True)
+        data["acceptance_run"]["backend_environments"][backend]["package_staging_root"] = str(staging)
+        _record_empty_root(data, backend, "package_staging_root", staging)
         for artifact in manifest["artifacts"]:
             path = root / artifact["path"]
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -2984,45 +3331,35 @@ def _materialize_installs(data):
         _refresh_archive(data, backend)
 
 
+OFFICIAL_SOURCE4_ROOT = Path("/opt/nvidia/deepstream/deepstream-9.2/samples/configs/deepstream-app")
+SOURCE4_ENGINE_VALUES = {
+    "../../models/Primary_Detector/resnet18_trafficcamnet_pruned.onnx_b30_gpu0_fp16.engine": "migraphx-primary.cache",
+    "../../models/Primary_Detector/resnet18_trafficcamnet_pruned.onnx_b4_gpu0_fp16.engine": "migraphx-primary.cache",
+    "../../models/Secondary_VehicleTypes/resnet18_vehicletypenet_pruned.onnx_b16_gpu0_fp16.engine": "migraphx-vehicletypes.cache",
+    "../../models/Secondary_VehicleMake/resnet18_vehiclemakenet_pruned.onnx_b16_gpu0_fp16.engine": "migraphx-vehiclemake.cache",
+}
+
+
+def _official_source4_bytes(name, backend):
+    content = (OFFICIAL_SOURCE4_ROOT / name).read_bytes()
+    if backend == "nvidia":
+        return content
+    text = content.decode()
+    for original, replacement in SOURCE4_ENGINE_VALUES.items():
+        text = text.replace(original, replacement)
+    return text.replace("/opt/nvidia/deepstream/deepstream/lib/libnvds_nvmultiobjecttracker.so", "libds_amdobjecttracker.so").encode()
+
+
 def source4_config(backend):
-    engine = "migraphx.cache" if backend == "amd" else "tensorrt.engine"
-    return (
-        "[application]\n"
-        "enable-perf-measurement=true\n"
-        "[source0]\nuri=file:///streams/source0.h264\n"
-        "[source1]\nuri=file:///streams/source1.h264\n"
-        "[source2]\nuri=file:///streams/source2.h264\n"
-        "[source3]\nuri=file:///streams/source3.h264\n"
-        "[streammux]\n"
-        "batch-size=4\n"
-        "gpu-id=0\n"
-        "[primary-gie]\n"
-        "config-file=primary_gie.txt\n"
-        f"model-engine-file={engine}\n"
-        "[secondary-gie0]\n"
-        "config-file=secondary_gie0.txt\n"
-        "[secondary-gie1]\n"
-        "config-file=secondary_gie1.txt\n"
-        "[tracker]\n"
-        "ll-lib-file=libtracker.so\n"
-        "tracker-type=IOU\n"
-        "[tiled-display]\n"
-        "rows=2\n"
-        "columns=2\n"
-    ).encode()
+    return _official_source4_bytes("source4_1080p_dec_infer-resnet_tracker_sgie_tiled_display.txt", backend)
 
 
 def source4_include_path(name):
     return f"{Path(SOURCE4_CONFIG_PATH).parent}/{name}"
 
 
-def source4_include_config(name):
-    models = {
-        "primary_gie.txt": "resnet.onnx",
-        "secondary_gie0.txt": "secondary-car.onnx",
-        "secondary_gie1.txt": "secondary-plate.onnx",
-    }
-    return f"[property]\nmodel-file={models[name]}\n".encode()
+def source4_include_config(name, backend):
+    return _official_source4_bytes(name, backend)
 
 
 def _offline_release_asset(source_path, archive_path, members):
@@ -3076,9 +3413,9 @@ def _materialize_offline_release(data):
                 "libprobe.so": _elf_fixture("amd"),
                 "libcompanion.so": b"companion\n",
                 SOURCE4_CONFIG_PATH: source4_config("nvidia"),
-                source4_include_path("primary_gie.txt"): source4_include_config("primary_gie.txt"),
-                source4_include_path("secondary_gie0.txt"): source4_include_config("secondary_gie0.txt"),
-                source4_include_path("secondary_gie1.txt"): source4_include_config("secondary_gie1.txt"),
+                source4_include_path("config_infer_primary.txt"): source4_include_config("config_infer_primary.txt", "nvidia"),
+                source4_include_path("config_infer_secondary_vehicletypes.txt"): source4_include_config("config_infer_secondary_vehicletypes.txt", "nvidia"),
+                source4_include_path("config_infer_secondary_vehiclemake.txt"): source4_include_config("config_infer_secondary_vehiclemake.txt", "nvidia"),
             },
         ),
         "https://example.invalid/amd-samples.deb": _offline_release_asset(
@@ -3086,9 +3423,9 @@ def _materialize_offline_release(data):
             root / "amd-samples.deb",
             {
                 "configs/amd/source4_1080p_dec_infer-resnet_tracker_sgie_tiled_display.txt": source4_config("amd"),
-                source4_include_path("primary_gie.txt"): source4_include_config("primary_gie.txt"),
-                source4_include_path("secondary_gie0.txt"): source4_include_config("secondary_gie0.txt"),
-                source4_include_path("secondary_gie1.txt"): source4_include_config("secondary_gie1.txt"),
+                source4_include_path("config_infer_primary.txt"): source4_include_config("config_infer_primary.txt", "amd"),
+                source4_include_path("config_infer_secondary_vehicletypes.txt"): source4_include_config("config_infer_secondary_vehicletypes.txt", "amd"),
+                source4_include_path("config_infer_secondary_vehiclemake.txt"): source4_include_config("config_infer_secondary_vehiclemake.txt", "amd"),
             },
         ),
         "https://example.invalid/model.onnx": {
@@ -3242,6 +3579,7 @@ def _new_repository(data):
     for name in ("rocm_acceptance.py", "rocm_execution.py", "rocm_binary_evidence.py"):
         (root / "scripts" / name).write_bytes(Path(__file__).parents[1].joinpath(name).read_bytes())
     (root / "build/fixture_package_worker.py").write_bytes(Path(__file__).with_name("fixture_package_worker.py").read_bytes())
+    (root / "build/fixture_wheel_worker.py").write_bytes(Path(__file__).with_name("fixture_wheel_worker.py").read_bytes())
     for backend in ("amd", "nvidia"):
         (root / f"src/probe_{backend}.s").write_text(
             '.section .note.deepstream,"a",@note\n.balign 4\n'
@@ -3252,6 +3590,9 @@ def _new_repository(data):
             f'.globl ds_gpu_backend_{backend}\n.type ds_gpu_backend_{backend},@function\n'
             f'ds_gpu_backend_{backend}:\nxor %eax, %eax\nret\n'
             f'.size ds_gpu_backend_{backend}, .-ds_gpu_backend_{backend}\n'
+        )
+        (root / f"src/probe_{backend}_linked.s").write_text(
+            (root / f"src/probe_{backend}.s").read_text().replace(f".size ds_gpu_backend_{backend}, .-ds_gpu_backend_{backend}\n", "")
         )
         (root / f"src/app_{backend}.s").write_text(
             '.section .note.deepstream,"a",@note\n.balign 4\n'
@@ -3340,6 +3681,7 @@ def _new_repository(data):
     revision = _test_git(mirror_source, "rev-parse", "HEAD")
     mirror = _evidence_root(data) / "dependency-mirror.git"
     _test_git(mirror_source, "clone", "--bare", "-q", str(mirror_source), str(mirror))
+    _test_git(mirror, "config", "remote.origin.url", "https://example.invalid/repo.git")
     (root / "src/fetch.cmake").write_text((root / "src/fetch.cmake").read_text().replace("2" * 40, revision))
     (nested / "src/fetch.cmake").write_text((nested / "src/fetch.cmake").read_text().replace("2" * 40, revision))
     _test_git(nested, "add", "src/fetch.cmake")
@@ -3409,6 +3751,7 @@ def _new_repository(data):
             "definition_inventory_id": "container-definition/Dockerfile",
             "definition_digest": next(item["digest"] for item in records if item["id"] == "container-definition/Dockerfile"),
             "base_inventory_id": next(item["id"] for item in records if item["category"] == "container-base"),
+            "base_reference_digest": next(item["digest"] for item in records if item["category"] == "container-base"),
             "base_image_digest": next(item["digest"] for item in records if item["category"] == "container-base"),
             "image_digest": "sha256:" + "1" * 64,
             "validation_run_id": "amd-end-to-end",
@@ -3428,7 +3771,11 @@ def _new_repository(data):
         else:
             path.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
     _materialize_installs(data)
-    _bind_commit(data, _test_git(root, "rev-parse", "HEAD"))
+    commit = _test_git(root, "rev-parse", "HEAD")
+    _bind_commit(data, commit)
+    data["baseline_catalog"]["source_tree_digest"] = _source_tree_digest(_repository_entries(root, commit))
+    for record in data["build_records"]:
+        record["source_digest"] = data["baseline_catalog"]["source_tree_digest"]
     refresh_acceptance(data)
     _materialize_container_manifests(data)
     _refresh_repository_metadata(data)
@@ -3676,6 +4023,37 @@ def test_noop_driver_cannot_use_pre_materialized_artifacts():
         validate_ledger(data, full_parity=True)
 
 
+def test_production_method_outside_driver_is_rejected():
+    data = ledger()
+    make_full_acceptance(data)
+    acceptance = data["acceptance_run"]
+    input_document = json.loads(Path(acceptance["production_manifest_path"]).read_text())
+    production_path = Path(input_document["production_path"])
+    production = json.loads(production_path.read_text())
+    method = production["methods"][-1]
+    execution = method["execution"]
+    delta = 10_000_000_000
+    for kind in ("invocation", "terminal"):
+        path = Path(execution[f"{kind}_path"])
+        envelope = json.loads(path.read_text())
+        for field in ("started_wall_ns", "started_monotonic_ns", "ended_wall_ns", "ended_monotonic_ns"):
+            if field in envelope:
+                envelope[field] += delta
+        envelope["record_digest"] = _digest({key: value for key, value in envelope.items() if key != "record_digest"})
+        path.write_bytes(json.dumps(envelope, sort_keys=True, separators=(",", ":")).encode())
+        execution[f"{kind}_digest"] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+        method[f"{kind}_digest"] = envelope["record_digest"]
+    method["record_digest"] = _digest({key: value for key, value in method.items() if key != "record_digest"})
+    production["record_digest"] = _digest({key: value for key, value in production.items() if key != "record_digest"})
+    production_path.write_bytes(json.dumps(production, sort_keys=True, separators=(",", ":")).encode())
+    for record in [*data["build_records"], *data["package_records"]]:
+        if record["execution"]["execution_id"] == execution["execution_id"]:
+            record["execution"] = copy.deepcopy(execution)
+    _refresh_detached_ledger(data)
+    with pytest.raises(ParityError, match="outside parent execution interval"):
+        validate_ledger(data, full_parity=True)
+
+
 def test_generated_file_manifest_rejects_empty_missing_and_unlisted_evidence():
     data = ledger()
     make_full_acceptance(data)
@@ -3714,6 +4092,35 @@ def test_generated_file_manifest_rejects_empty_missing_and_unlisted_evidence():
     sync_ledger()
     with pytest.raises(ParityError, match="generated-file manifest must be detached"):
         validate_ledger(data, full_parity=True)
+
+
+def test_official_source4_configuration_matches():
+    result = canonicalize_pair(
+        SOURCE4_CONFIG_PATH,
+        source4_configuration_files("amd"),
+        SOURCE4_CONFIG_PATH,
+        source4_configuration_files("nvidia"),
+        configuration_mappings(),
+    )
+    contract = catalog()["canonical_acceptance"]["required_stage_contract"]
+    for group, keys in contract.items():
+        assert set(keys).issubset(result["semantic"][group])
+
+
+def test_source4_stage_removals_are_rejected():
+    for group in ("source0", "primary-gie", "secondary-gie0", "secondary-gie1", "tracker", "tiled-display"):
+        root = source4_config("nvidia").decode()
+        modified = re.sub(rf"(?ms)^\[{re.escape(group)}\]\n.*?(?=^\[|\Z)", "", root)
+        assert modified != root
+        files = {**source4_configuration_files("nvidia"), SOURCE4_CONFIG_PATH: modified.encode()}
+        with pytest.raises(ValueError):
+            canonicalize_pair(
+                SOURCE4_CONFIG_PATH,
+                files,
+                SOURCE4_CONFIG_PATH,
+                source4_configuration_files("nvidia"),
+                configuration_mappings(),
+            )
 
 
 def test_portable_exclusion_requires_typed_reviewed_evidence():
@@ -4167,7 +4574,9 @@ def _wheel_fixture(backend, native=False, requires=(), name="py", version=None, 
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         for path, content in members.items():
-            archive.writestr(path, content)
+            info = zipfile.ZipInfo(path, date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(info, content)
     return buffer.getvalue()
 
 
@@ -4695,6 +5104,32 @@ def test_package_toolchain_must_match_manifest():
     mark_passing(data)
     data["package_records"][0]["runtime_version"] = "0.0"
     with pytest.raises(ParityError, match="package metadata mismatch"):
+        validate_ledger(data)
+
+
+def test_grant_requires_authenticated_instrument():
+    data = ledger()
+    node = data["components"][0]
+    node["assets"] = [{
+        "id": "asset",
+        "uri": "test",
+        "revision": "v1.0",
+        "digest": DIGEST,
+        "license": "MIT",
+        "license_evidence": DIGEST,
+        "amd_use": {"allowed": True, "grant_evidence": DIGEST, "reviewer": "test"},
+        "redistribution": {"allowed": True, "grant_evidence": DIGEST, "reviewer": "test"},
+    }]
+    mark_passing(data)
+    asset = node["assets"][0]
+    path = Path(data["asset_documents"][asset["amd_use"]["grant_evidence"]])
+    document = json.loads(path.read_text())
+    document.pop("authenticated_provenance")
+    path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+    digest = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    asset["amd_use"]["grant_evidence"] = digest
+    data["asset_documents"][digest] = str(path)
+    with pytest.raises(ParityError, match="grant signed-body identity mismatch"):
         validate_ledger(data)
 
 
@@ -5362,7 +5797,6 @@ def test_backend_roots_must_be_disjoint():
     data["acceptance_run"]["backend_environments"]["nvidia"]["ds_root"] = amd_root
     data["install_manifests"][1]["root"] = amd_root
     data["build_records"][1]["root"] = amd_root
-    refresh_acceptance(data)
     with pytest.raises(ParityError, match="overlapping backend roots"):
         validate_ledger(data, full_parity=True)
 
@@ -5476,6 +5910,16 @@ def test_two_host_amd_endpoints_are_supported_and_checked():
     _materialize_container_manifests(data)
     _refresh_repository_metadata(data)
     validate_ledger(data, full_parity=True)
+    digest = run["rdma_evidence_digests"]["rdma-b-a"]
+    document = copy.deepcopy(data["rdma_evidence"][digest])
+    document["transfers"] = [document["transfers"][0]]
+    updated_digest = _digest(document)
+    data["rdma_evidence"][updated_digest] = document
+    run["rdma_evidence_digests"]["rdma-b-a"] = updated_digest
+    path = Path(run["evidence_root"]) / document["evidence_path"]
+    path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+    with pytest.raises(ParityError, match="missing reverse RDMA transfer"):
+        validate_ledger(data, full_parity=True)
     second["host_id"] = "amd-host"
     with pytest.raises(ParityError, match="physically distinct"):
         validate_ledger(data, full_parity=True)
@@ -5573,7 +6017,8 @@ def test_mutable_fetchcontent_revision_is_rejected():
     make_full_acceptance(data)
     root = Path(data["acceptance_run"]["repository_root"])
     path = root / "src/fetch.cmake"
-    path.write_text(path.read_text().replace("2" * 40, "main"))
+    revision = data["acceptance_run"]["dependency_locks"]["src/fetch.cmake:repo-demo"]["revision"]
+    path.write_text(path.read_text().replace(revision, "main"))
     _test_git(root, "add", "src/fetch.cmake")
     _test_git(root, "commit", "-q", "-m", "mutable fixture")
     refresh_catalog(data)
@@ -5594,6 +6039,9 @@ def test_physical_linked_elf_closure_passes():
         {"artifact_path": "libprobe.so", "needed": "libfoo.so", "resolved_path": "libfoo.so", "relationship": "direct"},
         {"artifact_path": "libprobe.so", "needed": "libfoo.so", "resolved_path": "libfoo.so", "relationship": "dynamic"},
     ]
+    build["dependency_objects"] = {
+        "libfoo.so": {"path": str(ELF_FIXTURE_ROOTS[(backend, "linked")] / "libfoo.so"), "digest": dependency_digest},
+    }
     build["dependency_replacements"] = [{
         "from": "libfoo.so",
         "to": "libfoo.so",
@@ -5606,6 +6054,7 @@ def test_physical_linked_elf_closure_passes():
         "license": "MIT",
         "consumer": "probe",
     }]
+    refresh_acceptance(data)
     _materialize_container_manifests(data)
     _refresh_repository_metadata(data)
     validate_ledger(data, full_parity=True)
@@ -5622,6 +6071,10 @@ def test_physical_debian_and_build_tool_replacements_pass():
     build["elf_dependencies"] = [
         {"artifact_path": "libprobe.so", "needed": "libfoo.so", "resolved_path": "libfoo.so", "relationship": "direct"},
     ]
+    dependency_digest = "sha256:" + hashlib.sha256(_elf_fixture(backend, "libfoo.so")).hexdigest()
+    build["dependency_objects"] = {
+        "libfoo.so": {"path": str(ELF_FIXTURE_ROOTS[(backend, "linked")] / "libfoo.so"), "digest": dependency_digest},
+    }
     package = next(record for record in data["package_records"] if record["backend"] == backend)
     package["debian_dependencies"] = ["libfoo-dev (= 1.0)"]
     evidence_root = _evidence_root(data)
@@ -5688,6 +6141,9 @@ def test_audit_dependency_closure_passes():
     build["elf_dependencies"] = [
         {"artifact_path": "libprobe.so", "needed": str(audit_path), "resolved_path": "libaudit.so", "relationship": "audit"},
     ]
+    build["dependency_objects"] = {
+        "libaudit.so": {"path": str(audit_path), "digest": dependency_digest},
+    }
     build["dependency_replacements"] = [{
         "from": str(audit_path),
         "to": str(audit_path),
@@ -5700,6 +6156,7 @@ def test_audit_dependency_closure_passes():
         "license": "MIT",
         "consumer": "probe",
     }]
+    refresh_acceptance(data)
     _materialize_container_manifests(data)
     _refresh_repository_metadata(data)
     validate_ledger(data, full_parity=True)
@@ -5717,6 +6174,9 @@ def test_loader_rejects_canonical_nvidia_alias_target():
     build["elf_dependencies"] = [
         {"artifact_path": "libprobe.so", "needed": "libfoo.so", "resolved_path": "libfoo.so", "relationship": "direct"},
     ]
+    build["dependency_objects"] = {
+        "libfoo.so": {"path": str(ELF_FIXTURE_ROOTS[(backend, "linked")] / "libfoo.so"), "digest": dependency_digest},
+    }
     build["dependency_replacements"] = [{
         "from": "libfoo.so",
         "to": "libfoo.so",
@@ -5729,6 +6189,7 @@ def test_loader_rejects_canonical_nvidia_alias_target():
         "license": "MIT",
         "consumer": "probe",
     }]
+    refresh_acceptance(data)
     _materialize_container_manifests(data)
     _refresh_repository_metadata(data)
     dependency = ELF_FIXTURE_ROOTS[(backend, "linked")] / "libfoo.so"
@@ -5959,6 +6420,173 @@ def test_oci_layer_tamper_is_detected():
     blob.write_bytes(blob.read_bytes() + b"tamper")
     with pytest.raises(ParityError, match="invalid OCI evidence"):
         validate_ledger(data, full_parity=True)
+
+
+def test_execution_evidence_supports_digest_bound_relocation(tmp_path):
+    original = tmp_path / "original"
+    original.mkdir()
+    execution = execute(
+        ["/bin/sh", "-c", "printf relocated"],
+        cwd=original,
+        evidence_root=original,
+        execution_id="relocated-execution",
+        acceptance_run_id="acceptance",
+        parent_execution_id="driver",
+        environment={"PATH": "/usr/bin:/bin"},
+    )
+    relocated = tmp_path / "relocated"
+    original.rename(relocated)
+    with pytest.raises(ValueError, match="missing execution evidence"):
+        validate_execution_record(execution, acceptance_run_id="acceptance", parent_execution_id="driver")
+    evidence = validate_execution_record(
+        execution,
+        acceptance_run_id="acceptance",
+        expected_execution_id="relocated-execution",
+        parent_execution_id="driver",
+        path_mappings={str(original): str(relocated)},
+    )
+    assert evidence["terminal"]["exit_code"] == 0
+    stdout = relocated / (hashlib.sha256(b"relocated-execution").hexdigest()[:24] + ".stdout")
+    assert stdout.read_bytes() == b"relocated"
+
+
+def _nested_zstd_oci_layout(root):
+    blobs = root / "blobs" / "sha256"
+    blobs.mkdir(parents=True)
+
+    def blob(value):
+        data = json.dumps(value, sort_keys=True, separators=(",", ":")).encode() if isinstance(value, dict) else value
+        digest = "sha256:" + hashlib.sha256(data).hexdigest()
+        (blobs / digest.removeprefix("sha256:")).write_bytes(data)
+        return {"digest": digest, "size": len(data)}, data
+
+    payload = b"nested zstd OCI payload\n"
+    tar_buffer = io.BytesIO()
+    with tarfile.open(fileobj=tar_buffer, mode="w") as archive:
+        member = tarfile.TarInfo("etc/deepstream-probe.txt")
+        member.size = len(payload)
+        member.mode = 0o640
+        archive.addfile(member, io.BytesIO(payload))
+    tar_bytes = tar_buffer.getvalue()
+    compressed = zstandard.ZstdCompressor().compress(tar_bytes)
+    layer_descriptor, _ = blob(compressed)
+    layer_descriptor["mediaType"] = "application/vnd.oci.image.layer.v1.tar+zstd"
+    config = {
+        "created": "2026-01-01T00:00:00Z",
+        "architecture": "amd64",
+        "os": "linux",
+        "config": {"Env": ["PATH=/usr/bin:/bin"], "Cmd": ["/bin/true"]},
+        "rootfs": {"type": "layers", "diff_ids": ["sha256:" + hashlib.sha256(tar_bytes).hexdigest()]},
+    }
+    config_descriptor, _ = blob(config)
+    config_descriptor["mediaType"] = "application/vnd.oci.image.config.v1+json"
+    manifest = {
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": config_descriptor,
+        "layers": [layer_descriptor],
+    }
+    manifest_descriptor, _ = blob(manifest)
+    manifest_descriptor["mediaType"] = "application/vnd.oci.image.manifest.v1+json"
+    nested = {
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [manifest_descriptor],
+    }
+    nested_descriptor, _ = blob(nested)
+    nested_descriptor.update(
+        mediaType="application/vnd.oci.image.index.v1+json",
+        platform={"os": "linux", "architecture": "amd64"},
+        annotations={
+            "org.deepstream.image.id": "nested-image",
+            "org.opencontainers.image.ref.name": "example/nested:latest",
+        },
+    )
+    index = {
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [nested_descriptor],
+    }
+    (root / "index.json").write_bytes(json.dumps(index, sort_keys=True, separators=(",", ":")).encode())
+    (root / "oci-layout").write_text('{"imageLayoutVersion":"1.0.0"}')
+    return manifest_descriptor["digest"], config_descriptor["digest"], tar_bytes, "sha256:" + hashlib.sha256(payload).hexdigest()
+
+
+def test_non_scratch_base_reference_and_manifest_are_distinct(tmp_path):
+    definition = (
+        "ARG BASE=example/rocm-base:1\n"
+        "FROM --platform=linux/amd64 ${BASE} AS build\n"
+        "FROM scratch AS packaged\n"
+        "FROM build\n"
+    )
+    reference = _final_docker_base("Dockerfile", definition)
+    assert reference["image"] == "example/rocm-base:1"
+    assert reference["id"].startswith("container-base/Dockerfile/")
+    layout = tmp_path / "base"
+    manifest_digest, _, _, _ = _nested_zstd_oci_layout(layout)
+    assert _digest(reference["image"]) != manifest_digest
+    inspection = inspect_oci_layout(layout, expected_manifest_digest=manifest_digest)
+    assert inspection["manifest_digest"] == manifest_digest
+    with pytest.raises(ValueError, match="found 0"):
+        inspect_oci_layout(layout, expected_manifest_digest="sha256:" + "f" * 64)
+    with pytest.raises(ValueError, match="cannot lstat OCI layout root"):
+        inspect_oci_layout(tmp_path / "missing", expected_manifest_digest=manifest_digest)
+
+
+def test_oci_nested_index_and_zstd_are_supported(tmp_path):
+    layout = tmp_path / "layout"
+    manifest_digest, config_digest, _, payload_digest = _nested_zstd_oci_layout(layout)
+    inspection = inspect_oci_layout(layout, expected_image_id="nested-image", expected_manifest_digest=manifest_digest)
+    assert inspection["config_digest"] == config_digest
+    assert inspection["manifest_descriptor"]["platform"] == {"os": "linux", "architecture": "amd64"}
+    assert inspection["manifest_descriptor"]["annotations"]["org.deepstream.image.id"] == "nested-image"
+    assert inspection["file_digests"]["etc/deepstream-probe.txt"] == payload_digest
+    assert inspection["image_reference_annotations"] == ["example/nested:latest"]
+
+
+def test_oci_nested_zstd_docker_archive_adaptation(tmp_path):
+    layout = tmp_path / "layout"
+    manifest_digest, config_digest, tar_bytes, _ = _nested_zstd_oci_layout(layout)
+    archive_path = tmp_path / "oci.tar"
+    with tarfile.open(archive_path, "w") as archive:
+        for path in sorted(layout.iterdir(), key=lambda item: item.name):
+            archive.add(path, arcname=path.name)
+    conversion = _docker_archive_from_oci(
+        archive_path,
+        "example/nested:latest",
+        evidence_root=tmp_path / "evidence",
+        execution_id="nested-zstd-load",
+        acceptance_run_id="acceptance",
+        expected_manifest_digest=manifest_digest,
+        expected_config_digest=config_digest,
+    )
+    with tarfile.open(conversion["docker_archive_path"]) as archive:
+        manifest = json.load(archive.extractfile("manifest.json"))
+        assert manifest[0]["RepoTags"] == ["example/nested:latest"]
+        assert archive.extractfile(manifest[0]["Layers"][0]).read() == tar_bytes
+
+
+def test_oci_hardlinks_preserve_operation_generation():
+    original = {"digest": "sha256:" + "0" * 64, "size": 1, "layer": 0, "member": 0}
+    replacement = {"digest": "sha256:" + "1" * 64, "size": 1, "layer": 1, "member": 0}
+    rootfs = {"a": {"type": "file", "_content": original}}
+    operations = [
+        {"path": "b", "type": "hardlink", "target": "a", "_content": None},
+        {"path": "a", "type": "file", "_content": replacement},
+    ]
+    _apply_layer(rootfs, operations, 1)
+    assert rootfs["b"]["digest"] == original["digest"]
+    assert rootfs["a"]["_content"]["digest"] == replacement["digest"]
+
+
+def test_oci_hardlink_rejects_missing_target_at_operation_time():
+    rootfs = {}
+    operations = [
+        {"path": "b", "type": "hardlink", "target": "a", "_content": None},
+        {"path": "a", "type": "file", "_content": {"digest": "sha256:" + "1" * 64, "size": 1, "layer": 1, "member": 0}},
+    ]
+    with pytest.raises(ValueError, match="missing hardlink target"):
+        _apply_layer(rootfs, operations, 1)
 
 
 def test_stress_output_tamper_is_detected():
