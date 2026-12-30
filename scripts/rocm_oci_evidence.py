@@ -9,10 +9,9 @@ SHA-256 digests of their logical file bytes. Symlinks may dangle, but every link
 must remain inside the rootfs and symlink cycles are rejected.
 
 When expected_payload is supplied, every listed path must be a final regular
-file or hardlink with exactly the listed sha256 digest. Every final physical ELF
-must also be listed; unrelated non-ELF base-image files are permitted. Thus the
-map is an exhaustive native/executable closure, not an exhaustive inventory of
-non-ELF base-image files.
+file or hardlink with exactly the listed sha256 digest. Every final regular file
+and hardlink, including every physical ELF, must be listed. Base-image payloads
+require the same explicit provenance as package payloads.
 """
 
 import base64
@@ -939,8 +938,12 @@ def inspect_oci_layout(
             _fail(entry["digest"] == expected_digest, f"expected payload digest mismatch: {path}")
             actual_payload[path] = entry["digest"]
             payload_entries.append({"path": path, "type": entry["type"], "digest": entry["digest"]})
+        unexpected_payload = [
+            path for path, entry in rootfs.items()
+            if entry["type"] in {"file", "hardlink"} and path not in normalized_payload
+        ]
+        _fail(not unexpected_payload, f"unexpected final payload paths outside expected_payload: {unexpected_payload}")
         unexpected_elfs = [member["path"] for member in native_elf_members if member["path"] not in normalized_payload]
-        _fail(not unexpected_elfs, f"unexpected final ELF paths outside expected_payload: {unexpected_elfs}")
         payload_closure = {
             "file_digests": actual_payload,
             "entries": payload_entries,

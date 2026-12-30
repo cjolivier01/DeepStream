@@ -266,14 +266,6 @@ def _structured_field_datatypes(policy: dict[str, Any]) -> dict[str, Any]:
     return {"values": datatypes, "explicit": explicit}
 
 
-def _legacy_fp32_literal(value: float) -> bool:
-    try:
-        restored = struct.unpack("f", struct.pack("f", value))[0]
-    except (OverflowError, struct.error):
-        return False
-    return math.isfinite(restored) and (value == 0 or restored != 0)
-
-
 def _validate_structured_values(values: Iterable[Any], field: str, path: str, fields: dict[str, Any]) -> None:
     datatype = fields["values"][field]
     for index, value in enumerate(values):
@@ -282,8 +274,6 @@ def _validate_structured_values(values: Iterable[Any], field: str, path: str, fi
         except ValueError as error:
             legacy_field = field not in fields["explicit"]
             if legacy_field and field in {"class_id", "track_id"} and isinstance(value, str) and value:
-                continue
-            if legacy_field and field in {"box", "score"} and isinstance(value, float) and "does not round-trip exactly" in str(error) and _legacy_fp32_literal(value):
                 continue
             raise ValueError(f"{path}[{index}] does not satisfy {datatype}: {error}") from error
 
@@ -1232,6 +1222,35 @@ def _identity_counts(
     return identity_tp
 
 
+def _hota_assignments(
+    frame: dict[str, Any],
+    side: str,
+    global_alignment: dict[tuple[str, str], float],
+    alpha: float,
+) -> list[tuple[int, int, float]]:
+    ground_truth = frame["annotation"]
+    predictions = frame[side]
+    if not ground_truth or not predictions:
+        return []
+    ordered_ground_truth = sorted(enumerate(ground_truth), key=lambda item: (item[1]["track_id"], item[0]))
+    ordered_predictions = sorted(enumerate(predictions), key=lambda item: (item[1]["track_id"], item[0]))
+    size = len(ground_truth) + len(predictions)
+    cost = [[0.0] * size for _ in range(size)]
+    similarities = {}
+    for row, (ground_truth_index, ground_truth_track) in enumerate(ordered_ground_truth):
+        for column, (prediction_index, prediction_track) in enumerate(ordered_predictions):
+            similarity = _iou(ground_truth_track["box"], prediction_track["box"])
+            key = (ground_truth_track["track_id"], prediction_track["track_id"])
+            cost[row][column] = -global_alignment.get(key, 0.0) * similarity if similarity >= alpha else 0.0
+            similarities[(row, column)] = (ground_truth_index, prediction_index, similarity)
+    assignment = _hungarian(cost)
+    return [
+        similarities[(row, assignment[row])]
+        for row in range(len(ground_truth))
+        if assignment[row] < len(predictions) and similarities[(row, assignment[row])][2] >= alpha
+    ]
+
+
 def _hota(
     frames: list[dict[str, Any]],
     side: str,
@@ -1259,34 +1278,14 @@ def _hota(
         denominator = ground_truth_occurrences[ground_truth_id] + prediction_occurrences[prediction_id] - potential
         _fail(denominator > 0, "invalid HOTA global alignment denominator")
         global_alignment[(ground_truth_id, prediction_id)] = potential / denominator
-    matches_by_frame = []
-    for frame in frames:
-        ground_truth = frame["annotation"]
-        predictions = frame[side]
-        if not ground_truth or not predictions:
-            matches_by_frame.append([])
-            continue
-        ordered_ground_truth = sorted(enumerate(ground_truth), key=lambda item: (item[1]["track_id"], item[0]))
-        ordered_predictions = sorted(enumerate(predictions), key=lambda item: (item[1]["track_id"], item[0]))
-        size = len(ground_truth) + len(predictions)
-        cost = [[0.0] * size for _ in range(size)]
-        similarities = {}
-        for row, (ground_truth_index, ground_truth_track) in enumerate(ordered_ground_truth):
-            for column, (prediction_index, prediction_track) in enumerate(ordered_predictions):
-                similarity = _iou(ground_truth_track["box"], prediction_track["box"])
-                key = (ground_truth_track["track_id"], prediction_track["track_id"])
-                cost[row][column] = -global_alignment.get(key, 0.0) * similarity
-                similarities[(row, column)] = (ground_truth_index, prediction_index, similarity)
-        assignment = _hungarian(cost)
-        matches = [similarities[(row, assignment[row])] for row in range(len(ground_truth)) if assignment[row] < len(predictions)]
-        matches_by_frame.append(matches)
     alpha_values = []
     for alpha_index in range(5, 100, 5):
         alpha = alpha_index / 100
+        matches_by_frame = [_hota_assignments(frame, side, global_alignment, alpha) for frame in frames]
         association_counts = {}
         matched_total = 0
         for frame, assignments in zip(frames, matches_by_frame):
-            matches = [match for match in assignments if match[2] >= alpha]
+            matches = assignments
             matched_total += len(matches)
             for ground_truth_index, prediction_index, _ in matches:
                 key = (frame["annotation"][ground_truth_index]["track_id"], frame[side][prediction_index]["track_id"])

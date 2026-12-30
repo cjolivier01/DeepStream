@@ -85,7 +85,7 @@
                 "source_id": { "type": "string", "minLength": 1 },
                 "frame_id": { "type": "string", "minLength": 1 },
                 "latency_seconds": { "type": "number", "exclusiveMinimum": 0 },
-                "clock_id": { "type": "string", "const": "monotonic-raw" },
+                "clock_id": { "type": "string", "const": "monotonic" },
                 "start_ns": { "type": "integer", "minimum": 0 },
                 "end_ns": { "type": "integer", "minimum": 1 }
               },
@@ -227,6 +227,11 @@
         "evaluation_commit": { "$ref": "#/$defs/commit" },
         "source_tree_digest": { "$ref": "#/$defs/digest" },
         "catalog_digest": { "$ref": "#/$defs/digest" },
+        "trusted_grant_fingerprints": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[A-F0-9]{40}$" },
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        },
         "records": {
           "type": "array", "minItems": 1,
           "items": {
@@ -270,7 +275,7 @@
             "required": [
               "component_id", "behavior_id", "kind", "numerical_profile",
               "required_run_kinds", "performance_required", "stress_required",
-              "numerical_classes", "required_asset_ids", "semantic_input_keys", "portability", "applicability"
+              "numerical_classes", "required_asset_ids", "inventory_ids", "semantic_input_keys", "portability", "applicability"
             ],
             "properties": {
               "component_id": { "$ref": "#/$defs/id" },
@@ -293,6 +298,9 @@
                 "uniqueItems": true
               },
               "required_asset_ids": {
+                "type": "array", "items": { "$ref": "#/$defs/id" }, "uniqueItems": true
+              },
+              "inventory_ids": {
                 "type": "array", "items": { "$ref": "#/$defs/id" }, "uniqueItems": true
               },
               "comparison_protocol": {
@@ -608,6 +616,20 @@
           "type": "object",
           "additionalProperties": { "type": "string", "pattern": "^https?://" }
         },
+        "immutable_inputs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["path", "digest", "kind", "reviewer"],
+            "properties": {
+              "path": { "type": "string", "minLength": 1 },
+              "digest": { "$ref": "#/$defs/digest" },
+              "kind": { "type": "string", "enum": ["host-tool", "system-runtime", "source-runner", "parser-module"] },
+              "reviewer": { "type": "string", "minLength": 1 }
+            },
+            "additionalProperties": false
+          }
+        },
         "wheelhouse_parser": {
           "type": "object",
           "required": ["name", "version", "digest"],
@@ -708,6 +730,31 @@
         "host_allowlist_digest": { "$ref": "#/$defs/digest" },
         "failure_shims_path": { "type": "string", "minLength": 1 },
         "failure_shims_digest": { "$ref": "#/$defs/digest" },
+        "runtime_plugin_checks": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["execution", "target", "output_digest"],
+            "properties": {
+              "execution": { "$ref": "#/$defs/execution_record" },
+              "target": { "type": "string", "minLength": 1 },
+              "output_digest": { "$ref": "#/$defs/digest" }
+            },
+            "additionalProperties": false
+          }
+        },
+        "runtime_python_checks": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["execution", "output_digest"],
+            "properties": {
+              "execution": { "$ref": "#/$defs/execution_record" },
+              "output_digest": { "$ref": "#/$defs/digest" }
+            },
+            "additionalProperties": false
+          }
+        },
         "runtime_plugin_closure": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true },
         "runtime_python_closure": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true },
         "schedule_digest": { "$ref": "#/$defs/digest" },
@@ -1073,9 +1120,10 @@
           "type": "object",
           "additionalProperties": {
             "type": "object",
-            "required": ["path", "digest", "configuration_value"],
+            "required": ["path", "resolved_path", "digest", "configuration_value"],
             "properties": {
               "path": { "type": "string", "minLength": 1 },
+              "resolved_path": { "type": "string", "minLength": 1 },
               "digest": { "$ref": "#/$defs/digest" },
               "configuration_value": { "type": "string", "minLength": 1 }
             },
@@ -1116,7 +1164,7 @@
             "latency_end": { "type": "string", "minLength": 1 },
             "percentile_algorithm": { "const": "nearest-rank" },
             "sample_digest": { "$ref": "#/$defs/digest" },
-            "clock_id": { "type": "string", "const": "monotonic-raw" },
+            "clock_id": { "type": "string", "const": "monotonic" },
             "profiler_digest": { "$ref": "#/$defs/digest" },
             "profiler_protocol_digest": { "$ref": "#/$defs/digest" }
           },
@@ -1524,15 +1572,17 @@
           }
         },
         "package_metadata": {
-          "type": "array",
+          "type": "array", "minItems": 3,
           "items": {
             "type": "object",
-            "required": ["path", "digest", "reviewer", "file_type"],
+            "required": ["path", "digest", "reviewer", "file_type", "metadata_kind", "text"],
             "properties": {
               "path": { "type": "string", "minLength": 1 },
               "digest": { "$ref": "#/$defs/digest" },
               "reviewer": { "type": "string", "minLength": 1 },
-              "file_type": { "const": "package-metadata" }
+              "file_type": { "const": "package-metadata" },
+              "metadata_kind": { "type": "string", "enum": ["license", "notice", "source-offer"] },
+              "text": { "type": "string", "minLength": 1 }
             },
             "additionalProperties": false
           }
@@ -1800,7 +1850,7 @@
       "type": "object",
       "required": [
         "id", "kind", "baseline", "numerical_profile", "implementation_status",
-        "validation_status", "blocker", "required_asset_ids", "expected_test_ids", "semantic_input_keys"
+        "validation_status", "blocker", "required_asset_ids", "expected_test_ids", "inventory_ids", "semantic_input_keys"
       ],
       "properties": {
         "id": { "$ref": "#/$defs/id" },
@@ -1828,6 +1878,9 @@
         "expected_test_ids": {
           "type": "array", "items": { "type": "string", "minLength": 1 },
           "uniqueItems": true
+        },
+        "inventory_ids": {
+          "type": "array", "items": { "$ref": "#/$defs/id" }, "uniqueItems": true
         },
         "semantic_input_keys": {
           "type": "array", "minItems": 1,
@@ -1969,6 +2022,10 @@
           "type": "object", "minProperties": 2, "maxProperties": 2,
           "additionalProperties": { "type": "string", "minLength": 1 }
         },
+        "endpoint_executions": {
+          "type": "object", "minProperties": 2, "maxProperties": 2,
+          "additionalProperties": { "$ref": "#/$defs/execution_record" }
+        },
         "junit_path": { "type": "string", "minLength": 1 },
         "junit_digest": { "$ref": "#/$defs/digest" }
       },
@@ -2000,7 +2057,7 @@
         "warmup_frames": { "type": "integer", "minimum": 1 },
         "measured_frames": { "type": "integer", "minimum": 1 },
         "sample_digest": { "$ref": "#/$defs/digest" },
-            "clock_id": { "type": "string", "const": "monotonic-raw" },
+            "clock_id": { "type": "string", "const": "monotonic" },
         "percentile_algorithm": { "type": "string", "minLength": 1 },
         "latency_start": { "type": "string", "minLength": 1 },
         "latency_end": { "type": "string", "minLength": 1 },
@@ -2128,12 +2185,13 @@
           "items": {
             "type": "object",
             "required": [
-              "elapsed_seconds", "cycle", "restart", "source_progress", "quiesced",
+              "elapsed_seconds", "monotonic_ns", "cycle", "restart", "source_progress", "quiesced",
               "quiescence_seconds", "host_bytes", "device_bytes", "live_pools",
               "mappings", "live_objects", "fd_count"
             ],
             "properties": {
               "elapsed_seconds": { "type": "number", "minimum": 0 },
+              "monotonic_ns": { "type": "integer", "minimum": 0 },
               "cycle": { "type": "integer", "minimum": 0, "maximum": 100 },
               "restart": { "type": "integer", "minimum": 0, "maximum": 100 },
               "source_progress": {
@@ -2156,10 +2214,11 @@
           "type": "array",
           "items": {
             "type": "object",
-            "required": ["cycle", "elapsed_seconds", "source_progress", "cumulative_progress", "fresh"],
+            "required": ["cycle", "elapsed_seconds", "monotonic_ns", "source_progress", "cumulative_progress", "fresh"],
             "properties": {
               "cycle": { "type": "integer", "minimum": 1 },
               "elapsed_seconds": { "type": "number", "exclusiveMinimum": 0 },
+              "monotonic_ns": { "type": "integer", "minimum": 0 },
               "cumulative_progress": {
                 "type": "object", "minProperties": 4, "maxProperties": 4,
                 "additionalProperties": { "type": "integer", "minimum": 1 }
@@ -2177,10 +2236,11 @@
           "type": "array",
           "items": {
             "type": "object",
-            "required": ["restart", "elapsed_seconds", "source_progress", "cumulative_progress", "quiescence_seconds"],
+            "required": ["restart", "elapsed_seconds", "monotonic_ns", "source_progress", "cumulative_progress", "quiescence_seconds"],
             "properties": {
               "restart": { "type": "integer", "minimum": 1 },
               "elapsed_seconds": { "type": "number", "exclusiveMinimum": 0 },
+              "monotonic_ns": { "type": "integer", "minimum": 0 },
               "cumulative_progress": {
                 "type": "object", "minProperties": 4, "maxProperties": 4,
                 "additionalProperties": { "type": "integer", "minimum": 1 }
@@ -2300,9 +2360,10 @@
           "type": "object",
           "additionalProperties": {
             "type": "object",
-            "required": ["path", "digest", "configuration_value"],
+            "required": ["path", "resolved_path", "digest", "configuration_value"],
             "properties": {
               "path": { "type": "string", "minLength": 1 },
+              "resolved_path": { "type": "string", "minLength": 1 },
               "digest": { "$ref": "#/$defs/digest" },
               "configuration_value": { "type": "string", "minLength": 1 }
             },
@@ -2334,7 +2395,20 @@
           "type": "object",
           "additionalProperties": { "$ref": "#/$defs/digest" }
         },
-        "oci_runtime": { "type": "object" },
+        "oci_runtime": {
+          "type": "object",
+          "required": ["record_path", "record_digest", "execution", "container_inspection_path", "container_inspection_digest", "actual_devices", "actual_mounts", "confinement_verified"],
+          "properties": {
+            "record_path": { "type": "string", "minLength": 1 },
+            "record_digest": { "$ref": "#/$defs/digest" },
+            "execution": { "$ref": "#/$defs/execution_record" },
+            "container_inspection_path": { "type": "string", "minLength": 1 },
+            "container_inspection_digest": { "$ref": "#/$defs/digest" },
+            "actual_devices": { "type": "array", "items": { "type": "object" } },
+            "actual_mounts": { "type": "array", "items": { "type": "object" } },
+            "confinement_verified": { "const": true }
+          }
+        },
         "stage_evidence": {
           "type": "object",
           "required": ["path", "digest"],

@@ -364,14 +364,34 @@ def _profiler_consumers(profiler: dict[str, Any], label: str) -> list[dict[str, 
     return consumers
 
 
-def _check_raw_latency_interval(samples: list[dict[str, Any]], performance: dict[str, Any], source_ids: set[str], label: str) -> None:
+def _check_raw_latency_interval(
+    samples: list[dict[str, Any]],
+    performance: dict[str, Any],
+    source_ids: set[str],
+    label: str,
+    execution: dict[str, Any] | None = None,
+    evidence_path: Path | None = None,
+) -> None:
     _fail(bool(samples), f"empty raw latency evidence for {label}")
-    _fail(performance["clock_id"] == "monotonic-raw", f"performance clock mismatch for {label}")
+    _fail(performance["clock_id"] == "monotonic", f"performance clock mismatch for {label}")
+    previous_frames = {}
     for sample in samples:
         _fail(sample["clock_id"] == performance["clock_id"], f"raw sample clock mismatch for {label}")
         _fail(sample["end_ns"] > sample["start_ns"], f"raw sample interval mismatch for {label}")
         expected_latency = (sample["end_ns"] - sample["start_ns"]) / 1_000_000_000
         _fail(math.isclose(sample["latency_seconds"], expected_latency, rel_tol=1e-9, abs_tol=1e-12), f"raw sample latency mismatch for {label}")
+        if execution is not None:
+            started = execution["invocation"]["started_monotonic_ns"]
+            ended = execution["terminal"]["ended_monotonic_ns"]
+            _fail(started <= sample["start_ns"] <= sample["end_ns"] <= ended, f"latency sample outside producer interval for {label}")
+            if evidence_path is not None:
+                wall_started = execution["invocation"]["started_wall_ns"]
+                wall_ended = execution["terminal"]["ended_wall_ns"]
+                _fail(wall_started <= evidence_path.stat().st_mtime_ns <= wall_ended, f"latency evidence creation outside producer interval for {label}: mtime={evidence_path.stat().st_mtime_ns} started={wall_started} ended={wall_ended}")
+        previous = previous_frames.get(sample["source_id"])
+        if previous is not None:
+            _fail(previous["end_ns"] <= sample["start_ns"], f"overlapping latency frames for {label}:{sample['source_id']}")
+        previous_frames[sample["source_id"]] = sample
     measured_seconds = (max(sample["end_ns"] for sample in samples) - min(sample["start_ns"] for sample in samples)) / 1_000_000_000
     _fail(measured_seconds > 0 and math.isclose(measured_seconds, performance["measured_seconds"], rel_tol=1e-9, abs_tol=1e-12), f"measured interval mismatch for {label}")
     _fail(len(samples) == performance["measured_frames"], f"measured frame count mismatch for {label}")
@@ -405,7 +425,21 @@ def _check_configuration(record: dict[str, Any], mappings: list[dict[str, Any]],
                 continue
             evidence = record["backend_input_evidence"].get(key)
             _fail(evidence is not None and evidence["configuration_value"] == configured_value, f"execution input configuration mismatch for {label}:{key}")
-            _fail(_file_digest(Path(evidence["path"])) == evidence["digest"] == record["backend_input_digests"].get(key), f"execution input digest mismatch for {label}:{key}")
+            configured_path = configured_value.removeprefix("file://")
+            if configured_path.startswith("/"):
+                resolved_path = posixpath.normpath(configured_path).lstrip("/")
+            else:
+                resolved_path = posixpath.normpath(posixpath.join(posixpath.dirname(binding["source"]), configured_path))
+            _fail(resolved_path not in {"", ".", ".."} and not resolved_path.startswith("../"), f"execution input escapes the evidence root for {label}:{key}")
+            evidence_root = (Path(record["evidence_root"]) / record["run_id"] / "inputs").resolve()
+            physical_path = Path(evidence["path"]).resolve()
+            _fail(
+                evidence.get("resolved_path") == resolved_path
+                and physical_path.is_relative_to(evidence_root)
+                and physical_path.relative_to(evidence_root).as_posix() == resolved_path,
+                f"execution input path mismatch for {label}:{key}",
+            )
+            _fail(_file_digest(physical_path) == evidence["digest"] == record["backend_input_digests"].get(key), f"execution input digest mismatch for {label}:{key}")
 
 
 def _check_baseline_runs(data: dict[str, Any], platforms: dict[str, Any]) -> dict[str, Any]:
@@ -511,17 +545,10 @@ def _check_execution(record: dict[str, Any], parent_execution_id: str | None = N
 
 def _check_allowed_executable(execution: dict[str, Any], allowed_paths: set[str]) -> None:
     invocation = execution["invocation"]
-    executable = invocation["argv"][0]
-    if "/" in executable:
-        candidate = Path(executable).resolve()
-        _fail(str(candidate) in allowed_paths, f"executable is not allowlisted: {candidate}")
-        return
-    for directory in invocation["environment"].get("PATH", "").split(":"):
-        candidate = Path(directory) / executable
-        if candidate.is_file():
-            _fail(str(candidate.resolve()) in allowed_paths, f"executable is not allowlisted: {candidate.resolve()}")
-            return
-    _fail(False, f"executable is not present in recorded PATH: {executable}")
+    candidate = Path(invocation["executable_path"])
+    _fail(candidate.is_absolute() and candidate.is_file() and os.access(candidate, os.X_OK), f"captured executable is not a regular executable: {candidate}")
+    _fail(str(candidate) in allowed_paths, f"executable is not allowlisted: {candidate}")
+    _fail(_file_digest(candidate) == invocation["executable_digest"], f"executable identity mismatch: {candidate}")
 
 
 def _check_container_cleanup(run: dict[str, Any], acceptance_run_id: str, allowed_paths: set[str]) -> None:
@@ -534,6 +561,45 @@ def _check_container_cleanup(run: dict[str, Any], acceptance_run_id: str, allowe
         check_command=False,
     )
     _check_allowed_executable(execution, allowed_paths)
+
+
+def _oci_nested_executions(runtime: dict[str, Any]) -> list[dict[str, Any]]:
+    records = [*runtime.get("runtime_executions", {}).values()]
+    for key in ("image_load_execution", "native_oci_load_execution", "image_inspect_execution", "container_inspect_execution"):
+        record = runtime.get(key)
+        if isinstance(record, dict):
+            records.append(record)
+    return records
+
+
+def _check_oci_runtime_evidence(runtime: dict[str, Any], acceptance_run_id: str, allowed_paths: set[str]) -> None:
+    record = _json_evidence(runtime["record_path"], _file_digest(Path(runtime["record_path"])), "OCI runtime record")
+    _fail(record.get("record_digest") == _digest({key: value for key, value in record.items() if key != "record_digest"}), "OCI runtime record digest mismatch")
+    changed = sorted(key for key in set(record) | set(runtime) if record.get(key) != runtime.get(key))
+    _fail(record == runtime, f"OCI runtime record content mismatch: {changed}")
+    inspection_path = Path(runtime["container_inspection_path"])
+    inspection_record = _json_evidence(inspection_path, runtime["container_inspection_digest"], "OCI daemon inspection")
+    _fail(inspection_record.get("record_digest") == _digest({key: value for key, value in inspection_record.items() if key != "record_digest"}), "OCI inspection record digest mismatch")
+    _fail(inspection_record.get("execution_id") == runtime["execution"]["execution_id"] and inspection_record.get("acceptance_run_id") == acceptance_run_id, "OCI inspection execution identity mismatch")
+    _fail(inspection_record.get("container_id") == runtime.get("container_id"), "OCI inspection container identity mismatch")
+    inspection = inspection_record["inspection"]
+    host = inspection.get("HostConfig") or {}
+    _fail(host.get("NetworkMode") == "none" and host.get("ReadonlyRootfs") is True, "OCI network/rootfs confinement mismatch")
+    _fail("ALL" in (host.get("CapDrop") or []), "OCI capability confinement mismatch")
+    _fail(any(str(option).startswith("no-new-privileges") for option in host.get("SecurityOpt") or []), "OCI privilege confinement mismatch")
+    _fail(runtime.get("actual_mounts") == (inspection.get("Mounts") or []), "OCI mount evidence mismatch")
+    actual_devices = host.get("Devices") or []
+    _fail(runtime.get("actual_devices") == actual_devices, "OCI device evidence mismatch")
+    device_paths = {device.get("PathOnHost") for device in actual_devices if isinstance(device, dict)}
+    _fail({"/dev/kfd", "/dev/dri"}.issubset(device_paths), "inspected AMD device exposure missing")
+    for nested in _oci_nested_executions(runtime):
+        execution = _check_execution(
+            {"execution": nested},
+            nested["parent_execution_id"],
+            acceptance_run_id=acceptance_run_id,
+            check_command=False,
+        )
+        _check_allowed_executable(execution, allowed_paths)
 
 
 def _check_test_results(component: dict[str, Any], run: dict[str, Any], evaluation_commit: str, behavior_ids: set[str]) -> None:
@@ -707,7 +773,24 @@ def _check_raw_result_binding(record: dict[str, Any], behavior_id: str, profile:
         artifact_path = manifest_path.parent / manifest["raw_result_path"]
         _fail(artifact_path.resolve().is_relative_to(evidence_root), f"escaping {backend} raw result artifact for {behavior_id}")
         artifact_bytes = artifact_path.read_bytes()
-        validate_result_manifest(profile, collection, backend, manifest_bytes, artifact_bytes)
+        if backend == "reference":
+            producer = record
+            expected_result_digest = record["output_digest"]
+        else:
+            producer = next(test for test in record["test_results"] if behavior_id in test["behavior_ids"])
+            expected_result_digest = record["result_digests"][producer["test_id"]]
+        validate_result_manifest(profile, collection, backend, manifest_bytes, artifact_bytes, producer["execution"]["execution_id"], expected_result_digest)
+        execution = _check_execution(
+            producer,
+            producer["execution"]["parent_execution_id"],
+            acceptance_run_id=producer["execution"]["acceptance_run_id"],
+            check_command=False,
+        )
+        _fail(manifest.get("producer_execution_id") == producer["execution"]["execution_id"], f"{backend} producer execution identity mismatch for {behavior_id}")
+        _fail(manifest.get("producer_result_digest") == expected_result_digest, f"{backend} producer result digest mismatch for {behavior_id}")
+        started = execution["invocation"]["started_wall_ns"]
+        ended = execution["terminal"]["ended_wall_ns"]
+        _fail(started <= artifact_path.stat().st_mtime_ns <= ended and started <= manifest_path.stat().st_mtime_ns <= ended, f"{backend} raw result creation outside producer interval for {behavior_id}: artifact={artifact_path.stat().st_mtime_ns} manifest={manifest_path.stat().st_mtime_ns} started={started} ended={ended}")
     except (KeyError, TypeError, UnicodeError, json.JSONDecodeError, OSError, ValueError) as error:
         raise ParityError(f"invalid {backend} raw result binding for {behavior_id}: {error}") from error
     return manifest
@@ -907,6 +990,16 @@ def _check_performance(component: dict[str, Any], behavior: dict[str, Any], run:
     _fail(reference["device_config_digest"] == baseline["device_config_digest"] == run["device_config_digest"], f"performance device mismatch for {behavior_id}")
     _fail(reference["toolchain_digest"] == baseline["toolchain_digest"] == run["toolchain_digest"], f"performance toolchain mismatch for {behavior_id}")
     baseline_perf = reference["performance"]
+    reference_execution = _check_execution(reference, acceptance_run_id="baseline-registry", check_command=False)
+    baseline_document = _resolve_raw_document(performance_samples, baseline_perf["sample_digest"], reference["evidence_root"], behavior_id)
+    baseline_samples = baseline_document["samples"]
+    _fail(len(baseline_samples) >= policy["minimum_latency_samples"], f"insufficient baseline latency samples for {behavior_id}")
+    baseline_path = Path(reference["evidence_root"]) / baseline_document["evidence_path"]
+    _check_raw_latency_interval(baseline_samples, baseline_perf, set(baseline_perf["source_ids"]), f"{behavior_id}:baseline", reference_execution, baseline_path)
+    baseline_profiler = _resolve_raw_document(memory_evidence, baseline_perf["profiler_digest"], reference["evidence_root"], behavior_id)
+    _fail(baseline_perf["profiler_protocol_digest"] == _digest({key: baseline_profiler[key] for key in ("tool", "version", "protocol")}), f"baseline profiler protocol mismatch for {behavior_id}")
+    baseline_profiler_path = Path(reference["evidence_root"]) / baseline_profiler["evidence_path"]
+    _fail(reference_execution["invocation"]["started_wall_ns"] <= baseline_profiler_path.stat().st_mtime_ns <= reference_execution["terminal"]["ended_wall_ns"], f"baseline profiler creation outside producer interval for {behavior_id}")
     _fail(baseline_perf["throughput"] == baseline["throughput"], f"baseline throughput identity mismatch for {behavior_id}")
     for field in ("peak_host_bytes", "peak_device_bytes"):
         _fail(baseline[field] == baseline_perf[field], f"baseline memory identity mismatch for {behavior_id}:{field}")
@@ -919,8 +1012,13 @@ def _check_performance(component: dict[str, Any], behavior: dict[str, Any], run:
     results = perf["results"]
     _fail(results["latency_sample_count"] >= perf["minimum_latency_samples"], f"insufficient latency samples for {behavior_id}")
     _fail(results["p50_seconds"] <= results["p95_seconds"] <= results["p99_seconds"], f"unordered percentiles for {behavior_id}")
-    samples = _resolve_raw_document(performance_samples, perf["sample_digest"], run["evidence_root"], behavior_id)["samples"]
-    _check_raw_latency_interval(samples, perf, set(perf["per_stream"]), behavior_id)
+    sample_document = _resolve_raw_document(performance_samples, perf["sample_digest"], run["evidence_root"], behavior_id)
+    samples = sample_document["samples"]
+    execution = _check_execution(run, run["execution"]["parent_execution_id"], acceptance_run_id=run["acceptance_run_id"], check_command=False)
+    sample_path = Path(run["evidence_root"]) / sample_document["evidence_path"]
+    _check_raw_latency_interval(samples, perf, set(perf["per_stream"]), behavior_id, execution, sample_path)
+    profiler_path = Path(run["evidence_root"]) / profiler["evidence_path"]
+    _fail(execution["invocation"]["started_wall_ns"] <= profiler_path.stat().st_mtime_ns <= execution["terminal"]["ended_wall_ns"], f"profiler evidence creation outside producer interval for {behavior_id}")
     identities = {(sample["source_id"], sample["frame_id"]) for sample in samples}
     _fail(len(identities) == len(samples), f"duplicate latency sample identity for {behavior_id}")
     _fail(len(samples) == results["latency_sample_count"] == perf["measured_frames"], f"latency sample count mismatch for {behavior_id}")
@@ -993,6 +1091,7 @@ def _check_stress(component: dict[str, Any], behavior: dict[str, Any], run: dict
         _fail(record["fresh"], f"stale output after re-add for {behavior_id}")
         _fail(set(record["source_progress"]) == sources and all(record["source_progress"][source] > 0 for source in sources), f"cycle source mismatch for {behavior_id}")
         _fail(record["elapsed_seconds"] == point["elapsed_seconds"] and record["cumulative_progress"] == point["source_progress"], f"cycle checkpoint mismatch for {behavior_id}")
+        _fail(record.get("monotonic_ns") == point.get("monotonic_ns"), f"cycle timestamp mismatch for {behavior_id}")
         for source in sources:
             _fail(point["source_progress"][source] - previous["source_progress"][source] == record["source_progress"][source], f"cycle delta mismatch for {behavior_id}:{source}")
     for record in restarts:
@@ -1000,8 +1099,10 @@ def _check_stress(component: dict[str, Any], behavior: dict[str, Any], run: dict
         previous = checkpoints[record["restart"] - 1]
         _fail(record["source_progress"] == stress["restart_frame_deltas"], f"restart frame deltas for {behavior_id}")
         _fail(record["quiescence_seconds"] <= stress["max_quiescence_seconds"], f"quiescence timeout for {behavior_id}")
+        _fail(record["quiescence_seconds"] <= point["elapsed_seconds"] - previous["elapsed_seconds"], f"quiescence exceeds restart interval for {behavior_id}")
         _fail(record["quiescence_seconds"] == point["quiescence_seconds"], f"restart quiescence mismatch for {behavior_id}")
         _fail(record["elapsed_seconds"] == point["elapsed_seconds"] and record["cumulative_progress"] == point["source_progress"], f"restart checkpoint mismatch for {behavior_id}")
+        _fail(record.get("monotonic_ns") == point.get("monotonic_ns"), f"restart timestamp mismatch for {behavior_id}")
         for source in sources:
             _fail(point["source_progress"][source] - previous["source_progress"][source] == record["source_progress"][source], f"restart delta mismatch for {behavior_id}:{source}")
     _fail(stress["source_progress"] == checkpoints[-1]["source_progress"], f"stress total progress mismatch for {behavior_id}")
@@ -1040,6 +1141,8 @@ def _check_stress(component: dict[str, Any], behavior: dict[str, Any], run: dict
     for record in raw["output_records"]:
         timestamp = record.get("monotonic_ns")
         _fail(isinstance(timestamp, int) and previous_timestamp <= timestamp <= terminal["ended_monotonic_ns"], f"stress output record timestamp mismatch for {behavior_id}")
+        cycle = record["cycle"]
+        _fail(timestamp == checkpoints[cycle].get("monotonic_ns"), f"stress output cycle timestamp mismatch for {behavior_id}:cycle{cycle}")
         previous_timestamp = timestamp
     expected_outputs = {(record["cycle"], source) for record in cycles for source in sources}
     actual_outputs = {(record["cycle"], record["source_id"]) for record in raw["output_records"]}
@@ -1069,11 +1172,25 @@ def _check_rdma_evidence(run: dict[str, Any], test: dict[str, Any], registry: di
     _fail(evidence.get("run_id") == run["run_id"] and evidence.get("test_id") == test_id and evidence.get("execution_id") == test["execution"]["execution_id"], f"RDMA execution identity mismatch for {test_id}")
     _fail(evidence.get("result_digest") == run["result_digests"][test_id], f"RDMA result binding mismatch for {test_id}")
     _fail(evidence.get("endpoint_platform_ids") == endpoints and evidence.get("rdma_interfaces") == run["rdma_interfaces"], f"RDMA endpoint identity mismatch for {test_id}")
+    executions = test.get("endpoint_executions", {})
+    _fail(set(executions) == set(endpoints), f"RDMA endpoint execution coverage mismatch for {test_id}")
+    expected_execution_ids = {}
+    for endpoint in endpoints:
+        endpoint_execution = _check_execution(
+            {"execution": executions[endpoint]},
+            run["execution"]["execution_id"],
+            acceptance_run_id=run["acceptance_run_id"],
+            check_command=False,
+        )
+        expected_execution_ids[endpoint] = executions[endpoint]["execution_id"]
+        _fail(_file_digest(Path(endpoint_execution["invocation"]["stdout_path"])) == run["result_digests"][test_id], f"RDMA endpoint result mismatch for {test_id}:{endpoint}")
+    _fail(evidence.get("endpoint_execution_ids") == expected_execution_ids, f"RDMA endpoint execution identity mismatch for {test_id}")
     registrations = evidence.get("registered_memory", {})
     _fail(set(registrations) == set(endpoints), f"RDMA registered-memory coverage mismatch for {test_id}")
     for endpoint in endpoints:
         registration = registrations[endpoint]
         _fail(registration.get("registered") is True and registration.get("memory_type") == "rocm-device" and registration.get("bytes", 0) > 0 and bool(registration.get("allocation_id")), f"RDMA HIP registration missing for {test_id}:{endpoint}")
+        _fail(isinstance(registration.get("generation"), int) and registration["generation"] > 0, f"RDMA allocation generation missing for {test_id}:{endpoint}")
     transfers = evidence.get("transfers", [])
     by_direction = {}
     for transfer in transfers:
@@ -1081,6 +1198,10 @@ def _check_rdma_evidence(run: dict[str, Any], test: dict[str, Any], registry: di
         _fail(direction not in by_direction, f"duplicate RDMA transfer direction for {test_id}:{direction}")
         by_direction[direction] = transfer
         _fail(transfer.get("registered_allocations") == {endpoint: registrations[endpoint]["allocation_id"] for endpoint in endpoints}, f"RDMA transfer registration mismatch for {test_id}:{direction}")
+        _fail(transfer.get("allocation_generations") == {endpoint: registrations[endpoint]["generation"] for endpoint in endpoints}, f"RDMA allocation generation mismatch for {test_id}:{direction}")
+        _fail(isinstance(transfer.get("session_id"), str) and bool(transfer["session_id"]), f"RDMA session identity missing for {test_id}:{direction}")
+        payload = transfer.get("payload")
+        _fail(isinstance(payload, str) and transfer.get("payload_digest") == "sha256:" + hashlib.sha256(payload.encode()).hexdigest(), f"RDMA payload integrity mismatch for {test_id}:{direction}")
         _fail(transfer.get("bytes", 0) > 0 and isinstance(transfer.get("transfer_id"), str) and transfer["transfer_id"], f"invalid RDMA transfer identity for {test_id}:{direction}")
         for field in ("submitted", "completed", "data_acknowledged"):
             sequence = transfer.get(field)
@@ -1092,13 +1213,12 @@ def _check_rdma_evidence(run: dict[str, Any], test: dict[str, Any], registry: di
         _fail(forward in by_direction, f"missing forward RDMA transfer for {test_id}")
     elif test_id == "rdma-b-a":
         _fail(reverse in by_direction, f"missing reverse RDMA transfer for {test_id}")
-    elif test_id == "rdma-ordering":
-        _fail({forward, reverse}.issubset(by_direction), f"missing bidirectional RDMA ordering for {test_id}")
     else:
-        _fail(test_id == "rdma-register", f"unknown required RDMA test {test_id}")
+        _fail(test_id in {"rdma-register", "rdma-ordering"}, f"unknown required RDMA test {test_id}")
+    _fail({forward, reverse}.issubset(by_direction), f"missing bidirectional RDMA transfer for {test_id}")
 
 
-def _check_behavior(component: dict[str, Any], behavior: dict[str, Any], assets: dict[str, Any], baseline_backends: dict[str, set[str]], baseline_runs: dict[str, Any], current_runs: dict[str, Any], catalog_record: dict[str, Any], policies: list[dict[str, Any]], numerical_samples: dict[str, Any], distribution_evidence: dict[str, Any], performance_samples: dict[str, Any], memory_evidence: dict[str, Any], stress_evidence: dict[str, Any], rdma_evidence: dict[str, Any]) -> None:
+def _check_behavior(component: dict[str, Any], behavior: dict[str, Any], assets: dict[str, Any], baseline_backends: dict[str, set[str]], baseline_runs: dict[str, Any], current_runs: dict[str, Any], catalog_record: dict[str, Any], policies: list[dict[str, Any]], numerical_samples: dict[str, Any], distribution_evidence: dict[str, Any], performance_samples: dict[str, Any], memory_evidence: dict[str, Any], stress_evidence: dict[str, Any], rdma_evidence: dict[str, Any], inventory_records: list[dict[str, Any]]) -> None:
     behavior_id = f"{component['id']}:{behavior['id']}"
     for asset_id in behavior["required_asset_ids"]:
         _fail(asset_id in assets, f"unknown asset {asset_id} for {behavior_id}")
@@ -1110,6 +1230,20 @@ def _check_behavior(component: dict[str, Any], behavior: dict[str, Any], assets:
     _fail(behavior["baseline"] not in {"", "unverified", "unknown", "placeholder"}, f"placeholder baseline for {behavior_id}")
     _fail(bool(component["source_targets"]) or "source_less_disposition" in component, f"missing source/build input for {behavior_id}")
     _fail(behavior["blocker"] is None, f"blocker attached to passing behavior {behavior_id}")
+    assigned_records = [
+        record for record in inventory_records
+        if record["component_id"] == component["id"] and record["behavior_id"] == behavior["id"]
+    ]
+    assigned_ids = {record["id"] for record in assigned_records}
+    _fail(set(behavior.get("inventory_ids", [])) == assigned_ids == set(catalog_record.get("inventory_ids", [])), f"inventory behavior coverage mismatch for {behavior_id}")
+    category_run_kinds = {
+        "dynamic": "integration", "factory": "integration",
+        "container-image": "end-to-end", "workflow": "end-to-end", "sample": "end-to-end",
+    }
+    for record in assigned_records:
+        required_kind = category_run_kinds.get(record["category"], "unit")
+        for backend in sorted(_required_backends(component, baseline_backends)):
+            _fail(bool(_passing_test_ids(component["validation_runs"], backend, behavior["id"], required_kind)), f"missing {backend} {required_kind} evidence for inventory {record['id']}")
     kinds = set(catalog_record["required_run_kinds"])
     if behavior["kind"] == "workflow":
         kinds.update({"integration", "end-to-end", "performance"})
@@ -1229,6 +1363,11 @@ def _check_physical_package(manifest: dict[str, Any], record: dict[str, Any], st
         raise ParityError(f"physical install inspection failed for {record['backend']}: {error}") from error
     expected_files = {item["path"]: item["digest"] for item in record["payload_entries"]}
     expected_links = {item["path"]: item["target"] for item in manifest["symlinks"]}
+    metadata = record.get("package_metadata", [])
+    _fail({entry["metadata_kind"] for entry in metadata} == {"license", "notice", "source-offer"} and len(metadata) == 3, f"package license/source metadata coverage mismatch for {record['backend']}")
+    for entry in metadata:
+        path = Path(manifest["root"]) / entry["path"]
+        _fail(_file_digest(path) == entry["digest"] and path.read_text() == entry["text"], f"package metadata content mismatch for {record['backend']}:{entry['path']}")
     expected_directories = _parent_directories([*expected_files, *expected_links, *record.get("directories", [])]) | set(record.get("directories", []))
     snapshot_entries = {entry["path"]: entry for entry in snapshot["entries"]}
     actual_files = {entry["path"]: entry["digest"] for entry in snapshot["entries"] if entry["type"] == "file"}
@@ -1465,6 +1604,8 @@ def _permission_document(data: dict[str, Any], digest: str, expected: dict[str, 
         signature_path = Path(data.get("grant_signatures", {}).get(signature_digest, ""))
         _fail(signature_path.is_file() and _file_digest(signature_path) == signature_digest, f"grant signature missing for {expected['asset_id']}")
         key_id = authentication.get("key_id")
+        authorized = data["baseline_catalog"].get("trusted_grant_fingerprints", {})
+        _fail(authorized.get(key_id) == document["issuer"], f"untrusted grant signer for {expected['asset_id']}")
         key_path = Path(data.get("trusted_keys", {}).get(key_id, ""))
         _fail(key_path.is_file(), f"grant trusted key missing for {expected['asset_id']}")
         key_info = subprocess.run(["gpg", "--batch", "--with-colons", "--show-keys", str(key_path)], check=False, capture_output=True, text=True)
@@ -1877,7 +2018,7 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
         for item in record["package_metadata"]:
             _relative_path(item["path"], "package metadata")
             _fail(not item["path"].startswith(("bin/", "lib/", "libexec/")), f"executable package metadata path {item['path']}")
-            _fail(item["path"] not in expected_payload, f"duplicate package payload path {item['path']}")
+            _fail(item["path"] not in expected_payload or expected_payload[item["path"]] == item["digest"], f"conflicting duplicate package payload path {item['path']}")
             expected_payload[item["path"]] = item["digest"]
         actual_payload = {item["path"]: item["digest"] for item in record["payload_entries"]}
         _fail(len(actual_payload) == len(record["payload_entries"]), f"duplicate payload entry for {backend}")
@@ -2520,7 +2661,7 @@ def _source_inventory(
             for match in re.finditer(r"(?m)^\s*(?:const\s+)?(?:char|gchar)\s*\*\s*([A-Za-z_]\w*)\s*=\s*(\"[^\"]+\")", text):
                 definitions[match.group(1)] = match.group(2)
             python_downloads = []
-            if relative_path.endswith((".c", ".cc", ".cpp", ".cxx")):
+            if relative_path.endswith((".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".hip", ".cu", ".cuh")):
                 load_sites = _clang_dynamic_loads(path, content, clang_path, clang_arguments)
             elif relative_path.endswith(".py"):
                 load_sites, python_downloads = _python_dynamic_inventory(path, text)
@@ -2708,6 +2849,12 @@ def _verify_detached_ledger(data: dict[str, Any]) -> None:
         declared_entries[str(path)] = {key: value for key, value in entry.items() if key != "path"}
     _fail(declared_entries == actual_entries, f"generated-file coverage mismatch: missing={sorted(set(actual_entries) - set(declared_entries))}, unexpected={sorted(set(declared_entries) - set(actual_entries))}")
     source_roots = [resolved_repository, *[Path(path).resolve() for path in acceptance.get("gitlink_roots", {}).values()]]
+    immutable_inputs = set()
+    for item in acceptance.get("immutable_inputs", []):
+        path = Path(item["path"])
+        _fail(path.is_absolute() and item.get("kind") in {"host-tool", "system-runtime", "source-runner", "parser-module"} and bool(item.get("reviewer")), "invalid immutable input declaration")
+        _fail(_file_digest(path) == item["digest"], f"immutable input identity mismatch for {path}")
+        immutable_inputs.add(str(path.resolve()))
 
     def check_references(value: Any) -> None:
         if isinstance(value, dict):
@@ -2716,8 +2863,8 @@ def _verify_detached_ledger(data: dict[str, Any]) -> None:
                     path = Path(item)
                     if path.resolve() in excluded:
                         continue
-                    if path.is_absolute() and path.is_file() and str(path).startswith("/tmp/") and not any(path.is_relative_to(root) for root in source_roots):
-                        _fail(str(path) in actual_entries, f"unmanifested generated evidence reference {path}")
+                    if path.is_absolute() and path.is_file() and not any(path.is_relative_to(root) for root in source_roots):
+                        _fail(str(path) in actual_entries or str(path.resolve()) in immutable_inputs, f"unmanifested generated evidence reference {path}")
                 check_references(item)
         elif isinstance(value, list):
             for item in value:
@@ -2797,17 +2944,42 @@ def _check_probe(acceptance: dict[str, Any], prefix: str, require_success: bool 
     return document["observations"]
 
 
+def _check_source4_topology(semantic: dict[str, Any]) -> None:
+    required = {
+        "source0": {"enable": 1, "type": 3, "num-sources": 4},
+        "streammux": {"batch-size": 4, "width": 1920, "height": 1080},
+        "primary-gie": {"enable": 1, "gie-unique-id": 1, "batch-size": 4, "process-mode": 1},
+        "secondary-gie0": {"enable": 1, "gie-unique-id": 4, "operate-on-gie-id": 1, "process-mode": 2},
+        "secondary-gie1": {"enable": 1, "gie-unique-id": 5, "operate-on-gie-id": 1, "process-mode": 2},
+        "tracker": {"enable": 1, "ll-config-file": "config_tracker_NvDCF_perf.yml"},
+        "tiled-display": {"enable": 1, "rows": 2, "columns": 2},
+        "sink0": {"enable": 1, "type": 2},
+    }
+    for group, properties in required.items():
+        for key, value in properties.items():
+            _fail(semantic.get(group, {}).get(key) == value, f"canonical source4 topology mismatch for {group}:{key}")
+
+
 def _check_source4_stage_evidence(run: dict[str, Any], canonical: dict[str, Any]) -> None:
     evidence = run.get("stage_evidence")
     _fail(evidence is not None, f"missing source4 stage evidence for {run['run_id']}")
     document = _json_evidence(evidence["path"], evidence["digest"], f"source4 stages for {run['run_id']}")
-    _fail(document.get("run_id") == run["run_id"], f"source4 stage run identity mismatch for {run['run_id']}")
-    _fail(set(document.get("sources", {})) == set(canonical["source_ids"]), f"source4 stage source coverage mismatch for {run['run_id']}")
-    _fail(all(record.get("decoded_frames", 0) > 0 for record in document["sources"].values()), f"source4 decode evidence missing for {run['run_id']}")
-    _fail(document.get("pgie", {}).get("detections", 0) > 0, f"source4 PGIE evidence missing for {run['run_id']}")
-    _fail(bool(document.get("tracker", {}).get("track_ids")), f"source4 tracker evidence missing for {run['run_id']}")
-    _fail(document.get("sgie0", {}).get("labels", 0) > 0 and document.get("sgie1", {}).get("labels", 0) > 0, f"source4 SGIE evidence missing for {run['run_id']}")
-    _fail(document.get("tiled", {}).get("frames", 0) > 0, f"source4 tiled-output evidence missing for {run['run_id']}")
+    _fail(document.get("run_id") == run["run_id"] and document.get("execution_id") == run["execution"]["execution_id"], f"source4 stage run identity mismatch for {run['run_id']}")
+    execution = _check_execution(run, run["execution"]["parent_execution_id"], acceptance_run_id=run["acceptance_run_id"], check_command=False)
+    output = Path(execution["invocation"]["stdout_path"]).read_bytes()
+    _fail(document.get("result_digest") == "sha256:" + hashlib.sha256(output).hexdigest(), f"source4 stage result digest mismatch for {run['run_id']}")
+    try:
+        stages = json.loads(output)
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise ParityError(f"invalid source4 stage stdout for {run['run_id']}") from error
+    _fail(document.get("stages") == stages, f"source4 stage stdout mismatch for {run['run_id']}")
+    _fail(execution["invocation"]["started_wall_ns"] <= Path(evidence["path"]).stat().st_mtime_ns <= execution["terminal"]["ended_wall_ns"], f"source4 stage creation outside producer interval for {run['run_id']}")
+    _fail(set(stages.get("sources", {})) == set(canonical["source_ids"]), f"source4 stage source coverage mismatch for {run['run_id']}")
+    _fail(all(record.get("decoded_frames", 0) > 0 for record in stages["sources"].values()), f"source4 decode evidence missing for {run['run_id']}")
+    _fail(stages.get("pgie", {}).get("detections", 0) > 0, f"source4 PGIE evidence missing for {run['run_id']}")
+    _fail(bool(stages.get("tracker", {}).get("track_ids")), f"source4 tracker evidence missing for {run['run_id']}")
+    _fail(stages.get("sgie0", {}).get("labels", 0) > 0 and stages.get("sgie1", {}).get("labels", 0) > 0, f"source4 SGIE evidence missing for {run['run_id']}")
+    _fail(stages.get("tiled", {}).get("frames", 0) > 0, f"source4 tiled-output evidence missing for {run['run_id']}")
 
 
 def _check_acceptance_production(data: dict[str, Any]) -> None:
@@ -2838,11 +3010,19 @@ def _check_acceptance_production(data: dict[str, Any]) -> None:
         method_id = method["id"]
         record = production_methods[method_id]
         _fail(record.get("record_digest") == _digest({key: value for key, value in record.items() if key != "record_digest"}), f"acceptance method digest mismatch for {method_id}")
-        for key in ("kind", "depends_on", "root", "outputs", "links"):
+        for key in ("kind", "depends_on", "root", "outputs", "links", "source_inputs"):
             _fail(record.get(key) == method.get(key), f"acceptance method identity mismatch for {method_id}:{key}")
         evidence = _check_execution({"execution": record["execution"]}, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False, path_mappings={"/workspace": str(repository)})
         invocation = evidence["invocation"]
         _fail(invocation["argv"] == method["argv"] and invocation["environment"] == method["environment"], f"acceptance method argv/environment mismatch for {method_id}")
+        backend = method_id.split("-", 2)[1]
+        _fail(backend in {"amd", "nvidia"}, f"acceptance method backend mismatch for {method_id}")
+        toolchain = next(item["toolchain"] for item in data["install_manifests"] if item["backend"] == backend)
+        compiler = toolchain["compiler_path"]
+        _fail(invocation["environment"].get("CC") == compiler, f"acceptance method compiler environment mismatch for {method_id}: actual={invocation['environment'].get('CC')} expected={compiler}")
+        _fail(_file_digest(Path(compiler)) == toolchain["compiler_digest"], f"acceptance compiler identity mismatch for {method_id}")
+        if method_id.startswith("compile-"):
+            _fail(compiler in invocation["command"], f"acceptance method did not use manifested compiler for {method_id}")
         _fail(invocation["cwd"] == method["cwd"], f"acceptance method cwd mismatch for {method_id}")
         _fail(invocation["record_digest"] == record["invocation_digest"] and evidence["terminal"]["record_digest"] == record["terminal_digest"], f"acceptance method envelope binding mismatch for {method_id}")
         for dependency in method.get("depends_on", []):
@@ -2948,7 +3128,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             for run in component["validation_runs"]:
                 _fail(all(test["outcome"] == "passed" for test in run["test_results"]), f"failed current evidence for {component['id']}")
         for behavior in component["behaviors"]:
-            _check_behavior(component, behavior, assets, baseline_backends, baseline_runs, current_runs, behavior_map[(component["id"], behavior["id"])], data["baseline_catalog"]["workload_policies"], data["numerical_samples"], data["distribution_evidence"], data["performance_samples"], data["memory_evidence"], data["stress_evidence"], data["rdma_evidence"])
+            _check_behavior(component, behavior, assets, baseline_backends, baseline_runs, current_runs, behavior_map[(component["id"], behavior["id"])], data["baseline_catalog"]["workload_policies"], data["numerical_samples"], data["distribution_evidence"], data["performance_samples"], data["memory_evidence"], data["stress_evidence"], data["rdma_evidence"], data["baseline_catalog"]["records"])
         if component["portability"] == "nvidia-only":
             negative_ids = set(component["applicability_evidence"]["negative_test_ids"])
             _fail(negative_ids and negative_ids.issubset(_passing_test_ids(component["validation_runs"], "amd", evidence_role="negative")), f"missing NVIDIA-only negative evidence for {component['id']}")
@@ -3008,9 +3188,11 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                     _fail(behavior["validation_status"] == "passed", f"unpassed behavior in {component['id']}")
         acceptance = data["acceptance_run"]
         _fail(acceptance["source_commit"] == data["evaluation_commit"], "stale acceptance run")
+        _fail("driver_confinement" in acceptance and "driver_image" in acceptance, "full parity requires an inspected confined driver")
         driver = _check_execution({**acceptance, "command": f"bash build/build.sh {' '.join(acceptance['driver_options'])}", "execution": acceptance["driver_execution"]}, acceptance_run_id=acceptance["id"])
         if "driver_confinement" in acceptance:
             confinement = acceptance["driver_confinement"]
+            _fail(driver["invocation"]["execution_backend"] == "oci", "acceptance driver is not confined by OCI")
             _fail(driver["invocation"]["container_argv"] == ["bash", "build/build.sh", *acceptance["driver_options"]], "acceptance driver container argv mismatch")
             _fail(driver["invocation"]["container_working_dir"] == "/workspace", "acceptance driver container working directory mismatch")
             _fail(driver["invocation"]["image_manifest_digest"] == acceptance["driver_image"]["image_manifest_digest"] and driver["invocation"]["image_config_digest"] == acceptance["driver_image"]["image_config_digest"], "acceptance driver tools image mismatch")
@@ -3063,13 +3245,20 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             execution_records.append({"execution": acceptance["driver_image"]["execution"]})
             execution_records.append({"execution": acceptance["driver_image"]["runtime_executions"]["save"]})
         execution_records.append({"execution": acceptance["runtime_inventory_execution"]})
+        execution_records.extend(
+            {"execution": check["execution"]}
+            for checks in (acceptance.get("runtime_plugin_checks", {}), acceptance.get("runtime_python_checks", {}))
+            for check in checks.values()
+        )
         for prefix in ("empty_root_proof", "network_probe", "package_manager_probe", "runtime_probe", "dependency_transition"):
             execution_records.extend(_json_evidence(acceptance[f"{prefix}_path"], acceptance[f"{prefix}_digest"], prefix)["executions"])
         execution_records.extend(_json_evidence(acceptance["failure_shims_path"], acceptance["failure_shims_digest"], "failure shims")["shims"])
         execution_records.extend(run for component in leaves for run in component["validation_runs"])
         execution_records.extend(test for component in leaves for run in component["validation_runs"] for test in run["test_results"])
         execution_records.extend({"execution": run["cleanup_execution"]} for run in confined_runs)
+        execution_records.extend({"execution": nested} for run in confined_runs for nested in _oci_nested_executions(run))
         execution_records.extend({"execution": run["oci_runtime"]["cleanup_execution"]} for component in leaves for run in component["validation_runs"] if "oci_runtime" in run)
+        execution_records.extend({"execution": nested} for component in leaves for run in component["validation_runs"] if "oci_runtime" in run for nested in _oci_nested_executions(run["oci_runtime"]))
         verification_records = []
         for document_path in data["asset_documents"].values():
             document = _json_evidence(document_path, _file_digest(Path(document_path)), "grant verification")
@@ -3136,11 +3325,31 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         allowlist = _json_evidence(acceptance["host_allowlist_path"], acceptance["host_allowlist_digest"], "host allowlist")
         for executable in allowlist["executables"]:
             _fail(Path(executable["path"]).is_absolute() and _file_digest(Path(executable["path"])) == executable["digest"], "host allowlist executable mismatch")
-        allowed_paths = {str(Path(executable["path"]).resolve()) for executable in allowlist["executables"]}
+        allowed_paths = {
+            alias
+            for executable in allowlist["executables"]
+            for alias in (str(Path(executable["path"])), str(Path(executable["path"]).resolve()))
+        }
+        for kind, checks in (("plugin", acceptance.get("runtime_plugin_checks", {})), ("python", acceptance.get("runtime_python_checks", {}))):
+            _fail(set(checks) == set(acceptance[f"runtime_{kind}_closure"]), f"runtime {kind} closure/check coverage mismatch")
+            for name, check in checks.items():
+                execution = _check_execution(
+                    {"execution": check["execution"]},
+                    acceptance["driver_execution"]["execution_id"],
+                    acceptance_run_id=acceptance["id"],
+                    check_command=False,
+                )
+                _check_allowed_executable(execution, allowed_paths)
+                output_path = Path(execution["invocation"]["stdout_path"])
+                _fail(_file_digest(output_path) == check["output_digest"], f"runtime {kind} output digest mismatch for {name}")
+                output = json.loads(output_path.read_text())
+                expected = {"loaded": check["target"]} if kind == "plugin" else {"module": name}
+                _fail(output == expected, f"runtime {kind} output mismatch for {name}")
         _check_allowed_executable(driver, allowed_paths)
         _check_allowed_executable(runtime_execution, allowed_paths)
         for confined_run in confined_runs:
             _check_container_cleanup(confined_run, acceptance["id"], allowed_paths)
+            _check_oci_runtime_evidence(confined_run, acceptance["id"], allowed_paths)
         for method in production_document["methods"]:
             execution = _check_execution({"execution": method["execution"]}, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False, path_mappings={"/workspace": str(Path(acceptance["repository_root"]).resolve())})
             _check_allowed_executable(execution, allowed_paths)
@@ -3249,6 +3458,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         _fail(canonical_pair["digest"] == canonical["semantic_configuration_digest"], "canonical source4 semantic digest mismatch")
         for group, keys in canonical["required_stage_contract"].items():
             _fail(all(key in canonical_pair["semantic"].get(group, {}) for key in keys), f"canonical source4 stage {group} is incomplete")
+        _check_source4_topology(canonical_pair["semantic"])
         amd_config_artifact = next((artifact for artifact in amd_manifest["artifacts"] if artifact["path"] == canonical["amd_config_artifact_path"]), None)
         _fail(amd_config_artifact is not None and amd_config_artifact["file_type"] == "config" and amd_config_artifact["digest"] == "sha256:" + hashlib.sha256(amd_config_bytes).hexdigest(), "canonical AMD packaged config mismatch")
         _fail(any(item["inventory_id"] == source4["id"] and item["component_id"] == canonical["component_id"] and item["behavior_id"] == canonical["behavior_id"] for item in data["baseline_items"]), "canonical source4 ownership mismatch")
@@ -3349,6 +3559,8 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                     _fail(declared["license"] and declared["reviewer"], f"unreviewed container context payload for {record['image_id']}:{path}")
                 package = packages[record["backend"]]
                 expected_payload = {item["path"]: item["digest"] for item in package["payload_entries"]}
+                if build.get("builder") == "docker":
+                    expected_payload["Dockerfile"] = build["definition_digest"]
                 base_payload = {item["path"]: item["digest"] for item in record["base_payload_entries"]}
                 _fail(not set(expected_payload).intersection(base_payload), f"package/base payload overlap for {record['image_id']}")
                 expected_payload.update(base_payload)
@@ -3372,6 +3584,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             _fail(not any(key.startswith("NVIDIA_") for key in invocation["container_environment"]), f"NVIDIA container tooling present for {record['image_id']}")
             runtime = run.get("oci_runtime")
             _fail(runtime is not None and runtime.get("confinement_verified") is True, f"container confinement not verified for {record['image_id']}")
+            _check_oci_runtime_evidence(runtime, acceptance["id"], allowed_paths)
             _fail(runtime.get("container_exit_code") == 0, f"container execution failed for {record['image_id']}")
             _fail(runtime.get("cleanup_execution") is not None, f"container cleanup evidence missing for {record['image_id']}")
             if record["backend"] == "amd":

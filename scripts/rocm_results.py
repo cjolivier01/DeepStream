@@ -299,7 +299,14 @@ def build_result_artifact(profile: str, collection: dict, backend: str) -> dict:
     return _envelope(document)
 
 
-def build_result_manifest(profile: str, collection: dict, backend: str, artifact_path: str) -> dict:
+def build_result_manifest(
+    profile: str,
+    collection: dict,
+    backend: str,
+    artifact_path: str,
+    producer_execution_id: str | None = None,
+    producer_result_digest: str | None = None,
+) -> dict:
     """Bind canonical collection bytes and the reconstructed result artifact by separate digests."""
     profile = _profile(profile)
     backend = _backend(backend)
@@ -316,6 +323,10 @@ def build_result_manifest(profile: str, collection: dict, backend: str, artifact
         "raw_result_digest": artifact["digest"],
         "raw_result_path": artifact_path,
     }
+    if producer_execution_id is not None:
+        document["producer_execution_id"] = producer_execution_id
+    if producer_result_digest is not None:
+        document["producer_result_digest"] = producer_result_digest
     return _envelope(document)
 
 
@@ -332,12 +343,14 @@ def validate_result_manifest(
     backend: str,
     manifest_bytes: bytes,
     artifact_bytes: bytes,
+    producer_execution_id: str | None = None,
+    producer_result_digest: str | None = None,
 ) -> None:
     """Validate the exact collection/artifact binding and derive datatype from the raw records."""
     validate_result_artifact(profile, collection, backend, artifact_bytes)
     manifest = _decode_canonical(manifest_bytes, "raw result manifest")
     artifact_path = _relative_path(_field(manifest, "raw_result_path", "manifest"), "manifest.raw_result_path")
-    expected = build_result_manifest(profile, collection, backend, artifact_path)
+    expected = build_result_manifest(profile, collection, backend, artifact_path, producer_execution_id, producer_result_digest)
     _fail(manifest.get("raw_collection_digest") == _digest(collection, "collection"), "manifest raw collection digest mismatch")
     _fail(manifest.get("raw_result_digest") == _sha256(artifact_bytes), "manifest raw result digest mismatch")
     _fail(manifest.get("output_binding_datatype") == expected["output_binding_datatype"], "manifest output binding datatype mismatch")

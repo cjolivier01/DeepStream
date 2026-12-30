@@ -54,6 +54,12 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
             if dependency["execution"]["exit_code"] != 0:
                 raise ValueError(f"acceptance prerequisite {dependency_id} did not complete successfully")
         root = Path(method["root"]).resolve()
+        source_inputs = method.get("source_inputs", {})
+        if not source_inputs:
+            raise ValueError(f"acceptance method {method_id} has no source input closure")
+        for source_path, expected_digest in source_inputs.items():
+            if _digest_file(Path(source_path)) != expected_digest:
+                raise ValueError(f"acceptance method {method_id} source input digest mismatch for {source_path}")
         before = _entries(root)
         for output_path in [*method.get("outputs", {}), *method.get("links", {})]:
             (root / output_path).parent.mkdir(parents=True, exist_ok=True)
@@ -107,6 +113,7 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
             "kind": method["kind"],
             "depends_on": method.get("depends_on", []),
             "root": str(root),
+            "source_inputs": source_inputs,
             "before_entries": before,
             "after_entries": after,
             "outputs": expected_files,

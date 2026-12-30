@@ -804,6 +804,7 @@ def _run_container(
     source_commit: str | None = None,
     source_tree_digest: str | None = None,
     inspect_timeout_seconds: float = 10.0,
+    on_complete: Any = None,
     require_success: bool = False,
 ) -> dict[str, Any]:
     """Run one confined container and retain host and in-container evidence separately."""
@@ -994,6 +995,7 @@ def _run_container(
         mounts=normalized_mounts,
         devices=devices,
         on_spawn=observe,
+        on_complete=on_complete,
         require_success=False,
     )
     if not observed.get("container_id"):
@@ -1172,7 +1174,7 @@ def run_container(**kwargs: Any) -> dict[str, Any]:
                 )
                 if result is not None:
                     result["cleanup_execution"] = cleanup
-                    _write_record(Path(result["record_path"]), result)
+                    result = _write_record(Path(result["record_path"]), result)
             except Exception:
                 if result is not None:
                     raise

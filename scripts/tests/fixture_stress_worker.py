@@ -30,13 +30,15 @@ def main():
         remaining = target - time.monotonic_ns()
         if remaining > 0:
             time.sleep(remaining / 1_000_000_000)
+        checkpoint_time = time.monotonic_ns()
         checkpoints.append({
             "elapsed_seconds": index * interval_seconds,
+            "monotonic_ns": checkpoint_time,
             "cycle": index,
             "restart": index,
             "source_progress": {source: index * 10 for source in sources},
             "quiesced": True,
-            "quiescence_seconds": 1,
+            "quiescence_seconds": 0.001,
             "host_bytes": 1,
             "device_bytes": 1,
             "live_pools": 1,
@@ -50,6 +52,7 @@ def main():
             cycles.append({
                 "cycle": index,
                 "elapsed_seconds": index * interval_seconds,
+                "monotonic_ns": checkpoint_time,
                 "source_progress": cycle_progress,
                 "cumulative_progress": cumulative,
                 "fresh": True,
@@ -57,9 +60,10 @@ def main():
             restarts.append({
                 "restart": index,
                 "elapsed_seconds": index * interval_seconds,
+                "monotonic_ns": checkpoint_time,
                 "source_progress": cycle_progress,
                 "cumulative_progress": cumulative,
-                "quiescence_seconds": 1,
+                "quiescence_seconds": 0.001,
             })
             for source in sources:
                 content = f"cycle={index};source={source};frame=10\n".encode()
@@ -72,7 +76,7 @@ def main():
                     "offset": offset,
                     "length": len(content),
                     "digest": "sha256:" + hashlib.sha256(content).hexdigest(),
-                    "monotonic_ns": time.monotonic_ns(),
+                    "monotonic_ns": checkpoint_time,
                 })
             output_path.write_bytes(output)
     ended = time.monotonic_ns()
@@ -85,7 +89,7 @@ def main():
         "gpu_errors": [],
         "sanitizer_findings": [],
         "leak_findings": [],
-        "run": stress,
+        "run": {**stress, "checkpoints": checkpoints, "cycle_records": cycles, "restart_records": restarts},
         "execution_id": spec["execution_id"],
         "run_id": spec["run_id"],
         "acceptance_run_id": spec["acceptance_run_id"],
@@ -93,6 +97,15 @@ def main():
         "ended_monotonic_ns": ended,
     }
     (output_directory / "stress.json").write_bytes(json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode())
+    stages = {
+        "sources": {f"source{index}": {"decoded_frames": 10} for index in range(4)},
+        "pgie": {"detections": 4},
+        "tracker": {"track_ids": ["track0", "track1"]},
+        "sgie0": {"labels": 2},
+        "sgie1": {"labels": 2},
+        "tiled": {"frames": 10},
+    }
+    print(json.dumps(stages, sort_keys=True, separators=(",", ":")))
 
 
 if __name__ == "__main__":

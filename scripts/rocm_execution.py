@@ -102,6 +102,7 @@ def execute(
     container_working_dir: str | None = None,
     container_user: str | None = None,
     on_spawn: Callable[[subprocess.Popen], None] | None = None,
+    on_complete: Callable[[subprocess.Popen], None] | None = None,
 ) -> dict[str, Any]:
     arguments = [str(argument) for argument in argv]
     if not arguments or not execution_id or not acceptance_run_id:
@@ -196,6 +197,13 @@ def execute(
                 except Exception as error:
                     observer_error = f"{type(error).__name__}: {error}"
             returncode = process.wait()
+            if on_complete is not None:
+                try:
+                    on_complete(process)
+                except Exception as error:
+                    observer_error = f"{type(error).__name__}: {error}"
+                    if returncode == 0:
+                        returncode = 1
         except Exception as error:
             spawn_error = f"{type(error).__name__}: {error}"
             returncode = None
@@ -357,7 +365,8 @@ def validate_execution_record(
     if record["exit_code"] != terminal["exit_code"] or terminal["spawn_error"] is not None or terminal["spawned"] is not True:
         raise ValueError(f"execution terminal status mismatch for {execution_id}")
     if require_success and terminal["exit_code"] != 0:
-        raise ValueError(f"unsuccessful execution for {execution_id}")
+        detail = f": {terminal['observer_error']}" if terminal.get("observer_error") else ""
+        raise ValueError(f"unsuccessful execution for {execution_id}{detail}")
     if terminal["exit_code"] < 0 and terminal["signal"] != -terminal["exit_code"]:
         raise ValueError(f"execution signal mismatch for {execution_id}")
     if terminal["exit_code"] >= 0 and terminal["signal"] is not None:

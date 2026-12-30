@@ -1964,7 +1964,9 @@ counted through a stub.
   `FROM` flags, ARG defaults, and stages. Each produced-image record binds its
   canonical context archive and reviewed payload licenses, resolved base, OCI
   index/manifest/config descriptors, every layer and uncompressed diff ID,
-  final rootfs/whiteouts/links, and native ELF closure. Bind each hardlink to
+  final rootfs/whiteouts/links, and native ELF closure. Every final regular file
+  or hardlink requires reviewed package or base provenance, including non-ELF
+  payloads. Bind each hardlink to
   the target content at its operation position, rejecting targets absent at that
   point and never rebinding to a later replacement. Execution carries the
   selected manifest/config digests and package digest, and its argv and
@@ -1992,7 +1994,9 @@ counted through a stub.
   Validate packages on a fresh host with no NVIDIA artifact bundle, installation
   tree, or `LicenseAgreement.pdf` dependency. Mark the existing EULA-bearing
   `deepstream_libraries` wheel `blocked-external` in PR0A pending written
-  AMD-use/redistribution clearance. Docker contexts use a ledger-cleared file
+  AMD-use/redistribution clearance. Grant signatures verify against an exact
+  issuer/fingerprint pair in the independent baseline catalog, never a trust
+  anchor nominated only by the populated ledger. Docker contexts use a ledger-cleared file
   allowlist with revision, digest, license, and redistribution status; external
   DSOs are source-built or separately cleared, the entrypoint is AMD-specific,
   and unclassified/NVIDIA-license payloads fail image-content tests.
@@ -2169,7 +2173,9 @@ GPU_VENDOR=amd ROCM_PATH=/path/to/rocm DS_ROOT=/path/to/amd-root \
 
 The canonical source4 workload uses the exact installed root configuration and
 include bytes: one `source0` declaration with `num-sources=4`, PGIE, two SGIE
-branches, tracker, and tiled output. Root GIE properties override duplicate
+branches, tracker, and tiled output. Require enabled `source0` type 3 with four
+sources, four-wide 1920x1080 muxing, GIE IDs 1/4/5, the pinned tracker config,
+2x2 tiled output, and enabled type-2 `sink0`. Root GIE properties override duplicate
 included properties; conflicting includes fail. Engine and tracker libraries are
 execution-only physical bindings, while semantic comparison covers the remaining
 graph and every stage's structured output/metadata. Removing a source,
@@ -2211,8 +2217,13 @@ runtime closure covers ELF, GStreamer plugin, and Python imports with
 The populated ledger and generated-file manifest are detached and compared by
 content, avoiding commit self-reference. Full parity independently inspects
 install trees, real DEB/tar outputs and metadata, wheels and native members,
-and complete OCI layouts/config/layers/rootfs/execution identities. A
-component-local compile or a hand-written ledger cannot satisfy full parity.
+and complete OCI layouts/config/layers/rootfs/execution identities. Full parity
+requires an inspected OCI-confined driver. Digest-check OCI run and daemon
+inspection records and derive actual network, mount, capability, privilege, and
+AMD device state from them. A component-local compile or hand-written ledger
+cannot satisfy full parity. Generated absolute file references require manifest
+coverage unless they are digest-verified entries in the typed immutable-input
+registry.
 
 `--stage-only` is a new PR1 mode that installs only beneath `DS_ROOT` and the
 package staging directory. In the acceptance configuration it is probe-only for
@@ -2331,7 +2342,9 @@ Then run the complete ledger, including:
   as well as every later checkpoint. A raw execution document supplies terminal
   status, GPU/sanitizer/leak reports, cycle/restart/checkpoint records, and
   resource observations. Per-cycle/source output chunks in a content-addressed
-  binary stream prove unique fresh output after every re-add; leak/tracer
+  binary stream prove unique fresh output after every re-add. Each checkpoint has
+  one measured monotonic timestamp shared by its cycle, restart, and output
+  records, and quiescence must fit within the measured restart interval. Leak/tracer
   reports, missing dumps, insufficient samples, early exit, incomplete cycles,
   sanitizer failures, and GPU errors fail aggregation. Bind worker start/end and
   ordered per-output-chunk monotonic timestamps inside the runner invocation and
