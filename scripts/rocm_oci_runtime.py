@@ -1174,6 +1174,21 @@ def run_container(**kwargs: Any) -> dict[str, Any]:
                 )
                 if result is not None:
                     result["cleanup_execution"] = cleanup
+                    absence, _, _, _ = _invoke(
+                        [kwargs.get("docker", "docker"), "container", "inspect", container_id],
+                        cwd=Path(kwargs["cwd"]).resolve(strict=True) if kwargs.get("cwd") is not None else evidence_root,
+                        evidence_root=evidence_root,
+                        execution_id=_unique_execution_id(execution_id, "container-absent"),
+                        acceptance_run_id=kwargs["acceptance_run_id"],
+                        parent_execution_id=cleanup["execution_id"],
+                        environment=_docker_environment(kwargs.get("environment")),
+                        source_commit=kwargs.get("source_commit"),
+                        source_tree_digest=kwargs.get("source_tree_digest"),
+                        require_success=False,
+                    )
+                    if absence["exit_code"] == 0:
+                        raise RuntimeError(f"container {container_id} remains present after cleanup")
+                    result["absence_execution"] = absence
                     result = _write_record(Path(result["record_path"]), result)
             except Exception:
                 if result is not None:

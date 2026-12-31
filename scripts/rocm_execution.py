@@ -126,6 +126,7 @@ def execute(
     executable_path = resolve_executable(arguments[0], cwd, environment)
     executable_digest = file_digest(executable_path)
     resolved_container_command, container_argv = _container_command(container_command)
+    evidence_root = Path(evidence_root).resolve(strict=False)
     evidence_root.mkdir(parents=True, exist_ok=True)
     file_identity = hashlib.sha256(execution_id.encode()).hexdigest()[:24]
     stdout_path = evidence_root / f"{file_identity}.stdout"
@@ -266,6 +267,9 @@ def validate_execution_record(
     path_mappings: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     execution_id = record["execution_id"]
+    for key in ("invocation_path", "terminal_path"):
+        if not Path(record[key]).is_absolute():
+            raise ValueError(f"relative execution {key} for {execution_id}")
     if not isinstance(acceptance_run_id, str) or not acceptance_run_id:
         raise ValueError("expected acceptance_run_id must be a nonempty string")
     if expected_execution_id is not None and execution_id != expected_execution_id:
@@ -317,6 +321,9 @@ def validate_execution_record(
             raise ValueError(f"physical {label} acceptance identity mismatch for {execution_id}")
         if envelope["parent_execution_id"] != record["parent_execution_id"] or envelope["parent_execution_id"] != parent_execution_id:
             raise ValueError(f"physical {label} parent mismatch for {execution_id}")
+    for key in ("cwd", "stdout_path", "stderr_path"):
+        if not Path(invocation[key]).is_absolute():
+            raise ValueError(f"relative execution {key} for {execution_id}")
     if invocation["execution_backend"] not in {"host", "oci"}:
         raise ValueError(f"invalid execution backend for {execution_id}")
     if invocation["execution_backend"] == "oci" and (not invocation["image_manifest_digest"] or not invocation["image_config_digest"]):
@@ -332,6 +339,9 @@ def validate_execution_record(
     if "/" in executable:
         executable = str(mapped_path(executable))
     resolved = resolve_executable(executable, mapped_path(invocation["cwd"]), invocation["environment"])
+    captured = mapped_path(invocation["executable_path"])
+    if resolved != captured and not resolved.samefile(captured):
+        raise ValueError(f"resolved executable path mismatch for {execution_id}: {resolved} != {captured}")
     if file_digest(resolved) != invocation["executable_digest"]:
         raise ValueError(f"resolved executable identity mismatch for {execution_id}")
     if not Path(invocation["executable_path"]).is_absolute():

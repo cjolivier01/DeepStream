@@ -65,7 +65,9 @@ AMD_FORBIDDEN_LIBRARIES = (
     "libnvinfer", "libnvonnxparser", "libnvparsers", "libnvvpi", "libnvml",
     "libnvidia-", "libglx_nvidia", "libegl_nvidia", "libgles_nvidia", "libnvcuvid",
     "libtorch_cuda", "libcuvid", "libnvjpeg", "libnvencode",
-    "libnvdec", "libnvrtc", "opt/nvidia", "/nvidia/",
+    "libnvdec", "libnvrtc", "libcurand", "libcusparse", "libcusolver", "libcublaslt",
+    "libcupti", "libcufile", "libnvjitlink", "libnvJitLink", "libcudadevrt",
+    "libcudacxx", "libnvToolsExt", "opt/nvidia", "/nvidia/",
 )
 
 
@@ -345,8 +347,9 @@ def _profiler_consumers(profiler: dict[str, Any], label: str) -> list[dict[str, 
     for observation in profiler["observations"]:
         key = (observation["process_id"], observation["device_id"])
         groups.setdefault(key, []).append(observation)
-    activities = {(activity["process_id"], activity["device_id"]) for activity in profiler["activities"]}
-    _fail(len(activities) == len(profiler["activities"]) and activities == set(groups), f"profiler process/device coverage mismatch for {label}")
+    activities = {(activity["process_id"], activity["device_id"], activity["kind"]) for activity in profiler["activities"]}
+    _fail(len(activities) == len(profiler["activities"]), f"duplicate profiler activity for {label}")
+    _fail({(process_id, device_id) for process_id, device_id, _ in activities} == set(groups), f"profiler process/device coverage mismatch for {label}")
     consumers = []
     for (process_id, device_id), observations in sorted(groups.items()):
         observations.sort(key=lambda observation: observation["timestamp_ns"])
@@ -398,6 +401,18 @@ def _check_raw_latency_interval(
     _fail({sample["source_id"] for sample in samples} == source_ids, f"raw latency source mismatch for {label}")
 
 
+def _execution_input_path(binding: dict[str, Any], configured_value: str) -> str:
+    if configured_value.startswith("file://"):
+        configured_path = configured_value.removeprefix("file://")
+    elif configured_value.startswith("file:/"):
+        configured_path = configured_value.removeprefix("file:")
+    else:
+        configured_path = configured_value
+    if configured_path.startswith("/"):
+        return posixpath.normpath(configured_path).lstrip("/")
+    return posixpath.normpath(posixpath.join(posixpath.dirname(binding["source"]), configured_path))
+
+
 def _check_configuration(record: dict[str, Any], mappings: list[dict[str, Any]], label: str) -> None:
     files = {}
     raw_identities = {}
@@ -425,11 +440,7 @@ def _check_configuration(record: dict[str, Any], mappings: list[dict[str, Any]],
                 continue
             evidence = record["backend_input_evidence"].get(key)
             _fail(evidence is not None and evidence["configuration_value"] == configured_value, f"execution input configuration mismatch for {label}:{key}")
-            configured_path = configured_value.removeprefix("file://")
-            if configured_path.startswith("/"):
-                resolved_path = posixpath.normpath(configured_path).lstrip("/")
-            else:
-                resolved_path = posixpath.normpath(posixpath.join(posixpath.dirname(binding["source"]), configured_path))
+            resolved_path = _execution_input_path(binding, configured_value)
             _fail(resolved_path not in {"", ".", ".."} and not resolved_path.startswith("../"), f"execution input escapes the evidence root for {label}:{key}")
             evidence_root = (Path(record["evidence_root"]) / record["run_id"] / "inputs").resolve()
             physical_path = Path(evidence["path"]).resolve()
@@ -560,12 +571,29 @@ def _check_container_cleanup(run: dict[str, Any], acceptance_run_id: str, allowe
         acceptance_run_id=acceptance_run_id,
         check_command=False,
     )
+    launch = _check_execution(run, run["execution"]["parent_execution_id"], require_success=False, acceptance_run_id=acceptance_run_id, check_command=False)
+    container_id = run.get("container_id")
+    _fail(isinstance(container_id, str) and bool(container_id), f"missing cleanup container identity for {run['execution']['execution_id']}")
+    _fail(execution["invocation"]["argv"][0] == launch["invocation"]["argv"][0], f"cleanup runtime identity mismatch for {container_id}")
+    _fail(execution["invocation"]["argv"][1:] == ["rm", "--force", container_id], f"cleanup argv mismatch for {container_id}")
+    absence = run.get("absence_execution")
+    _fail(absence is not None, f"missing post-cleanup absence evidence for {container_id}")
+    absent_evidence = _check_execution(
+        {"execution": absence},
+        cleanup["execution_id"],
+        require_success=False,
+        acceptance_run_id=acceptance_run_id,
+        check_command=False,
+    )
+    _fail(absent_evidence["terminal"]["exit_code"] != 0, f"container remains after cleanup for {container_id}")
+    _fail(absent_evidence["invocation"]["argv"][1:] == ["container", "inspect", container_id], f"post-cleanup inspect argv mismatch for {container_id}")
     _check_allowed_executable(execution, allowed_paths)
+    _check_allowed_executable(absent_evidence, allowed_paths)
 
 
 def _oci_nested_executions(runtime: dict[str, Any]) -> list[dict[str, Any]]:
     records = [*runtime.get("runtime_executions", {}).values()]
-    for key in ("image_load_execution", "native_oci_load_execution", "image_inspect_execution", "container_inspect_execution"):
+    for key in ("image_load_execution", "native_oci_load_execution", "image_inspect_execution", "container_inspect_execution", "absence_execution"):
         record = runtime.get(key)
         if isinstance(record, dict):
             records.append(record)
@@ -583,19 +611,51 @@ def _check_oci_runtime_evidence(runtime: dict[str, Any], acceptance_run_id: str,
     _fail(inspection_record.get("execution_id") == runtime["execution"]["execution_id"] and inspection_record.get("acceptance_run_id") == acceptance_run_id, "OCI inspection execution identity mismatch")
     _fail(inspection_record.get("container_id") == runtime.get("container_id"), "OCI inspection container identity mismatch")
     inspection = inspection_record["inspection"]
+    inspect_execution = runtime.get("container_inspect_execution")
+    _fail(isinstance(inspect_execution, dict), "missing OCI inspect execution")
+    inspect_evidence = _check_execution(
+        {"execution": inspect_execution},
+        runtime["execution"]["execution_id"],
+        acceptance_run_id=acceptance_run_id,
+        check_command=False,
+    )
+    inspected_output = json.loads(Path(inspect_evidence["terminal"]["stdout_path"]).read_text())
+    _fail(inspected_output == [inspection], "OCI inspect stdout/content mismatch")
+    container_id = runtime.get("container_id")
+    _fail(isinstance(container_id, str) and bool(container_id), "missing OCI container identity")
+    _fail(inspect_evidence["invocation"]["argv"][1:] == ["container", "inspect", container_id], "OCI inspect argv mismatch")
     host = inspection.get("HostConfig") or {}
     _fail(host.get("NetworkMode") == "none" and host.get("ReadonlyRootfs") is True, "OCI network/rootfs confinement mismatch")
+    _fail(host.get("Privileged") is False and not host.get("CapAdd"), "OCI unexpected privilege/capability")
     _fail("ALL" in (host.get("CapDrop") or []), "OCI capability confinement mismatch")
-    _fail(any(str(option).startswith("no-new-privileges") for option in host.get("SecurityOpt") or []), "OCI privilege confinement mismatch")
+    _fail("no-new-privileges" in (host.get("SecurityOpt") or []), "OCI privilege confinement mismatch")
     _fail(runtime.get("actual_mounts") == (inspection.get("Mounts") or []), "OCI mount evidence mismatch")
+    requested_mounts = {mount["target"]: mount for mount in runtime.get("requested_mounts", [])}
+    for mount in inspection.get("Mounts") or []:
+        requested = requested_mounts.get(mount.get("Destination"))
+        _fail(requested is not None and requested["source"] == mount.get("Source") and requested["read_only"] != mount.get("RW"), "OCI inspected mount mismatch")
+    _fail(len(requested_mounts) == len(inspection.get("Mounts") or []), "OCI unexpected mount entries")
     actual_devices = host.get("Devices") or []
     _fail(runtime.get("actual_devices") == actual_devices, "OCI device evidence mismatch")
-    device_paths = {device.get("PathOnHost") for device in actual_devices if isinstance(device, dict)}
-    _fail({"/dev/kfd", "/dev/dri"}.issubset(device_paths), "inspected AMD device exposure missing")
+    requested_devices = {device["source"]: device["target"] for device in runtime.get("devices", [])}
+    inspected_devices = {device.get("PathOnHost"): device.get("PathInContainer") for device in actual_devices if isinstance(device, dict)}
+    _fail(inspected_devices == requested_devices, "OCI device target mismatch")
+    _fail({"/dev/kfd", "/dev/dri"}.issubset(set(inspected_devices)), "inspected AMD device exposure missing")
+    inspected_config = inspection.get("Config") or {}
+    actual_environment = {}
+    for item in inspected_config.get("Env") or []:
+        key, value = item.split("=", 1)
+        actual_environment[key] = value
+    _fail(actual_environment == runtime.get("container_environment"), "OCI environment mismatch")
+    _fail(not any(key in actual_environment for key in ("LD_PRELOAD", "LD_AUDIT")), "OCI inherited loader hook")
+    _fail((inspected_config.get("WorkingDir") or "/") == runtime.get("container_working_dir") and (inspected_config.get("User") or "") == runtime.get("container_user"), "OCI working directory/user mismatch")
+    inspected_command = [inspection.get("Path"), *(inspection.get("Args") or [])]
+    _fail(inspected_command == runtime.get("container_argv"), "OCI command mismatch")
     for nested in _oci_nested_executions(runtime):
         execution = _check_execution(
             {"execution": nested},
             nested["parent_execution_id"],
+            require_success=nested.get("execution_id") != runtime.get("absence_execution", {}).get("execution_id"),
             acceptance_run_id=acceptance_run_id,
             check_command=False,
         )
@@ -632,6 +692,11 @@ def _check_test_results(component: dict[str, Any], run: dict[str, Any], evaluati
         execution = _check_execution(test, run["execution"]["execution_id"], test["outcome"] == "passed" and test["evidence_role"] != "negative", run["acceptance_run_id"])
         if test["evidence_role"] == "negative" or test["outcome"] == "failed":
             _fail(execution["terminal"]["exit_code"] != 0, f"expected child rejection/failure missing for {test['test_id']}")
+        if test["evidence_role"] == "negative":
+            rejection = test["rejection"]
+            _fail(rejection["configuration_digest"] == run["configuration_digest"], f"negative rejection configuration mismatch for {test['test_id']}")
+            output = Path(execution["invocation"]["stdout_path"]).read_text()
+            _fail(rejection["diagnostic"] in output, f"negative rejection diagnostic mismatch for {test['test_id']}")
         _fail(_file_digest(Path(execution["invocation"]["stdout_path"])) == run["result_digests"][test["test_id"]], f"raw test result digest mismatch for {test['test_id']}")
 
 
@@ -759,7 +824,7 @@ def _requires_relaxation(policy: dict[str, float], actual: dict[str, float]) -> 
     return "min_value" in policy and actual["min_value"] < policy["min_value"]
 
 
-def _check_raw_result_binding(record: dict[str, Any], behavior_id: str, profile: str, collection: dict[str, Any], backend: str) -> dict[str, Any]:
+def _check_raw_result_binding(record: dict[str, Any], behavior_id: str, profile: str, collection: dict[str, Any], backend: str, test_id: str | None = None) -> dict[str, Any]:
     binding = record.get("raw_result_manifests", {}).get(behavior_id)
     _fail(binding is not None, f"missing {backend} raw result manifest for {behavior_id}")
     evidence_root = Path(record["evidence_root"]).resolve()
@@ -777,7 +842,7 @@ def _check_raw_result_binding(record: dict[str, Any], behavior_id: str, profile:
             producer = record
             expected_result_digest = record["output_digest"]
         else:
-            producer = next(test for test in record["test_results"] if behavior_id in test["behavior_ids"])
+            producer = next(test for test in record["test_results"] if behavior_id in test["behavior_ids"] and (test_id is None or test["test_id"] == test_id))
             expected_result_digest = record["result_digests"][producer["test_id"]]
         validate_result_manifest(profile, collection, backend, manifest_bytes, artifact_bytes, producer["execution"]["execution_id"], expected_result_digest)
         execution = _check_execution(
@@ -916,7 +981,7 @@ def _check_numerical(component: dict[str, Any], behavior: dict[str, Any], catalo
         sample = numerical_samples.get(measured["raw_digest"])
         _fail(sample is not None and _digest(sample) == measured["raw_digest"], f"unresolved {profile} evidence for {behavior['id']}")
         reference_manifest = _check_raw_result_binding(reference, behavior["id"], profile, sample, "reference")
-        amd_manifest = _check_raw_result_binding(run, behavior["id"], profile, sample, "amd")
+        amd_manifest = _check_raw_result_binding(run, behavior["id"], profile, sample, "amd", measured["test_id"])
         _fail(sample["reference_result_digest"] == oracle["reference_raw_result_digest"] == reference_manifest["raw_result_digest"], f"{profile} reference artifact binding mismatch for {behavior['id']}")
         _fail(sample["amd_result_digest"] == measured["raw_result_digest"] == amd_manifest["raw_result_digest"], f"{profile} AMD artifact binding mismatch for {behavior['id']}")
         _fail(oracle["binding_datatype"] == reference_manifest["output_binding_datatype"] == amd_manifest["output_binding_datatype"], f"{profile} physical output datatype mismatch for {behavior['id']}")
@@ -977,6 +1042,10 @@ def _check_performance(component: dict[str, Any], behavior: dict[str, Any], run:
     _fail(perf["profiler_protocol_digest"] == _digest({key: profiler[key] for key in ("tool", "version", "protocol")}), f"profiler protocol mismatch for {behavior_id}")
     profiler_consumers = _profiler_consumers(profiler, behavior_id)
     policy = _workload_policy(policies, component["id"], behavior_id)["performance"]
+    execution = _check_execution(run, run["execution"]["parent_execution_id"], acceptance_run_id=run["acceptance_run_id"], check_command=False)
+    _fail(profiler.get("protocol", {}).get("clock") == perf["clock_id"], f"profiler clock mismatch for {behavior_id}")
+    for observation in profiler["observations"]:
+        _fail(execution["invocation"]["started_monotonic_ns"] <= observation["timestamp_ns"] <= execution["terminal"]["ended_monotonic_ns"], f"profiler observation outside producer interval for {behavior_id}")
     _fail(perf["minimum_latency_samples"] == policy["minimum_latency_samples"], f"performance sample policy mismatch for {behavior_id}")
     _fail(perf["budget"] == policy["budget"], f"performance budget policy mismatch for {behavior_id}")
     baseline = perf["baseline"]
@@ -998,6 +1067,9 @@ def _check_performance(component: dict[str, Any], behavior: dict[str, Any], run:
     _check_raw_latency_interval(baseline_samples, baseline_perf, set(baseline_perf["source_ids"]), f"{behavior_id}:baseline", reference_execution, baseline_path)
     baseline_profiler = _resolve_raw_document(memory_evidence, baseline_perf["profiler_digest"], reference["evidence_root"], behavior_id)
     _fail(baseline_perf["profiler_protocol_digest"] == _digest({key: baseline_profiler[key] for key in ("tool", "version", "protocol")}), f"baseline profiler protocol mismatch for {behavior_id}")
+    _fail(baseline_profiler.get("protocol", {}).get("clock") == baseline_perf["clock_id"], f"baseline profiler clock mismatch for {behavior_id}")
+    for observation in baseline_profiler["observations"]:
+        _fail(reference_execution["invocation"]["started_monotonic_ns"] <= observation["timestamp_ns"] <= reference_execution["terminal"]["ended_monotonic_ns"], f"baseline profiler observation outside producer interval for {behavior_id}")
     baseline_profiler_path = Path(reference["evidence_root"]) / baseline_profiler["evidence_path"]
     _fail(reference_execution["invocation"]["started_wall_ns"] <= baseline_profiler_path.stat().st_mtime_ns <= reference_execution["terminal"]["ended_wall_ns"], f"baseline profiler creation outside producer interval for {behavior_id}")
     _fail(baseline_perf["throughput"] == baseline["throughput"], f"baseline throughput identity mismatch for {behavior_id}")
@@ -1079,7 +1151,10 @@ def _check_stress(component: dict[str, Any], behavior: dict[str, Any], run: dict
         if index:
             previous = checkpoints[index - 1]
             _fail(point["elapsed_seconds"] > previous["elapsed_seconds"] and point["cycle"] > previous["cycle"], f"checkpoint ordering for {behavior_id}")
-            _fail(point["elapsed_seconds"] - previous["elapsed_seconds"] <= policy["max_progress_interval_seconds"], f"stalled stress interval for {behavior_id}")
+            declared_interval = point["elapsed_seconds"] - previous["elapsed_seconds"]
+            monotonic_interval = (point["monotonic_ns"] - previous["monotonic_ns"]) / 1_000_000_000
+            _fail(math.isclose(monotonic_interval, declared_interval, rel_tol=0, abs_tol=max(0.001, declared_interval * 0.5)), f"checkpoint monotonic interval mismatch for {behavior_id}")
+            _fail(declared_interval <= policy["max_progress_interval_seconds"], f"stalled stress interval for {behavior_id}")
             _fail(all(point["source_progress"][source] > previous["source_progress"][source] for source in sources), f"stalled source checkpoint for {behavior_id}")
             for metric in RESOURCE_METRICS:
                 if index > policy["growth_warmup_restarts"]:
@@ -1202,6 +1277,12 @@ def _check_rdma_evidence(run: dict[str, Any], test: dict[str, Any], registry: di
         _fail(isinstance(transfer.get("session_id"), str) and bool(transfer["session_id"]), f"RDMA session identity missing for {test_id}:{direction}")
         payload = transfer.get("payload")
         _fail(isinstance(payload, str) and transfer.get("payload_digest") == "sha256:" + hashlib.sha256(payload.encode()).hexdigest(), f"RDMA payload integrity mismatch for {test_id}:{direction}")
+        _fail(transfer.get("bytes") == len(payload.encode()), f"RDMA payload byte-count mismatch for {test_id}:{direction}")
+        close_sequence = transfer.get("close_sequence")
+        _fail(isinstance(close_sequence, list) and close_sequence == sorted(set(close_sequence)) and bool(close_sequence), f"RDMA close ordering mismatch for {test_id}:{direction}")
+        _fail(close_sequence[0] > max(transfer["data_acknowledged"]), f"RDMA close preceded data acknowledgement for {test_id}:{direction}")
+        close_results = transfer.get("close_results", {})
+        _fail(close_results.get("hipIpcCloseMemHandle") == 0 and close_results.get("mapped_close") == 0 and close_results.get("pool_reuse_authorized") is True, f"RDMA close/reuse settlement missing for {test_id}:{direction}")
         _fail(transfer.get("bytes", 0) > 0 and isinstance(transfer.get("transfer_id"), str) and transfer["transfer_id"], f"invalid RDMA transfer identity for {test_id}:{direction}")
         for field in ("submitted", "completed", "data_acknowledged"):
             sequence = transfer.get(field)
@@ -1650,10 +1731,22 @@ def _check_toolchain(manifest: dict[str, Any], environment: dict[str, Any]) -> N
     _fail(runtime_root == Path(expected_root).resolve(), f"toolchain runtime root mismatch for {manifest['backend']}")
     compiler = Path(toolchain["compiler_path"]).resolve()
     _fail(compiler.is_relative_to(runtime_root) and _file_digest(compiler) == toolchain["compiler_digest"], f"toolchain compiler identity mismatch for {manifest['backend']}")
+    _fail(os.access(compiler, os.X_OK), f"toolchain compiler is not executable for {manifest['backend']}")
+    version_execution = _check_execution(
+        {"execution": toolchain["version_execution"]},
+        toolchain["version_execution"]["parent_execution_id"],
+        acceptance_run_id=toolchain["version_execution"]["acceptance_run_id"],
+        check_command=False,
+    )
+    version_output = Path(version_execution["invocation"]["stdout_path"]).read_text()
+    _fail(bool(version_output.strip()) and version_output == toolchain["version_output"], f"toolchain version output mismatch for {manifest['backend']}")
     for collection in ("runtime_headers", "runtime_libraries"):
         for name, evidence in toolchain[collection].items():
             path = Path(evidence["path"]).resolve()
             _fail(path.is_relative_to(runtime_root) and _file_digest(path) == evidence["digest"], f"toolchain {collection} identity mismatch for {manifest['backend']}:{name}")
+            if collection == "runtime_headers":
+                expected_macro = f"DEEPSTREAM_{manifest['backend'].upper()}_TOOLCHAIN 1"
+                _fail(expected_macro in path.read_text(), f"toolchain header API mismatch for {manifest['backend']}:{name}")
 
 
 def _check_replacement_physical_evidence(replacement: dict[str, Any], acceptance: dict[str, Any]) -> None:
@@ -2306,10 +2399,11 @@ def _clang_public_declarations(path: str, content: bytes, clang_path: str, clang
         nested_parents = parents
         if kind in {"NamespaceDecl", "CXXRecordDecl", "RecordDecl", "ClassTemplateDecl"} and name:
             nested_parents = [*parents, name]
-        nested_function = in_function or kind in {"FunctionDecl", "CXXMethodDecl", "ConstructorDecl", "DestructorDecl"}
+        nested_function = in_function or kind in {"FunctionDecl", "CXXMethodDecl", "CXXConstructorDecl", "CXXDestructorDecl", "CXXConversionDecl", "ConstructorDecl", "DestructorDecl"}
         offset = location(node)
         public_kinds = {
-            "FunctionDecl", "CXXMethodDecl", "VarDecl", "TypedefDecl", "TypeAliasDecl",
+            "FunctionDecl", "CXXMethodDecl", "CXXConstructorDecl", "CXXDestructorDecl", "CXXConversionDecl", "ConstructorDecl", "DestructorDecl",
+            "VarDecl", "TypedefDecl", "TypeAliasDecl",
             "EnumDecl", "EnumConstantDecl", "CXXRecordDecl", "RecordDecl", "FieldDecl",
             "ClassTemplateDecl", "FunctionTemplateDecl", "TypeAliasTemplateDecl", "UsingDecl",
         }
@@ -2633,7 +2727,7 @@ def _source_inventory(
             if relative_path.endswith((".h", ".hpp")):
                 records.append({"id": f"api/{path}", "category": "api", "origin": f"api:{path}", "digest": digest})
                 for declaration in _clang_public_declarations(path, content, clang_path, clang_arguments):
-                    symbol = declaration["name"]
+                    symbol = re.sub(r"[^A-Za-z0-9._/-]+", "-", declaration["name"])
                     records.append({
                         "id": f"symbol/{path}/{declaration['offset']}/{declaration['kind']}/{symbol}",
                         "category": "symbol",
@@ -2856,19 +2950,20 @@ def _verify_detached_ledger(data: dict[str, Any]) -> None:
         _fail(_file_digest(path) == item["digest"], f"immutable input identity mismatch for {path}")
         immutable_inputs.add(str(path.resolve()))
 
-    def check_references(value: Any) -> None:
+    def check_references(value: Any, parent_key: str | None = None) -> None:
         if isinstance(value, dict):
             for key, item in value.items():
-                if isinstance(item, str) and (key == "path" or key.endswith("_path")):
+                registry_path = parent_key in {"trusted_keys", "asset_documents", "grant_bodies", "grant_signatures"}
+                if isinstance(item, str) and (key == "path" or key.endswith("_path") or registry_path):
                     path = Path(item)
                     if path.resolve() in excluded:
                         continue
                     if path.is_absolute() and path.is_file() and not any(path.is_relative_to(root) for root in source_roots):
                         _fail(str(path) in actual_entries or str(path.resolve()) in immutable_inputs, f"unmanifested generated evidence reference {path}")
-                check_references(item)
+                check_references(item, key)
         elif isinstance(value, list):
             for item in value:
-                check_references(item)
+                check_references(item, parent_key)
 
     check_references(data)
 
@@ -2974,12 +3069,23 @@ def _check_source4_stage_evidence(run: dict[str, Any], canonical: dict[str, Any]
         raise ParityError(f"invalid source4 stage stdout for {run['run_id']}") from error
     _fail(document.get("stages") == stages, f"source4 stage stdout mismatch for {run['run_id']}")
     _fail(execution["invocation"]["started_wall_ns"] <= Path(evidence["path"]).stat().st_mtime_ns <= execution["terminal"]["ended_wall_ns"], f"source4 stage creation outside producer interval for {run['run_id']}")
-    _fail(set(stages.get("sources", {})) == set(canonical["source_ids"]), f"source4 stage source coverage mismatch for {run['run_id']}")
-    _fail(all(record.get("decoded_frames", 0) > 0 for record in stages["sources"].values()), f"source4 decode evidence missing for {run['run_id']}")
-    _fail(stages.get("pgie", {}).get("detections", 0) > 0, f"source4 PGIE evidence missing for {run['run_id']}")
-    _fail(bool(stages.get("tracker", {}).get("track_ids")), f"source4 tracker evidence missing for {run['run_id']}")
-    _fail(stages.get("sgie0", {}).get("labels", 0) > 0 and stages.get("sgie1", {}).get("labels", 0) > 0, f"source4 SGIE evidence missing for {run['run_id']}")
-    _fail(stages.get("tiled", {}).get("frames", 0) > 0, f"source4 tiled-output evidence missing for {run['run_id']}")
+    sources = stages.get("sources", {})
+    _fail(set(sources) == set(canonical["source_ids"]), f"source4 stage source coverage mismatch for {run['run_id']}")
+    for source_id, source in sources.items():
+        frame_ids = source.get("frame_ids", [])
+        _fail(source.get("decoded_frames", 0) > 0 and len(frame_ids) == source["decoded_frames"] and len(set(frame_ids)) == len(frame_ids), f"source4 frame coverage mismatch for {run['run_id']}:{source_id}")
+    objects = stages.get("pgie", {}).get("objects", [])
+    object_ids = {obj.get("object_id") for obj in objects}
+    _fail(len(objects) == len(object_ids) == len(sources) and {obj.get("source_id") for obj in objects} == set(sources), f"source4 PGIE object/source mismatch for {run['run_id']}")
+    _fail(stages["pgie"].get("detections") == len(objects), f"source4 PGIE detection count mismatch for {run['run_id']}")
+    _fail(set(stages.get("tracker", {}).get("track_ids", [])) == object_ids, f"source4 tracker/object mismatch for {run['run_id']}")
+    for group in ("sgie0", "sgie1"):
+        classifications = stages.get(group, {}).get("classifications", [])
+        _fail(stages[group].get("labels") == len(classifications) and {item.get("parent_object_id") for item in classifications} == object_ids, f"source4 classification parent mismatch for {run['run_id']}:{group}")
+    composition = stages.get("tiled", {}).get("composition", [])
+    _fail(bool(composition) and stages["tiled"].get("frames") == len(composition), f"source4 tiled-output evidence missing for {run['run_id']}")
+    for frame in composition:
+        _fail(set(frame.get("source_ids", [])) == set(sources) and set(frame.get("object_ids", [])) == object_ids, f"source4 tiled composition mismatch for {run['run_id']}")
 
 
 def _check_acceptance_production(data: dict[str, Any]) -> None:
@@ -3010,7 +3116,7 @@ def _check_acceptance_production(data: dict[str, Any]) -> None:
         method_id = method["id"]
         record = production_methods[method_id]
         _fail(record.get("record_digest") == _digest({key: value for key, value in record.items() if key != "record_digest"}), f"acceptance method digest mismatch for {method_id}")
-        for key in ("kind", "depends_on", "root", "outputs", "links", "source_inputs"):
+        for key in ("kind", "depends_on", "root", "environment", "outputs", "links", "source_inputs"):
             _fail(record.get(key) == method.get(key), f"acceptance method identity mismatch for {method_id}:{key}")
         evidence = _check_execution({"execution": record["execution"]}, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False, path_mappings={"/workspace": str(repository)})
         invocation = evidence["invocation"]
@@ -3039,12 +3145,20 @@ def _check_acceptance_production(data: dict[str, Any]) -> None:
     for record in data["build_records"]:
         method_ids = record.get("production_method_ids", [])
         _fail(bool(method_ids) and all(method_id in production_methods and production_methods[method_id]["kind"] == "build" for method_id in method_ids), f"build production method mismatch for {record['backend']}")
+        for method_id in method_ids:
+            method = production_methods[method_id]
+            _fail(method_id.split("-", 2)[1] == record["backend"] and method["root"] == record["root"] and method["environment"].get("GPU_VENDOR") == record["backend"], f"build backend/root/environment mismatch for {record['backend']}:{method_id}")
+        _fail(record["execution"]["execution_id"] in method_ids and production_methods[record["execution"]["execution_id"]]["execution"] == record["execution"], f"build execution/production binding mismatch for {record['backend']}")
         outputs = {path: digest for method_id in method_ids for path, digest in production_methods[method_id]["outputs"].items()}
         _fail(outputs == record["artifact_digests"], f"build production output mismatch for {record['backend']}")
     for record in data["package_records"]:
         method_ids = record.get("production_method_ids", [])
         _fail(len(method_ids) == 1 and production_methods[method_ids[0]]["kind"] == "package", f"package production method mismatch for {record['backend']}")
-        outputs = production_methods[method_ids[0]]["outputs"]
+        method = production_methods[method_ids[0]]
+        expected_root = acceptance["backend_environments"][record["backend"]]["package_staging_root"]
+        _fail(method_ids[0].split("-", 2)[1] == record["backend"] and method["root"] == expected_root and method["environment"].get("GPU_VENDOR") == record["backend"], f"package backend/root/environment mismatch for {record['backend']}")
+        _fail(method["execution"] == record["execution"], f"package execution/production binding mismatch for {record['backend']}")
+        outputs = method["outputs"]
         _fail(outputs == {Path(output["archive_path"]).name: output["archive_digest"] for output in record["outputs"]}, f"package production output mismatch for {record['backend']}")
     driver = _check_execution({"execution": acceptance["driver_execution"]}, acceptance_run_id=acceptance["id"], check_command=False)
     for method_id, evidence in envelopes.items():
@@ -3225,6 +3339,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         if "runtime_probe_result" in acceptance:
             confined_runs.append(acceptance["runtime_probe_result"])
         execution_records = [*data["baseline_runs"]]
+        execution_records.extend({"execution": manifest["toolchain"]["version_execution"]} for manifest in data["install_manifests"])
         production_input = _json_evidence(acceptance["production_manifest_path"], acceptance["production_manifest_digest"], "acceptance production methods")
         production_output_path = Path(production_input["production_path"])
         production_document = _json_evidence(production_output_path, _file_digest(production_output_path), "acceptance production executions")
@@ -3239,11 +3354,10 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         )
         for container in data["container_records"]:
             execution_records.append({"execution": container["build_execution"]["execution"]})
-            if "save" in container["build_execution"]["runtime_executions"]:
-                execution_records.append({"execution": container["build_execution"]["runtime_executions"]["save"]})
+            execution_records.extend({"execution": record} for record in container["build_execution"]["runtime_executions"].values())
         if "driver_image" in acceptance:
             execution_records.append({"execution": acceptance["driver_image"]["execution"]})
-            execution_records.append({"execution": acceptance["driver_image"]["runtime_executions"]["save"]})
+            execution_records.extend({"execution": record} for record in acceptance["driver_image"]["runtime_executions"].values())
         execution_records.append({"execution": acceptance["runtime_inventory_execution"]})
         execution_records.extend(
             {"execution": check["execution"]}
@@ -3255,6 +3369,12 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         execution_records.extend(_json_evidence(acceptance["failure_shims_path"], acceptance["failure_shims_digest"], "failure shims")["shims"])
         execution_records.extend(run for component in leaves for run in component["validation_runs"])
         execution_records.extend(test for component in leaves for run in component["validation_runs"] for test in run["test_results"])
+        execution_records.extend(
+            {"execution": endpoint_execution}
+            for component in leaves for run in component["validation_runs"] for test in run["test_results"]
+            for endpoint_execution in test.get("endpoint_executions", {}).values()
+            if endpoint_execution["execution_id"] != test["execution"]["execution_id"]
+        )
         execution_records.extend({"execution": run["cleanup_execution"]} for run in confined_runs)
         execution_records.extend({"execution": nested} for run in confined_runs for nested in _oci_nested_executions(run))
         execution_records.extend({"execution": run["oci_runtime"]["cleanup_execution"]} for component in leaves for run in component["validation_runs"] if "oci_runtime" in run)
@@ -3330,6 +3450,17 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             for executable in allowlist["executables"]
             for alias in (str(Path(executable["path"])), str(Path(executable["path"]).resolve()))
         }
+        install_manifest = next(item for item in data["install_manifests"] if item["backend"] == "amd")
+        expected_plugins = set()
+        expected_python = set()
+        for artifact in install_manifest["artifacts"]:
+            if artifact["file_type"] == "elf" and artifact["path"].endswith(".so"):
+                expected_plugins.add(artifact["path"])
+            if artifact["file_type"] == "wheel":
+                expected_python.add(re.sub(r"[-_.]+", "_", artifact["wheel_name"]))
+                expected_plugins.update(f"{artifact['path']}:{member['path']}" for member in artifact.get("native_members", []))
+        _fail(set(acceptance.get("runtime_plugin_checks", {})) == expected_plugins, "runtime plugin manifest coverage mismatch")
+        _fail(set(acceptance.get("runtime_python_checks", {})) == expected_python, "runtime Python manifest coverage mismatch")
         for kind, checks in (("plugin", acceptance.get("runtime_plugin_checks", {})), ("python", acceptance.get("runtime_python_checks", {}))):
             _fail(set(checks) == set(acceptance[f"runtime_{kind}_closure"]), f"runtime {kind} closure/check coverage mismatch")
             for name, check in checks.items():
@@ -3356,12 +3487,13 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         for container in data["container_records"]:
             build = container["build_execution"]
             _check_allowed_executable(_check_execution({"execution": build["execution"]}, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False), allowed_paths)
-            if "save" in build["runtime_executions"]:
-                _check_allowed_executable(_check_execution({"execution": build["runtime_executions"]["save"]}, build["execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False), allowed_paths)
+            for nested in build["runtime_executions"].values():
+                _check_allowed_executable(_check_execution({"execution": nested}, nested["parent_execution_id"], acceptance_run_id=acceptance["id"], check_command=False), allowed_paths)
         if "driver_image" in acceptance:
             image_build = acceptance["driver_image"]
             _check_allowed_executable(_check_execution({"execution": image_build["execution"]}, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False), allowed_paths)
-            _check_allowed_executable(_check_execution({"execution": image_build["runtime_executions"]["save"]}, image_build["execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False), allowed_paths)
+            for nested in image_build["runtime_executions"].values():
+                _check_allowed_executable(_check_execution({"execution": nested}, nested["parent_execution_id"], acceptance_run_id=acceptance["id"], check_command=False), allowed_paths)
         for record in data["baseline_runs"]:
             _check_allowed_executable(_check_execution(record, acceptance_run_id="baseline-registry"), allowed_paths)
         for record in verification_records:
@@ -3386,6 +3518,9 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                     _check_container_cleanup(run["oci_runtime"], run["acceptance_run_id"], allowed_paths)
                 for test in run["test_results"]:
                     _check_allowed_executable(_check_execution(test, run["execution"]["execution_id"], test["outcome"] == "passed" and test["evidence_role"] != "negative", run["acceptance_run_id"]), allowed_paths)
+                    for endpoint_execution in test.get("endpoint_executions", {}).values():
+                        evidence = _check_execution({"execution": endpoint_execution}, run["execution"]["execution_id"], acceptance_run_id=run["acceptance_run_id"], check_command=False)
+                        _check_allowed_executable(evidence, allowed_paths)
         shims = _json_evidence(acceptance["failure_shims_path"], acceptance["failure_shims_digest"], "failure shims")["shims"]
         shim_managers = set()
         for shim in shims:
@@ -3557,6 +3692,15 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                         actual_digest = _digest({"type": "directory", "path": path}) if actual["type"] == "directory" else actual.get("digest")
                         _fail(declared["digest"] == actual_digest, f"container context file mismatch for {record['image_id']}:{path}")
                     _fail(declared["license"] and declared["reviewer"], f"unreviewed container context payload for {record['image_id']}:{path}")
+                build_context = {entry["path"]: entry for entry in build["context_entries"]}
+                _fail(set(build_context) == set(declared_context), f"container build/archive context coverage mismatch for {record['image_id']}")
+                for path, declared in declared_context.items():
+                    actual = build_context[path]
+                    _fail(declared["type"] == actual["type"], f"container build/archive context type mismatch for {record['image_id']}:{path}")
+                    if declared["type"] in {"symlink", "hardlink"}:
+                        _fail(declared.get("target") == actual.get("target"), f"container build/archive context target mismatch for {record['image_id']}:{path}")
+                    elif declared["type"] == "file":
+                        _fail(declared["digest"] == actual.get("digest"), f"container build/archive context digest mismatch for {record['image_id']}:{path}")
                 package = packages[record["backend"]]
                 expected_payload = {item["path"]: item["digest"] for item in package["payload_entries"]}
                 if build.get("builder") == "docker":

@@ -25,14 +25,17 @@ def main():
     output_records = []
     output = bytearray()
     interval_seconds = stress["duration_seconds"] / 100
+    previous_checkpoint_time = started
     for index in range(101):
-        target = started + round(index * interval_seconds * 1_000_000_000)
+        target = max(started + round(index * interval_seconds * 1_000_000_000), previous_checkpoint_time + 2_000_000)
         remaining = target - time.monotonic_ns()
         if remaining > 0:
             time.sleep(remaining / 1_000_000_000)
         checkpoint_time = time.monotonic_ns()
+        previous_checkpoint_time = checkpoint_time
+        elapsed_seconds = 0 if index == 0 else (checkpoint_time - started) / 1_000_000_000
         checkpoints.append({
-            "elapsed_seconds": index * interval_seconds,
+            "elapsed_seconds": elapsed_seconds,
             "monotonic_ns": checkpoint_time,
             "cycle": index,
             "restart": index,
@@ -51,7 +54,7 @@ def main():
             cumulative = {source: index * 10 for source in sources}
             cycles.append({
                 "cycle": index,
-                "elapsed_seconds": index * interval_seconds,
+                "elapsed_seconds": elapsed_seconds,
                 "monotonic_ns": checkpoint_time,
                 "source_progress": cycle_progress,
                 "cumulative_progress": cumulative,
@@ -59,7 +62,7 @@ def main():
             })
             restarts.append({
                 "restart": index,
-                "elapsed_seconds": index * interval_seconds,
+                "elapsed_seconds": elapsed_seconds,
                 "monotonic_ns": checkpoint_time,
                 "source_progress": cycle_progress,
                 "cumulative_progress": cumulative,
@@ -89,7 +92,7 @@ def main():
         "gpu_errors": [],
         "sanitizer_findings": [],
         "leak_findings": [],
-        "run": {**stress, "checkpoints": checkpoints, "cycle_records": cycles, "restart_records": restarts},
+        "run": {**stress, "duration_seconds": checkpoints[-1]["elapsed_seconds"], "checkpoints": checkpoints, "cycle_records": cycles, "restart_records": restarts},
         "execution_id": spec["execution_id"],
         "run_id": spec["run_id"],
         "acceptance_run_id": spec["acceptance_run_id"],
@@ -97,13 +100,21 @@ def main():
         "ended_monotonic_ns": ended,
     }
     (output_directory / "stress.json").write_bytes(json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode())
+    object_ids = [f"object-{index}" for index in range(4)]
+    source_ids = [f"source{index}" for index in range(4)]
     stages = {
-        "sources": {f"source{index}": {"decoded_frames": 10} for index in range(4)},
-        "pgie": {"detections": 4},
-        "tracker": {"track_ids": ["track0", "track1"]},
-        "sgie0": {"labels": 2},
-        "sgie1": {"labels": 2},
-        "tiled": {"frames": 10},
+        "sources": {source_id: {"decoded_frames": 10, "frame_ids": list(range(10))} for source_id in source_ids},
+        "pgie": {
+            "detections": 4,
+            "objects": [
+                {"source_id": source_id, "frame_id": 0, "object_id": object_id}
+                for source_id, object_id in zip(source_ids, object_ids)
+            ],
+        },
+        "tracker": {"track_ids": object_ids},
+        "sgie0": {"labels": 4, "classifications": [{"parent_object_id": object_id, "label": f"label-{index}"} for index, object_id in enumerate(object_ids)]},
+        "sgie1": {"labels": 4, "classifications": [{"parent_object_id": object_id, "label": f"label-{index}"} for index, object_id in enumerate(object_ids)]},
+        "tiled": {"frames": 1, "composition": [{"frame_id": 0, "source_ids": source_ids, "object_ids": object_ids}]},
     }
     print(json.dumps(stages, sort_keys=True, separators=(",", ":")))
 

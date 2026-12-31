@@ -354,6 +354,10 @@ def validate_result_manifest(
     _fail(manifest.get("raw_collection_digest") == _digest(collection, "collection"), "manifest raw collection digest mismatch")
     _fail(manifest.get("raw_result_digest") == _sha256(artifact_bytes), "manifest raw result digest mismatch")
     _fail(manifest.get("output_binding_datatype") == expected["output_binding_datatype"], "manifest output binding datatype mismatch")
+    if producer_execution_id is not None:
+        _fail(manifest.get("producer_execution_id") == producer_execution_id, "producer execution identity mismatch")
+    if producer_result_digest is not None:
+        _fail(manifest.get("producer_result_digest") == producer_result_digest, "producer result digest mismatch")
     _fail(manifest_bytes == expected["canonical_bytes"], "raw result manifest does not match the reconstructed manifest byte-for-byte")
 
 

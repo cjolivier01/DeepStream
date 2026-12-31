@@ -113,6 +113,7 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
             "kind": method["kind"],
             "depends_on": method.get("depends_on", []),
             "root": str(root),
+            "environment": method["environment"],
             "source_inputs": source_inputs,
             "before_entries": before,
             "after_entries": after,

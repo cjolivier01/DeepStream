@@ -1205,6 +1205,8 @@
             "runtime_root": { "type": "string", "minLength": 1 },
             "compiler_path": { "type": "string", "minLength": 1 },
             "compiler_digest": { "$ref": "#/$defs/digest" },
+            "version_execution": { "$ref": "#/$defs/execution_record" },
+            "version_output": { "type": "string", "minLength": 1 },
             "runtime_headers": {
               "type": "object", "minProperties": 1,
               "additionalProperties": {
@@ -1621,6 +1623,8 @@
             "runtime_root": { "type": "string", "minLength": 1 },
             "compiler_path": { "type": "string", "minLength": 1 },
             "compiler_digest": { "$ref": "#/$defs/digest" },
+            "version_execution": { "$ref": "#/$defs/execution_record" },
+            "version_output": { "type": "string", "minLength": 1 },
             "runtime_headers": {
               "type": "object", "minProperties": 1,
               "additionalProperties": {
