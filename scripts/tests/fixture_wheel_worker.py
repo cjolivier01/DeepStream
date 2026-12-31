@@ -25,7 +25,7 @@ def native_payload(work: Path, backend: str, third_party: bool) -> bytes:
             "third_party_entry:\nxor %eax, %eax\nret\n"
         )
         subprocess.run(
-            [os.environ.get("CC", "cc"), "-shared", "-nostdlib", "-Wl,-soname,libext.so", "-x", "assembler", str(source), "-o", str(output)],
+            [os.environ.get("CC", "cc"), "-shared", "-nostdlib", "-Wl,--build-id=none", "-Wl,-soname,libext.so", "-x", "assembler", str(source), "-o", str(output)],
             check=True,
         )
     else:
@@ -45,10 +45,10 @@ def native_payload(work: Path, backend: str, third_party: bool) -> bytes:
             f".size ds_gpu_backend_{backend}, .-ds_gpu_backend_{backend}\n"
         )
         subprocess.run(
-            [os.environ.get("CC", "cc"), "-shared", "-nostdlib", "-Wl,-soname,libprobe.so", "-x", "assembler", str(source), "-o", str(output)],
+            [os.environ.get("CC", "cc"), "-shared", "-nostdlib", "-Wl,--build-id=none", "-Wl,-soname,libprobe.so", "-x", "assembler", str(source), "-o", str(output)],
             check=True,
         )
-        subprocess.run([os.environ.get("STRIP", "strip"), "--strip-unneeded", str(output)], check=True)
+        subprocess.run([os.environ.get("STRIP", "strip"), "--strip-all", str(output)], check=True)
     return output.read_bytes()
 
 

@@ -119,7 +119,9 @@ hashed license member at that commit. Each dependency has its own
 object in its parent and carries independent checkout, license, and LFS
 evidence. Recursive bare-mirror validation inventories every LFS pointer and
 requires a sealed physical object whose SHA-256 and size match, with exact
-cache coverage and no unused objects. Shared references must resolve to the
+cache coverage and no unused objects. Source inventory uses that sealed object
+payload for bare nested mirrors instead of reading a nonexistent worktree file;
+missing or tampered payloads fail. Shared references must resolve to the
 same identity, and every root/nested mirror and its LFS object map is bound into
 the sealed offline cache. Computed downloads,
 non-archive media, macro/variable dynamic loads, and computed factory names are
@@ -177,12 +179,17 @@ Physical ELF inspection identifies files by magic bytes and derives backend
 notes, exported symbols, `DT_NEEDED`, RPATH/RUNPATH, SONAMEs, and flattened
 `(consumer, via, needed, resolved)` closure from actual bytes and dependency
 objects. Dynamic-load edges additionally require a runner-executed scanner and
-exact raw output; their resolved objects join the same reachability closure.
-First-party DeepStream DSOs require the matching backend note and
-symbol; third-party ELFs have an explicit disposition. Final OCI dependency
-resolution uses ELF64/x86-64 providers, SONAME-compatible link chains, loader
-RPATH/RUNPATH precedence, image environment and cache entries, and interpreter,
-audit, and filter edges, all confined to the image root. Applicable ancestor
+exact raw output; their resolved objects join the same reachability closure and
+carry caller lineage for inherited RPATH even when reached only by `dlopen`.
+First-party DeepStream DSOs require the matching backend note and symbol.
+Standalone third-party ELFs use reviewed identity and independent source-lock
+provenance without DeepStream notes or symbols. Every resolved physical provider
+must match its consumer's ELF class and machine and must be ELF64/x86-64.
+Final OCI dependency resolution uses ELF64/x86-64 providers, SONAME-compatible
+link chains, loader RPATH/RUNPATH precedence, image environment and cache
+entries, and interpreter, audit, and filter edges, all confined to the image
+root. Every native member is traversed, including disconnected cycles, with
+lineage-aware memoization and active-cycle protection. Applicable ancestor
 `DT_RPATH` entries propagate through transitive dependencies with each
 ancestor's own `$ORIGIN`; `DT_RUNPATH` remains local to its object's direct
 dependencies. Conflicting provider selections across inheritance paths fail.
@@ -2320,7 +2327,11 @@ record binds every method envelope, output, and dependency to its build/package
 ledger record, while generator files must be tracked in `evaluation_commit`.
 Validation independently derives exact before/after symlink maps, preserves
 preexisting unrelated links, and requires every declared link to be newly
-created with the declared target. A no-op driver with pre-materialized artifacts or an unchanged preexisting declared symlink fails. The confined driver uses
+created with the declared target. Complete entries are compared for every
+preexisting path: type, digest/target, mode, UID, and GID must be preserved and
+directories cannot be removed, except for the current method's declared output
+paths. Chmod and empty-directory removal therefore fail independently of the
+producer's matching checks. A no-op driver with pre-materialized artifacts or an unchanged preexisting declared symlink fails. The confined driver uses
 a separately built tools image containing its Python/compiler toolchain, with
 repository paths mapped explicitly between container and host for validation.
 
@@ -2355,8 +2366,11 @@ converted loads require exact `docker load --input` executions. Exact
 manifest/rootfs identity, and launch record. `archive_inspection` binds
 `oci_layout_path`, detached inspection path/digest, manifest/config/layer/diff
 IDs, and embedded inspection; the physical layout is reinspected and compared
-with both records, then subjected to the same native dependency and preload
-closure as registered image builds. Logical loader paths resolve multi-level
+with both records. Pure OCI and hybrid inputs are independently normalized,
+inspected again under the recorded image/manifest constraints, compared for
+complete config/layer/rootfs identity, and subjected to the same native
+dependency and preload closure before Docker metadata is accepted. Repeated
+validation and archive substitution cannot bypass that comparison. Logical loader paths resolve multi-level
 rootfs symlinks to regular content, with dangling, cyclic, or non-regular
 preload/cache targets rejected; an image with no `/etc` entry simply has no
 cache or preload. Every validation run carrying `oci_runtime` receives the full
@@ -2364,6 +2378,9 @@ OCI archive, native closure, daemon inspection, confinement, and cleanup checks,
 not only registered container-image runs. Daemon `Image` and `Id` must equal
 the selected config digest and inspected container ID, the launch image argument
 must be that config digest, and the cidfile must contain the same container ID.
+Launch invocation, outer runtime, and daemon inspection must agree exactly on
+command and command string, environment, working directory, user, requested
+mounts, and requested devices for ordinary and driver/confinement runs.
 Digest-check OCI run and daemon inspection records and derive actual network,
 mount, capability, privilege, and AMD device state from them. A component-local compile or hand-written ledger cannot
 satisfy full parity. Generated absolute file references require manifest
@@ -2386,7 +2403,10 @@ unified offline cache, and build tools join the executable allowlist and global
 execution identity checks. Every manifest compiler version probe uses exactly
 `[compiler_path, --version]`, the current acceptance-run and driver execution
 identities, and the captured physical compiler executable, which must be in the
-host allowlist. Propagate the sysroot through CMake, pkg-config,
+host allowlist. Production compile methods invoke the manifested compiler
+directly as argv[0], with matching captured executable path and digest; a
+compiler path mentioned only in a wrapper command string is insufficient.
+Propagate the sysroot through CMake, pkg-config,
 compiler paths,
 Python, Triton, and protoc with an explicit host allowlist and apt/pip/sudo
 failure shims. Run acceptance in a mount namespace or container exposing only
@@ -2410,7 +2430,14 @@ urllib aliases without treating arbitrary mapping `.get()` calls as downloads.
 Reaching-definition analysis invalidates imports, deletions, repeated-loop
 bindings, and comprehension assignment expressions, and merges loop-else paths
 conservatively; comprehension-local targets do not leak. Ambiguous revisions
-always require their callsite's typed resolver entry. A runner-executed HTTPS
+always require their callsite's typed resolver entry. URL download and mutable
+content semantics are derived from each regex match's own source position, so
+documentation-first/download-second non-archive and mutable URLs cannot bypass
+offline evidence. Git clone instructions are parsed with their destination,
+branch/tag, `cd`/`git -C`, and checkout sequence. Default HEAD and conflicting
+checkouts fail; every selected revision must equal the locked commit, with tags
+resolved only through the callsite's typed revision mapping and bound into the
+inventory identity. A runner-executed HTTPS
 client captures every raw API array page, response status,
 URL, digest, and `Link` header, follows cursor links without repeats, and
 requires a terminal page. Normal file `oid` values are recomputed as Git blob
@@ -2530,9 +2557,11 @@ Then run the complete ledger, including:
   For every stress-required behavior, a `stress_sessions` record pairs matching
   AMD and NVIDIA workload digests. Its canonical physical orchestration document
   binds both raw worker digests and execution IDs, exact barrier participants,
-  and coordinator wall-clock ready/start/end intervals. The common barrier must
-  precede both starts and the intervals must have strictly positive overlap.
-  Worker monotonic timestamps remain scoped to each worker's own execution;
+  and coordinator wall-clock ready/start/end intervals. Each worker's session
+  start/end must equal its validated invocation/terminal wall timestamps, so a
+  forged overlapping document cannot disguise serialized envelopes. The common
+  barrier must precede both starts and the intervals must have strictly positive
+  overlap. Worker monotonic timestamps remain scoped to each worker's own execution;
   monotonic values are never compared across distinct physical hosts. The
   intentional two-second/100-cycle workload is unchanged, and serialized workers
   fail even when each worker passes its own duration checks.

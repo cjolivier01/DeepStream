@@ -1322,6 +1322,23 @@ def _oci_nested_executions(runtime: dict[str, Any]) -> list[dict[str, Any]]:
     return records
 
 
+def _check_oci_launch_state(runtime: dict[str, Any], invocation: dict[str, Any], inspection: dict[str, Any]) -> None:
+    inspected_config = inspection.get("Config") or {}
+    inspected_command = [inspection.get("Path"), *(inspection.get("Args") or [])]
+    expected_command = runtime.get("container_argv")
+    _fail(invocation.get("container_argv") == expected_command == inspected_command, "OCI launch/outer/daemon command mismatch")
+    _fail(invocation.get("container_command") == runtime.get("container_command") == shlex.join(inspected_command), "OCI launch/outer/daemon command string mismatch")
+    environment = {}
+    for item in inspected_config.get("Env") or []:
+        key, value = item.split("=", 1)
+        environment[key] = value
+    _fail(invocation.get("container_environment") == runtime.get("container_environment") == environment, "OCI launch/outer/daemon environment mismatch")
+    _fail(invocation.get("container_working_dir") == runtime.get("container_working_dir") == (inspected_config.get("WorkingDir") or "/"), "OCI launch/outer/daemon working directory mismatch")
+    _fail(invocation.get("container_user") == runtime.get("container_user") == (inspected_config.get("User") or ""), "OCI launch/outer/daemon user mismatch")
+    _fail(invocation.get("mounts") == runtime.get("requested_mounts"), "OCI launch/outer requested mount mismatch")
+    _fail(invocation.get("devices") == runtime.get("devices"), "OCI launch/outer requested device mismatch")
+
+
 def _check_oci_runtime_evidence(runtime: dict[str, Any], acceptance_run_id: str, allowed_paths: set[str]) -> None:
     record = _json_evidence(runtime["record_path"], _file_digest(Path(runtime["record_path"])), "OCI runtime record")
     _fail(record.get("record_digest") == _digest({key: value for key, value in record.items() if key != "record_digest"}), "OCI runtime record digest mismatch")
@@ -1400,6 +1417,7 @@ def _check_oci_runtime_evidence(runtime: dict[str, Any], acceptance_run_id: str,
     _fail(not any(key in actual_environment for key in ("LD_PRELOAD", "LD_AUDIT")), "OCI inherited loader hook")
     _fail((inspected_config.get("WorkingDir") or "/") == runtime.get("container_working_dir") and (inspected_config.get("User") or "") == runtime.get("container_user"), "OCI working directory/user mismatch")
     _fail(inspected_command == runtime.get("container_argv"), "OCI command mismatch")
+    _check_oci_launch_state(runtime, launch["invocation"], inspection)
     expected_failures = {
         (runtime.get("absence_execution") or {}).get("execution_id"),
         (runtime.get("native_oci_load_execution") or {}).get("execution_id"),
@@ -1419,7 +1437,8 @@ def _check_oci_runtime_evidence(runtime: dict[str, Any], acceptance_run_id: str,
     _check_native_oci_load_evidence(runtime, acceptance_run_id, allowed_paths)
 
 
-def _check_oci_archive_evidence(runtime: dict[str, Any]) -> None:
+def _check_oci_archive_evidence(runtime: dict[str, Any], mounts=None) -> None:
+    native_mounts = runtime.get("requested_mounts", []) if mounts is None else mounts
     archive = runtime.get("archive_inspection")
     if runtime.get("image_archive") is None:
         _fail(archive is None, "unexpected OCI archive inspection without an input archive")
@@ -1449,6 +1468,17 @@ def _check_oci_archive_evidence(runtime: dict[str, Any]) -> None:
     with tempfile.TemporaryDirectory(prefix="rocm-archive-revalidation-") as temporary:
         normalized = Path(temporary) / "layout"
         docker = _prepare_oci_archive_layout(Path(archive_identity["path"]), runtime["image_reference"], normalized)
+        try:
+            normalized_inspection = inspect_oci_layout(
+                normalized,
+                expected_image_id=inspection["image_id"],
+                expected_manifest_digest=inspection["manifest_digest"],
+                execution_context={"execution": cache["execution"]} if cache else None,
+            )
+        except (OSError, ValueError, KeyError) as error:
+            raise ParityError(f"invalid normalized OCI archive inspection: {error}") from error
+        _fail(normalized_inspection == inspection, "normalized OCI archive/recorded inspection mismatch")
+        _check_oci_native_closure(normalized_inspection, native_mounts)
         _validate_docker_oci_equivalence(inspection, docker)
         docker_evidence = None
         if docker is not None:
@@ -1460,7 +1490,7 @@ def _check_oci_archive_evidence(runtime: dict[str, Any]) -> None:
         _fail(archive.get("docker_archive") == docker_evidence, "OCI archive Docker metadata evidence mismatch")
         if image["image_reference_annotations"] and runtime["image_reference"] not in image["image_reference_annotations"]:
             _fail(docker is not None and runtime["image_reference"] in docker["entry"]["RepoTags"], "OCI archive selected image reference mismatch")
-    _check_oci_native_closure(image)
+    _check_oci_native_closure(image, native_mounts)
 
 
 def _check_native_oci_load_evidence(runtime: dict[str, Any], acceptance_run_id: str, allowed_paths: set[str]) -> None:
@@ -1553,7 +1583,7 @@ def _check_native_oci_load_evidence(runtime: dict[str, Any], acceptance_run_id: 
             _fail(_file_digest(Path(evidence["docker_layer_path"])) == evidence["docker_layer_digest"], "converted Docker layer evidence mismatch")
 
 
-def _check_oci_native_closure(image: dict[str, Any]) -> None:
+def _check_oci_native_closure(image: dict[str, Any], mounts=()) -> None:
     members = {
         member["path"]: member["inspection"]
         for member in image["native_elf_members"]
@@ -1584,6 +1614,22 @@ def _check_oci_native_closure(image: dict[str, Any]) -> None:
             elif entry["type"] == "symlink":
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.symlink_to(root.joinpath(*PurePosixPath(entry["target"]).parts))
+        for mount in mounts:
+            if mount.get("source_type") != "file":
+                continue
+            source = Path(mount["source"])
+            _fail(source.is_file() and _file_digest(source) == mount["source_digest"], f"OCI native mount identity mismatch for {source}")
+            content = source.read_bytes()
+            if not content.startswith(b"\x7fELF"):
+                continue
+            _fail(mount.get("read_only") is True, f"OCI native mount is not read-only for {source}")
+            target = mount["target"]
+            _relative_path(target.lstrip("/"), "OCI native mount target")
+            members[target.lstrip("/")] = inspect_elf_bytes(content, str(source))
+            destination = root.joinpath(*PurePosixPath(target.lstrip("/")).parts)
+            _fail(not destination.is_dir(), f"OCI native mount target is a directory: {target}")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(b"")
         objects = {}
         for path, inspection in members.items():
             physical = root.joinpath(*PurePosixPath(path).parts).resolve(strict=True)
@@ -1643,6 +1689,7 @@ def _check_oci_native_closure(image: dict[str, Any]) -> None:
                         referenced.add(candidate)
         roots = sorted(set(members) - referenced) or sorted(members)
         completed = set()
+        covered = set()
         validations = 0
 
         def validate_member(path, inherited, active):
@@ -1681,9 +1728,13 @@ def _check_oci_native_closure(image: dict[str, Any]) -> None:
                 if via == "needed":
                     validate_member(resolved, [(consumer, inspection), *inherited], active | {path})
             completed.add(key)
+            covered.add(path)
 
         for path in roots:
             validate_member(path, (), frozenset())
+        for path in sorted(members):
+            if path not in covered:
+                validate_member(path, (), frozenset())
 
 
 def _check_test_results(component: dict[str, Any], run: dict[str, Any], evaluation_commit: str, behavior_ids: set[str]) -> None:
@@ -2320,6 +2371,15 @@ def _check_stress_concurrency(
             for run, raw in ((amd, raw_amd), (nvidia, raw_nvidia)):
                 worker = by_run[run["run_id"]]
                 _fail(worker.get("backend") == run["backend"] and worker.get("raw_digest") == run["stress"]["raw_digest"] and worker.get("execution_id") == raw.get("execution_id"), f"stress orchestration raw binding mismatch for {behavior_id}:{run['run_id']}")
+                execution = _check_execution(
+                    run,
+                    run["execution"]["parent_execution_id"],
+                    acceptance_run_id=run["acceptance_run_id"],
+                    path_mappings=raw.get("execution_path_mappings", {}),
+                )
+                expected_started = execution["invocation"]["started_wall_ns"]
+                expected_ended = execution["terminal"]["ended_wall_ns"]
+                _fail(worker.get("started_wall_ns") == expected_started and worker.get("ended_wall_ns") == expected_ended, f"stress orchestration execution interval mismatch for {behavior_id}:{run['run_id']}")
                 ready, started, ended = (worker.get(field) for field in ("ready_wall_ns", "started_wall_ns", "ended_wall_ns"))
                 _fail(all(isinstance(value, int) and not isinstance(value, bool) for value in (ready, started, ended)), f"stress orchestration worker timestamp mismatch for {behavior_id}:{run['run_id']}")
                 _fail(ready <= released <= started < ended, f"stress barrier/worker ordering mismatch for {behavior_id}:{run['run_id']}")
@@ -3408,6 +3468,27 @@ def _package_closure_digest(record: dict[str, Any]) -> str:
     })
 
 
+def _check_manifest_artifact_identity(manifest: dict[str, Any], artifact: dict[str, Any]) -> None:
+    if artifact["file_type"] == "elf" and artifact.get("origin", "deepstream") == "deepstream":
+        _fail(artifact.get("backend_note") == manifest["backend"], f"artifact backend note mismatch for {artifact['path']}")
+        _fail(artifact.get("backend_symbol") == f"ds_gpu_backend_{manifest['backend']}", f"artifact backend symbol mismatch for {artifact['path']}")
+
+
+def _loader_dependency_parents(dependencies: list[dict[str, Any]]) -> dict[str, set[str]]:
+    parents = {}
+    for dependency in dependencies:
+        if dependency["relationship"] not in {"direct", "transitive", "dynamic"}:
+            continue
+        consumer = dependency.get("via", dependency["artifact_path"])
+        parents.setdefault(dependency["resolved_path"], set()).add(consumer)
+    return parents
+
+
+def _check_dependency_architecture(consumer: dict[str, Any], provider: dict[str, Any], backend: str, owner: str, needed: str) -> None:
+    _fail(provider.get("elf_class") == consumer.get("elf_class") and provider.get("machine") == consumer.get("machine"), f"physical dependency architecture mismatch for {backend}:{owner}:{needed}")
+    _fail(provider.get("elf_class") == "ELF64" and provider.get("machine") == 62, f"physical dependency provider is not x86-64 for {backend}:{owner}:{needed}")
+
+
 def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], assets: dict[str, Any], baseline_backends: dict[str, set[str]], full_parity: bool) -> None:
     manifests = {manifest["backend"]: manifest for manifest in data["install_manifests"]}
     _fail(len(manifests) == 2 and set(manifests) == {"amd", "nvidia"}, "install manifests must be backend unique")
@@ -3431,9 +3512,7 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
             component = index.get(artifact["component_id"])
             _fail(component is not None and component["node_type"] == "leaf", f"manifest artifact owned by unknown/non-leaf {artifact['component_id']}")
             _fail(artifact["path"] in _artifacts(component, manifest["backend"]), f"undeclared artifact {artifact['path']}")
-            if artifact["file_type"] == "elf":
-                _fail(artifact.get("backend_note") == manifest["backend"], f"artifact backend note mismatch for {artifact['path']}")
-                _fail(artifact.get("backend_symbol") == f"ds_gpu_backend_{manifest['backend']}", f"artifact backend symbol mismatch for {artifact['path']}")
+            _check_manifest_artifact_identity(manifest, artifact)
             manifest_artifacts[key] = artifact
         artifact_paths = {path for backend, path in manifest_artifacts if backend == manifest["backend"]}
         links = {}
@@ -3755,12 +3834,7 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
                 if inspection is not None:
                     _fail(record["dependency_free_evidence"].get(owner) == _digest(inspection), f"dependency-free scan digest mismatch for {backend}:{owner}")
 
-            dependency_parents = {}
-            for dependency in record["elf_dependencies"]:
-                if dependency["relationship"] not in {"direct", "transitive"}:
-                    continue
-                consumer_owner = dependency.get("via", dependency["artifact_path"])
-                dependency_parents.setdefault(dependency["resolved_path"], set()).add(consumer_owner)
+            dependency_parents = _loader_dependency_parents(record["elf_dependencies"])
 
             def consumer_object(owner):
                 if owner in wheel_consumers:
@@ -3806,6 +3880,8 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
                             working_directory=Path(record["root"]),
                             inherited_rpaths=inherited,
                         ))
+                    for resolved in resolutions:
+                        _check_dependency_architecture(inspection, object_files[resolved][1], backend, owner, needed)
                     _fail(len(resolutions) == 1, f"loader RPATH inheritance paths select different dependencies for {backend}:{owner}:{needed}")
                     return resolutions.pop()
                 except ValueError as error:
@@ -4672,6 +4748,112 @@ def _final_docker_base(path: str, text: str) -> dict[str, Any]:
     return {"id": f"container-base/{path}/{base['offset']}", "origin": f"base:{path}:{base['image']}", "image": base["image"]}
 
 
+def _git_clone_instructions(
+    path: str,
+    text: str,
+    dependency_locks: dict[str, Any],
+    resolved_revisions: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    clones = []
+    active = None
+
+    def same_directory(clone, directory):
+        candidate = posixpath.normpath(directory.strip("'\""))
+        destination = posixpath.normpath(clone["destination"])
+        return candidate == destination or candidate.endswith("/" + destination)
+
+    def select(clone, kind, value):
+        value = value.strip("'\"") if value else ""
+        _fail(bool(value) and not value.startswith("-"), f"missing git clone/checkout revision for {clone['lock_key']}")
+        resolution_key = f"{clone['lock_key']}:{kind}:{value}"
+        revision = value if re.fullmatch(r"[0-9a-f]{40}", value) else (resolved_revisions or {}).get(resolution_key)
+        _fail(re.fullmatch(r"[0-9a-f]{40}", revision or "") is not None, f"unresolved git clone revision for {resolution_key}")
+        clone["selections"].append({"kind": kind, "value": value, "revision": revision, "resolution_key": resolution_key})
+
+    logical_text = _shell_logical_text(text)
+    if not re.search(r"\bgit\s+(?:-C\s+\S+\s+)?clone(?:\s|$)", logical_text):
+        return []
+    for logical_line in logical_text.splitlines():
+        try:
+            lexer = shlex.shlex(logical_line, posix=True, punctuation_chars=";&|")
+            lexer.whitespace_split = True
+            lexer.commenters = "#"
+            tokens = list(lexer)
+        except ValueError as error:
+            raise ParityError(f"invalid shell instruction in {path}: {error}") from error
+        commands = []
+        command = []
+        for token in tokens:
+            if token in {"&&", "||", ";", "|", "&"}:
+                if command:
+                    commands.append(command)
+                    command = []
+            else:
+                command.append(token)
+        if command:
+            commands.append(command)
+        for command in commands:
+            if command[0] == "cd":
+                if len(command) > 1:
+                    active = next((clone for clone in reversed(clones) if same_directory(clone, command[1])), None)
+                continue
+            if command[0] != "git" or len(command) < 2:
+                continue
+            index = 1
+            directory = None
+            if command[index] == "-C":
+                _fail(len(command) > index + 2, f"incomplete git -C instruction for {path}")
+                directory = command[index + 1]
+                index += 2
+            if index >= len(command):
+                continue
+            operation = command[index]
+            arguments = command[index + 1:]
+            if operation == "clone":
+                repository_match = re.search(r"https?://[^\s\"'<>`]+", " ".join(arguments))
+                clone_index = len(clones)
+                lock_key = f"{path}:git-clone-{clone_index}"
+                _fail(repository_match is not None, f"unresolved git clone repository for {path}:{clone_index}")
+                repository_url = repository_match.group(0).rstrip(".,;')\"")
+                repository_token = next((position for position, argument in enumerate(arguments) if repository_url in argument), None)
+                destination = arguments[repository_token + 1].strip("'\"") if repository_token is not None and repository_token + 1 < len(arguments) else ""
+                if not destination or destination.startswith("-"):
+                    destination = posixpath.basename(urlsplit(repository_url).path).removesuffix(".git")
+                clone = {
+                    "index": clone_index,
+                    "lock_key": lock_key,
+                    "repository": repository_url,
+                    "destination": destination,
+                    "selections": [],
+                }
+                clones.append(clone)
+                active = clone
+                for position, argument in enumerate(arguments):
+                    if argument in {"--branch", "-b"} and position + 1 < len(arguments):
+                        select(clone, "branch", arguments[position + 1])
+                    elif argument.startswith("--branch="):
+                        select(clone, "branch", argument.split("=", 1)[1])
+            elif operation == "checkout":
+                candidates = [clone for clone in clones if directory is not None and same_directory(clone, directory)]
+                if directory is None and active is not None:
+                    candidates = [active]
+                _fail(len(candidates) == 1, f"unbound git checkout for {path}:{directory or active}")
+                _fail(bool(arguments), f"missing git checkout revision for {candidates[0]['lock_key']}")
+                select(candidates[0], "checkout", arguments[-1])
+
+    for clone in clones:
+        lock = dependency_locks.get(clone["lock_key"])
+        _fail(lock is not None, f"missing dependency lock for {clone['lock_key']}")
+        _fail(lock["repository"] == clone["repository"] and re.fullmatch(r"[0-9a-f]{40}", lock["revision"]) is not None, f"mutable or mismatched git clone lock for {clone['lock_key']}")
+        _fail(bool(clone["selections"]), f"default HEAD is not locked for {clone['lock_key']}")
+        revisions = {selection["revision"] for selection in clone["selections"]}
+        _fail(len(revisions) == 1, f"conflicting git clone/checkout revisions for {clone['lock_key']}")
+        _fail(revisions == {lock["revision"]}, f"git clone/checkout revision mismatch for {clone['lock_key']}")
+        clone["lock"] = lock
+        clone["revision"] = lock["revision"]
+    return clones
+
+
 def _source_inventory(
     repository: Path,
     commit: str,
@@ -4683,6 +4865,7 @@ def _source_inventory(
     resolved_urls: dict[str, str] | None = None,
     runtime_inventory: dict[str, list[str]] | None = None,
     resolved_revisions: dict[str, str] | None = None,
+    source_gitlink_mirrors: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     clang_path = (frontend or {}).get("path") or shutil.which("clang")
     _fail(clang_path is not None and Path(clang_path).is_file(), "pinned Clang inventory frontend is unavailable")
@@ -4690,6 +4873,21 @@ def _source_inventory(
     records: list[dict[str, Any]] = []
     visited: set[tuple[str, str]] = set()
     emitted_release_urls: set[str] = set()
+
+    def sealed_lfs_objects(root: Path, tree_commit: str, prefix: str) -> dict[str, Any] | None:
+        candidates = []
+        declaration = (source_gitlink_mirrors or {}).get(prefix.rstrip("/")) if prefix else None
+        if declaration is not None and Path(declaration["path"]).resolve() == root.resolve():
+            candidates.append(declaration)
+        for lock in (dependency_locks or {}).values():
+            if Path(lock["mirror_path"]).resolve() == root.resolve():
+                candidates.append(lock)
+            for mirror in lock.get("gitlink_mirrors", {}).values():
+                if Path(mirror["path"]).resolve() == root.resolve():
+                    candidates.append(mirror)
+        matching = [candidate.get("lfs_objects", {}) for candidate in candidates if candidate["revision"] == tree_commit]
+        _fail(len(matching) <= 1, f"conflicting sealed LFS evidence for {prefix or root}")
+        return matching[0] if matching else None
 
     def emit_release(url: str, asset: dict[str, Any]) -> None:
         try:
@@ -4717,13 +4915,23 @@ def _source_inventory(
                 continue
             content = _git(root, "show", f"{tree_commit}:{relative_path}")
             digest = "sha256:" + hashlib.sha256(content).hexdigest()
-            if content.startswith(b"version https://git-lfs.github.com/spec/v1"):
-                oid = next((line.decode().removeprefix("oid sha256:") for line in content.splitlines() if line.startswith(b"oid sha256:")), None)
-                materialized_path = root / relative_path
-                _fail(oid is not None and materialized_path.is_file(), f"missing LFS object for {path}")
+            pointer = _lfs_pointer(content)
+            if pointer is not None:
+                oid, size = pointer
+                bare = _git(root, "rev-parse", "--is-bare-repository").decode().strip() == "true"
+                if bare:
+                    sealed = sealed_lfs_objects(root, tree_commit, prefix) or {}
+                    evidence = sealed.get(oid)
+                    _fail(isinstance(evidence, dict), f"missing LFS object for {path}")
+                    materialized_path = Path(evidence["path"])
+                    _fail(materialized_path.is_file() and materialized_path.stat().st_size == size == evidence.get("size"), f"LFS object size mismatch for {path}")
+                else:
+                    materialized_path = root / relative_path
+                    evidence = None
+                    _fail(materialized_path.is_file() and materialized_path.stat().st_size == size, f"LFS object size mismatch for {path}")
                 materialized = materialized_path.read_bytes()
                 digest = "sha256:" + hashlib.sha256(materialized).hexdigest()
-                _fail(digest == f"sha256:{oid}", f"LFS object digest mismatch for {path}")
+                _fail(digest == f"sha256:{oid}" and (evidence is None or evidence.get("digest") == digest), f"LFS object digest mismatch for {path}")
             records.append({"id": f"target/{path}", "category": "target", "origin": f"git:{path}", "digest": digest})
             try:
                 text = content.decode()
@@ -4799,30 +5007,35 @@ def _source_inventory(
                 _fail(lock["repository"] == repository_url and lock["revision"] == tag, f"dependency lock identity mismatch for {lock_key}")
                 mirror_digest = _dependency_mirror_digest(lock, lock_key)
                 records.append({"id": f"dependency/{path}/{name}", "category": "dependency", "origin": f"fetch:{path}:{name}", "digest": _digest({"repository": repository_url, "revision": tag, "mirror": mirror_digest, "license": lock["license_evidence"]})})
-            clone_text = _shell_logical_text(text)
-            for clone_index, clone in enumerate(re.finditer(r"\bgit\s+clone\s+([^\n]+)", clone_text)):
-                repository_match = re.search(r"https?://[^\s\"'<>`]+", clone.group(1))
-                _fail(repository_match is not None, f"unresolved git clone repository for {path}:{clone_index}")
-                repository_url = repository_match.group(0).rstrip(".,;')\"")
-                lock_key = f"{path}:git-clone-{clone_index}"
-                lock = (dependency_locks or {}).get(lock_key)
-                _fail(lock is not None, f"missing dependency lock for {lock_key}")
-                _fail(lock["repository"] == repository_url and re.fullmatch(r"[0-9a-f]{40}", lock["revision"]) is not None, f"mutable or mismatched git clone lock for {lock_key}")
-                mirror_digest = _dependency_mirror_digest(lock, lock_key)
-                records.append({"id": f"dependency/{path}/git-clone-{clone_index}", "category": "dependency", "origin": f"git-clone:{path}:{repository_url}", "digest": _digest({"repository": repository_url, "revision": lock["revision"], "mirror": mirror_digest, "license": lock["license_evidence"]})})
-            raw_urls = [url.rstrip(".,;") for url in re.findall(r"https?://[^\s\"'<>`]+", text)]
+            for clone in _git_clone_instructions(path, text, dependency_locks or {}, resolved_revisions):
+                lock = clone["lock"]
+                mirror_digest = _dependency_mirror_digest(lock, clone["lock_key"])
+                records.append({
+                    "id": f"dependency/{path}/git-clone-{clone['index']}",
+                    "category": "dependency",
+                    "origin": f"git-clone:{path}:{clone['repository']}",
+                    "digest": _digest({
+                        "repository": clone["repository"],
+                        "revision": clone["revision"],
+                        "selection": clone["selections"],
+                        "mirror": mirror_digest,
+                        "license": lock["license_evidence"],
+                    }),
+                })
             urls = []
-            for raw_url in raw_urls:
+            for match in re.finditer(r"https?://[^\s\"'<>`]+", text):
+                raw_url = match.group(0).rstrip(".,;")
                 while raw_url.endswith(")") and raw_url.count(")") > raw_url.count("("):
                     raw_url = raw_url[:-1]
-                urls.append(raw_url)
-            for index, source_url in enumerate(urls):
+                urls.append((raw_url, match.start()))
+            for index, (source_url, match_offset) in enumerate(urls):
                 url = expand_url(source_url)
                 if re.search(r"\$\{?[A-Za-z_]", url):
                     url = (resolved_urls or {}).get(f"{path}:{source_url}", url)
                 _fail(not re.search(r"\$\{?[A-Za-z_]", url), f"unresolved computed URL for {path}:{source_url}")
                 records.append({"id": f"url/{path}/{index}", "category": "url", "origin": f"url:{path}:{url}", "digest": _digest(url)})
-                line = text[text.rfind("\n", 0, text.find(source_url)) + 1:text.find("\n", text.find(source_url)) if text.find("\n", text.find(source_url)) >= 0 else len(text)]
+                line_end = text.find("\n", match_offset)
+                line = text[text.rfind("\n", 0, match_offset) + 1:line_end if line_end >= 0 else len(text)]
                 downloaded = bool(re.search(r"\b(?:wget|curl|git\s+clone|docker\s+pull|download|FetchContent|pip\s+install)\b", line))
                 archive_url = urlsplit(url).path.endswith((".deb", ".tbz2", ".whl", ".tar.gz", ".zip", ".tar", ".tar.xz", ".tar.bz2"))
                 if downloaded:
@@ -5034,6 +5247,7 @@ def _verify_repository_catalog(data: dict[str, Any]) -> None:
         data["acceptance_run"].get("resolved_urls", {}),
         data["acceptance_run"]["runtime_inventory_resolutions"],
         data["acceptance_run"].get("resolved_revisions", {}),
+        data["acceptance_run"].get("source_gitlink_mirrors", {}),
     )
     _fail(records == expected_records, "independent source inventory mismatch")
 
@@ -5117,6 +5331,31 @@ def _check_source4_stage_evidence(run: dict[str, Any], canonical: dict[str, Any]
         _fail(set(frame.get("source_ids", [])) == set(sources) and set(frame.get("object_ids", [])) == object_ids, f"source4 tiled composition mismatch for {run['run_id']}")
 
 
+def _check_production_entry_transition(record: dict[str, Any]) -> None:
+    method_id = record["id"]
+    before_entries = record["before_entries"]
+    after_entries = record["after_entries"]
+    before = {entry["path"]: entry for entry in before_entries}
+    after = {entry["path"]: entry for entry in after_entries}
+    _fail(len(before) == len(before_entries) and len(after) == len(after_entries), f"acceptance method has duplicate entries for {method_id}")
+    declared_files = record["outputs"]
+    declared_links = record["links"]
+    declared = set(declared_files) | set(declared_links)
+    for path, previous in before.items():
+        if path not in declared:
+            _fail(after.get(path) == previous, f"acceptance method modified an earlier entry for {method_id}:{path}")
+    for path, entry in after.items():
+        if path in before or path in declared:
+            continue
+        _fail(entry["type"] == "directory", f"acceptance method produced an undeclared entry for {method_id}:{path}")
+    for path, digest in declared_files.items():
+        entry = after.get(path)
+        _fail(entry is not None and entry["type"] == "file" and entry.get("digest") == digest, f"acceptance method current-output entry mismatch for {method_id}:{path}")
+    for path, target in declared_links.items():
+        entry = after.get(path)
+        _fail(entry is not None and entry["type"] == "symlink" and entry.get("target") == target, f"acceptance method current-link entry mismatch for {method_id}:{path}")
+
+
 def _check_production_symlink_transition(record: dict[str, Any], expected_before_entries: list[dict[str, Any]]) -> None:
     method_id = record["id"]
     before_entries = [entry for entry in record["before_entries"] if entry["type"] == "symlink"]
@@ -5129,6 +5368,14 @@ def _check_production_symlink_transition(record: dict[str, Any], expected_before
     declared_links = record["links"]
     _fail(all(path not in before_links for path in declared_links), f"acceptance method did not create its declared symlinks for {method_id}")
     _fail(after_links == {**before_links, **declared_links}, f"acceptance method after symlink snapshot mismatch for {method_id}")
+
+
+def _check_production_compiler_invocation(method_id: str, invocation: dict[str, Any], toolchain: dict[str, Any]) -> None:
+    if not method_id.startswith("compile-"):
+        return
+    compiler = Path(toolchain["compiler_path"]).resolve()
+    _fail(invocation["argv"] and invocation["argv"][0] == toolchain["compiler_path"], f"acceptance method compiler argv mismatch for {method_id}")
+    _fail(Path(invocation["executable_path"]).resolve() == compiler and invocation["executable_digest"] == toolchain["compiler_digest"], f"acceptance method compiler executable mismatch for {method_id}")
 
 
 def _check_acceptance_production(data: dict[str, Any]) -> None:
@@ -5170,8 +5417,7 @@ def _check_acceptance_production(data: dict[str, Any]) -> None:
         compiler = toolchain["compiler_path"]
         _fail(invocation["environment"].get("CC") == compiler, f"acceptance method compiler environment mismatch for {method_id}: actual={invocation['environment'].get('CC')} expected={compiler}")
         _fail(_file_digest(Path(compiler)) == toolchain["compiler_digest"], f"acceptance compiler identity mismatch for {method_id}")
-        if method_id.startswith("compile-"):
-            _fail(compiler in invocation["command"], f"acceptance method did not use manifested compiler for {method_id}")
+        _check_production_compiler_invocation(method_id, invocation, toolchain)
         _fail(invocation["cwd"] == method["cwd"], f"acceptance method cwd mismatch for {method_id}")
         _fail(invocation["record_digest"] == record["invocation_digest"] and evidence["terminal"]["record_digest"] == record["terminal_digest"], f"acceptance method envelope binding mismatch for {method_id}")
         for dependency in method.get("depends_on", []):
@@ -5182,8 +5428,10 @@ def _check_acceptance_production(data: dict[str, Any]) -> None:
         root_snapshots[record["root"]] = record["after_entries"]
         after_files = {entry["path"]: entry["digest"] for entry in record["after_entries"] if entry["type"] == "file"}
         _fail(all(after_files.get(path) == digest for path, digest in record["outputs"].items()), f"acceptance method output snapshot mismatch for {method_id}")
-        before_files = {entry["path"]: entry["digest"] for entry in record["before_entries"] if entry["type"] == "file"}
-        _fail(all(before_files.get(path) != digest for path, digest in record["outputs"].items()), f"acceptance method did not change its declared outputs for {method_id}")
+        before_entries = {entry["path"]: entry for entry in record["before_entries"]}
+        after_entries = {entry["path"]: entry for entry in record["after_entries"]}
+        _fail(all(before_entries.get(path) != after_entries.get(path) for path in record["outputs"]), f"acceptance method did not change its declared outputs for {method_id}")
+        _check_production_entry_transition(record)
         _check_production_symlink_transition(record, expected_before)
         envelopes[method_id] = evidence
     for record in data["build_records"]:
@@ -5965,7 +6213,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                         "layer_digests": build["layer_digests"],
                         "diff_ids": build["diff_ids"],
                         "image_reference": build["image_reference"],
-                    })
+                    }, mounts=(run.get("oci_runtime") or {}).get("requested_mounts", []))
                 _fail(recorded_image == build.get("archive_inspection", {}).get("inspection", recorded_image), f"container build/archive inspection mismatch for {record['image_id']}")
                 recorded_cache = recorded_image.get("loader_cache")
                 image = inspect_oci_layout(
@@ -5983,7 +6231,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                     image["loader_cache"]["execution"] = recorded_cache["execution"]
                 else:
                     _fail(not image.get("loader_cache_present"), "unrecorded OCI loader cache")
-                _check_oci_native_closure(image)
+                _check_oci_native_closure(image, (run.get("oci_runtime") or {}).get("requested_mounts", []))
             except (OSError, ValueError, KeyError) as error:
                 raise ParityError(f"invalid OCI evidence for {record['image_id']}: {error}") from error
             _fail(image["index_digest"] == record["oci_index_digest"], f"container OCI index mismatch for {record['image_id']}")

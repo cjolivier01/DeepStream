@@ -97,8 +97,11 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
         unexpected_links = (set(actual_links) - set(before_links)) - set(expected_links)
         if unexpected_files or unexpected_links:
             raise ValueError(f"acceptance method {method_id} produced undeclared outputs: {sorted(unexpected_files | unexpected_links)}")
-        if any(actual_files.get(path) != digest for path, digest in before_files.items()) or any(actual_links.get(path) != target for path, target in before_links.items()):
-            raise ValueError(f"acceptance method {method_id} modified an earlier output")
+        before_by_path = {entry["path"]: entry for entry in before}
+        after_by_path = {entry["path"]: entry for entry in after}
+        for path, previous in before_by_path.items():
+            if path not in expected_files and path not in expected_links and after_by_path.get(path) != previous:
+                raise ValueError(f"acceptance method {method_id} modified an earlier output: {path}")
         for path, digest in expected_files.items():
             if actual_files.get(path) != digest:
                 raise ValueError(f"acceptance method {method_id} output digest mismatch for {path}: actual={actual_files.get(path)} expected={digest}")
@@ -106,7 +109,7 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
             if actual_links.get(path) != target:
                 raise ValueError(f"acceptance method {method_id} symlink mismatch for {path}")
         for path in expected_files:
-            if before_files.get(path) == expected_files[path]:
+            if before_by_path.get(path) == after_by_path.get(path):
                 raise ValueError(f"acceptance method {method_id} did not produce {path}")
         for path, target in expected_links.items():
             if before_links.get(path) == target:
