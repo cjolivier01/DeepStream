@@ -114,9 +114,14 @@ recursive pinned trees without initialized worktrees, while acceptance worktree
 checks remain separate. `FetchContent` and Git-clone repositories require a
 physical bare-Git mirror with a content-addressed snapshot, exact commit and
 tree IDs, a recursive checkout digest derived from tracked entries, and a
-hashed license member at that commit. Shared references must resolve to the
-same identity, and every mirror is bound into the sealed offline cache with its
-commit/tree/checkout evidence. Computed downloads,
+hashed license member at that commit. Each dependency has its own
+`gitlink_mirrors` map; every nested declaration must equal the exact gitlink
+object in its parent and carries independent checkout, license, and LFS
+evidence. Recursive bare-mirror validation inventories every LFS pointer and
+requires a sealed physical object whose SHA-256 and size match, with exact
+cache coverage and no unused objects. Shared references must resolve to the
+same identity, and every root/nested mirror and its LFS object map is bound into
+the sealed offline cache. Computed downloads,
 non-archive media, macro/variable dynamic loads, and computed factory names are
 typed inventory entries rather than silently disappearing from coverage. A
 runner-executed runtime inventory resolves each computed factory and
@@ -129,15 +134,18 @@ verification rejects `skip-worktree`, `assume-unchanged`, other abnormal index
 flags, dirty or ignored inputs, HEAD drift, wrong executable/symlink modes,
 changed bytes, privilege bits, and LFS size/digest mismatches. Recursive
 materialized gitlinks receive the same checks and exact root coverage; bare
-mirrors instead verify the pinned commit and tree at the Git object level. The
-populated ledger is detached from the checkout and compared byte-for-byte with
+mirrors verify the pinned commit and tree at the Git object level and also close
+recursively over nested revisions, independent licenses, and physical LFS
+objects. The populated ledger is detached from the checkout and compared byte-for-byte with
 its canonical JSON form. An absolute detached generated-file manifest binds
 other generated evidence without a ledger/digest cycle. It must be nonempty and
 exactly cover every generated file and symlink beneath declared detached roots,
 including executions, JUnit, configuration, raw evidence, packages, and OCI
 inputs/outputs. Every absolute file reference in the ledger must be covered;
 stale, missing, extra, or checkout-local evidence fails. Generated ledger files
-are not hidden by a directory-wide source exclusion. Driver logs, stage state,
+are not hidden by a directory-wide source exclusion. `GENERATED_LEDGER_PATHS`
+is excluded only at the root repository; a nested repository's file at the same
+relative path remains in both inventory and recursive checkout digest. Driver logs, stage state,
 and packages use external paths
 from the recorded environment. Every PR record has a unique integration commit
 with strict prerequisite ancestry, and the normative prerequisite map is
@@ -151,7 +159,11 @@ build, package, baseline, test, and probe invocation has a runner-issued
 invocation and terminal envelope with exact argv, environment, timing, output,
 parent execution, and final status; expected-rejection tests and denial shims
 must fail, while positive executions must succeed. Every executable resolves
-through its recorded `PATH` into the physical host allowlist.
+through its recorded `PATH` into the physical host allowlist. One execution
+census is completed before source identity and uniqueness checks. Identical
+records shared by a run/profiler or archive/conversion loader-cache path are
+deduplicated, conflicting duplicate IDs fail, and driver-image loader-cache
+executions are included from the start.
 
 Groups own no source targets, assets, or installed artifacts. A source-less
 disposition does not waive the build record for a built implementation;
@@ -167,23 +179,58 @@ notes, exported symbols, `DT_NEEDED`, RPATH/RUNPATH, SONAMEs, and flattened
 objects. Dynamic-load edges additionally require a runner-executed scanner and
 exact raw output; their resolved objects join the same reachability closure.
 First-party DeepStream DSOs require the matching backend note and
-symbol; third-party ELFs have an explicit disposition. NVIDIA CUDA/TensorRT/
+symbol; third-party ELFs have an explicit disposition. Final OCI dependency
+resolution uses ELF64/x86-64 providers, SONAME-compatible link chains, loader
+RPATH/RUNPATH precedence, image environment and cache entries, and interpreter,
+audit, and filter edges, all confined to the image root. Applicable ancestor
+`DT_RPATH` entries propagate through transitive dependencies with each
+ancestor's own `$ORIGIN`; `DT_RUNPATH` remains local to its object's direct
+dependencies. Conflicting provider selections across inheritance paths fail.
+Nonempty
+`etc/ld.so.preload` is rejected. Cache parsing is a recorded execution whose
+SONAME-to-file mappings are validated. NVIDIA CUDA/TensorRT/
 VPI/NVML/GLVND-driver/`libnvcuvid` dependencies and aliased NVIDIA resolved
 paths fail on AMD. Wheels are opened as ZIP files: `RECORD`, `METADATA`,
 `WHEEL`, PEP 440 backend local versions, ABI/platform tags, dependencies,
-RPATHs, and every native ELF member are recomputed. Install roots and archives
-are exhaustively walked, including empty directories and root-confined links;
-special files and omissions/additions fail.
+RPATHs, and every native ELF member are recomputed. Every native wheel is also
+extracted into a declared physical installation root. The extracted files,
+types, directories, and digests must exactly match the archive and `RECORD`,
+with no additional payload or links. Loader consumers and bundled transitive
+dependencies resolve against those extracted physical members while retaining
+`wheel:member` logical identities. Import discovery includes native-only
+namespace packages even without `top_level.txt`, and loaded native paths must
+belong to the manifested wheel. Install roots and archives are exhaustively
+walked, including empty directories and root-confined links; special files and
+omissions/additions fail.
 
 Each backend has an all-in-one DEB, a split DEB set, and a tarball. Every group
 reconciles exactly to the same install manifest. Physical Debian `ar`,
 `control.tar.*`, `data.tar.*`, control fields, dependency relationships,
 maintainer scripts, payload files, and links are checked independently.
-Packaged and external assets resolve to physical payload, license, and grant
-documents scoped by URI, immutable revision, content digest, AMD use,
-redistribution, and reviewer identities. Special grants require a substantive
+Package source offers contain the actual checkout remote, commit, source-tree
+digest, payload-closure digest, and legal-manifest digest. A canonical legal
+manifest binds every packaged artifact to its source repository/revision,
+every root/nested/dependency source tree to independent license and LFS
+identities, and every packaged asset to its license and redistribution grant.
+Third-party artifacts never default to the root repository: each names an
+independently resolved `dependency_locks` entry and exact repository/revision.
+A third-party wheel also binds its wheelhouse URI and physical digest to a
+`source_callsite` in `resolved_urls` and to the same source lock. Package
+LICENSE, NOTICE, and corresponding-source text is generated from that manifest;
+LICENSE includes every packaged asset's digest-verified `license_text`, and
+NOTICE includes its verified redistribution terms and conditions in addition to
+its identity and grant digests. Arbitrary substituted notices fail. The payload closure includes the
+legal manifest, symlinks, empty directories, all Debian relationships, and
+maintainer scripts. A digest-verified bare source mirror must contain the
+offered commit and tree. Packaged and external assets resolve to physical
+payload, license, and grant documents scoped by URI, immutable revision,
+content digest, AMD use, redistribution, and reviewer identities. OCI payload
+grants must affirm both AMD use and redistribution. Special grants require a substantive
 instrument with issuer, recipient, exact asset/revision scope, permitted uses,
-redistribution terms, and conditions. A detached signature binds the canonical
+redistribution terms, and conditions. Reviewers are an actual list of at least
+two distinct, trimmed, nonempty string IDs, and grant `amd_use` and
+`redistribution` values must be JSON booleans before any permission comparison.
+A detached signature binds the canonical
 instrument body to a fingerprint-matched trusted key and issuer, and a successful
 runner-issued GPG verification execution is required; JSON assertions alone are
 insufficient. Dependency replacements carry
@@ -214,9 +261,12 @@ pinned canonicalizer, which recomputes raw-file and semantic digests using exact
 reviewed AMD/NVIDIA mappings. The runner's invocation and terminal records and
 raw stdout/stderr are content-addressed. JUnit counts and outcomes are derived
 from actual nonempty `<testcase>` elements, and every test result resolves to
-its physical raw output. `expected_test_ids` are resolved within that leaf/backend
-namespace; identical textual IDs on different backends remain distinct through
-their fully qualified identity. Each test names its covered behavior IDs,
+its physical raw output. Each result declares `testcase_ids`; the exact,
+nonempty, unique `<testcase id>` (or nonempty `classname:name`) set must equal
+that declaration, so a correctly named suite containing unrelated cases fails.
+`expected_test_ids` are resolved within that leaf/backend namespace; identical
+textual IDs on different backends remain distinct through their fully
+qualified identity. Each test names its covered behavior IDs,
 owning artifact paths, and `positive`, `negative`, or `informational` evidence
 role. Positive
 tests exercise an artifact owned by that leaf, or use a reviewed fixture digest
@@ -260,7 +310,9 @@ datatype. A dual-reviewed catalog evaluation manifest pins every record,
 frame/sequence, binding and plane identity, shape, datatype, class, and sample
 count. Validators reconstruct both artifacts byte-for-byte, require exact
 coverage key sets, and independently enforce every overall and per-class
-threshold.
+threshold. A classifier class scope with no matching annotations is undefined
+and is reported as `ParityError` before metric or coverage evaluation; a
+prediction-only class cannot escape as `ZeroDivisionError`.
 
 `error` rejects every nonfinite scalar. `classify` accepts only matching NaN or
 matching signed-infinity pairs and reports their counts; mismatched classes or
@@ -295,6 +347,54 @@ test evidence on each consumer backend, recursively through groups; AMD runtime
 edges cannot use NVIDIA-only prerequisites. Negative dependencies name nonempty
 expected-rejection tests with matching behavior, configuration, and diagnostic.
 
+Every full-parity evaluation platform has a direct host-namespace probe using
+absolute tool paths and a sanitized environment. It records `hostname`,
+`/etc/machine-id`, the backend GPU/driver query, device UUID, PCI address,
+ordinal, architecture, and marketing name. A real HIP or CUDA allocation,
+memset, copy-back, and payload verification selects that ordinal and verifies
+its PCI address and runtime-library digest. These observed identities must
+match the platform declaration and its hardware digest. Every top-level host
+observation has an exact Python argv and sanitized environment. Every GPU query
+and smoke operation also has a same-PID observation written immediately before
+`exec` of the real target; it binds host and machine IDs, UTS/mount namespaces,
+PID, target argv, and pre-exec monotonic timestamps. Process and runner
+namespaces are compared within each physical host session, never by requiring
+one host-local namespace dictionary across different machines. Container or
+UTS/mount namespace aliases cannot supply physical host identity.
+
+`acceptance_run.evidence_mode` distinguishes `production` from
+`validator-fixture`. Public `--full-parity` validation rejects fixture evidence.
+Production full parity requires backend-appropriate activity for every workload:
+`rocprofiler-sdk-json-v1` from direct `rocprofv3` on AMD and
+`cupti-activity-json-v1` on NVIDIA. Each record binds the selected physical
+device, monotonic interval, and result digests. Process identity comes from
+process-scoped metadata; every operation separately retains its real worker
+`thread_id`. AMD copies require a GPU direction and thread-local
+`hipSetDevice`-to-agent correlation; host-to-host-only activity and copies on
+another device fail. The CUPTI document contains `format`, `metadata`
+(`hostname`, `machine_id`, `pid`, `init_time`, `fini_time`), `devices` (`uuid`,
+`architecture`, `marketing_name`, `pci_bdf`), and `records` (`kind`,
+`operation`, `process_id`, `thread_id`, `correlation_id`, `start_timestamp`,
+`end_timestamp`, and device fields). NVIDIA kernels name `device_uuid`; copies
+add `copy_kind` and the relevant `source_device_uuid` and
+`destination_device_uuid` values.
+
+The profiler's semantic target must equal `workload_argv` and the workload
+command. Direct profiling on a host uses the argv following `--`; attach-style
+profiling uses the exact traced PID and runner-observed ancestry. OCI workloads
+use a host-executed attach-style profiler bound to the daemon-inspected
+container `State.Pid`, rather than treating the `docker run` client PID as the
+workload parent. A digest-bound
+`workload_process_observation`, written during the runner's completion interval,
+is required with `execution_id`, `process_id`, `parent_process_id` (or the full
+`ancestor_process_ids` chain), `argv`, `host`, `host_id`, `observation_kind`,
+`started_monotonic_ns`, `ended_monotonic_ns`, and `result_digest`. The inline
+process record must equal that physical observation. This is the runtime
+producer interface required for every positive AMD and NVIDIA workload; a
+separate platform smoke operation or unrelated concurrent profiler cannot
+prove workload GPU usage. Validator fixtures exercise the schema and negative
+gates and cannot substantiate a production parity claim.
+
 `evaluation_platforms` permits multiple AMD hosts. ROCm UCX/RDMA behaviors
 require an ordered pair of AMD endpoint platform IDs, distinct physical host
 IDs and hostnames, per-endpoint GPU and RDMA-interface identities, and passing
@@ -303,8 +403,20 @@ HIP registration on both endpoints, each transfer direction, and ordered
 submission/completion/data/close acknowledgements. Content-addressed raw records
 bind registered allocation IDs, transfer IDs and byte counts, interfaces,
 sequences, both endpoint IDs, the exact test execution, and its result digest;
-an unrelated integration test cannot satisfy them. A single platform
-record cannot satisfy a two-host requirement. Install manifests use
+the ordered primary endpoint's execution record must be identical to the test
+execution record, so a secondary or substituted primary cannot satisfy them. An unrelated integration test cannot satisfy them. Each endpoint execution
+also binds a direct host observation containing host and machine IDs, GPU probe
+output, RDMA interface and device observations, wrapper PID, timing, and actual
+stdout/stderr digests. The actual RDMA command and each GPU query have their
+own same-PID pre-`exec` host/machine/PID/argv observations and runner-issued
+execution envelopes. On each endpoint's physical host, the actual command and
+queries must finish before result observation starts; monotonic timestamps are
+never compared across different hosts. Production requires a real interface
+index and RDMA device presence, and the raw registrations and transfers must
+equal the parsed result emitted by those commands. A single platform record
+cannot satisfy a two-host requirement. A container hostname or another alias on the same observed machine
+cannot represent a second host; without two physical AMD endpoints, the
+two-host entries remain unverified and full parity fails. Install manifests use
 `device_config_digest` for host-independent GPU/OS/driver identity, while runs
 and performance baselines additionally retain full `hardware_config_digest`
 host identity. Identical install bytes can therefore be verified on both AMD
@@ -1001,10 +1113,11 @@ Before `exec`, validate the executable, `PT_INTERP`, complete `DT_NEEDED`
 closure, RPATH/RUNPATH resolution, and ELF audit entries against the immutable
 backend manifest. `PT_INTERP`, `DT_AUDIT`, `DT_DEPAUDIT`, `DT_AUXILIARY`, and
 `DT_FILTER` are typed dependency edges, not optional metadata. Resolve each
-consumer independently with `$ORIGIN` expansion, RPATH before `LD_LIBRARY_PATH`
-only when RUNPATH is absent, `LD_LIBRARY_PATH` before RUNPATH otherwise,
-explicit cache entries, and architecture default paths; unsupported expansions
-fail closed. Bind every result to its canonical physical path and SONAME, reject
+consumer independently with `$ORIGIN` expansion, local and inherited RPATH
+before `LD_LIBRARY_PATH`, `LD_LIBRARY_PATH` before RUNPATH, explicit cache
+entries, and architecture default paths. Ancestor RPATHs propagate through the
+full dependency tree and expand against the ancestor that declared them;
+RUNPATH is not inherited. Unsupported expansions fail closed. Bind every result to its canonical physical path and SONAME, reject
 undeclared or unexplained aliases and NVIDIA targets, and recursively require
 nonempty outgoing edges for every physical dependency. Explicitly include native
 Python extensions such as `_pydeepstream` and their closures. Repository DSOs
@@ -1923,7 +2036,10 @@ counted through a stub.
   specifiers, dist-info identity, filename tags, and host-compatible platform
   tags; missing or cyclic dependencies fail. Wheelhouse native members use the
   same ELF closure as installed wheels, never a separate unaudited channel.
-  Declared third-party wheels carry their own reviewed native identity and do
+  Every third-party wheelhouse declaration carries a `source_lock` into the
+  independently verified source mirrors and a `source_callsite` whose typed
+  resolver value equals the wheel URI; packaged artifact provenance must match
+  that lock and callsite. Declared third-party wheels carry their own reviewed native identity and do
   not require DeepStream backend notes or symbols. Apply the same
   backend-qualified output roots, PEP 440
   local versions, single-sourced version, ABI/platform tags, RPATHs, and
@@ -1983,6 +2099,19 @@ counted through a stub.
   metadata, and support tar, gzip, bzip2, xz, and zstd layers through a pinned
   decoder. Docker archive adaptation must reuse the same validated descriptor,
   rootfs, and diff-ID inspection rather than a separate flat-index loader.
+  Native and hybrid Docker `save` archives require one selected image entry and
+  an exact repository tag, with duplicate or non-regular members rejected.
+  Compare the Docker config bytes, ordered uncompressed layers, diff IDs, and
+  any `LayerSources` descriptors with the selected OCI manifest. Preserve the
+  actual OCI manifest identity rather than replacing it with a synthetic
+  serialization. Omit only verified legacy Docker config/manifest or declared
+  uncompressed-layer compatibility blobs from the normalized layout, recording
+  their identities and rejecting other unreferenced content. For a single-image
+  hybrid archive whose OCI descriptor omits `platform`, infer linux/amd64 from
+  the already matched Docker config and retain the original index digest and
+  normalization decision. Revalidating an execution also normalizes the original
+  archive independently; a rerun replaces derived outputs only when the prior
+  runtime record proves ownership by the same execution ID.
 - Exclude NVIDIA release assets from AMD builds under DeepStream Supplement
   §3II. Before using any other asset, record its provenance, AMD-use and
   redistribution permission, and license. Ship an AMD package license plus
@@ -2189,7 +2318,9 @@ declared new outputs, forbids modification of earlier outputs, and requires
 prerequisite terminal timestamps before each dependent start. The production
 record binds every method envelope, output, and dependency to its build/package
 ledger record, while generator files must be tracked in `evaluation_commit`.
-A no-op driver with pre-materialized artifacts fails. The confined driver uses
+Validation independently derives exact before/after symlink maps, preserves
+preexisting unrelated links, and requires every declared link to be newly
+created with the declared target. A no-op driver with pre-materialized artifacts or an unchanged preexisting declared symlink fails. The confined driver uses
 a separately built tools image containing its Python/compiler toolchain, with
 repository paths mapped explicitly between container and host for validation.
 
@@ -2218,10 +2349,24 @@ The populated ledger and generated-file manifest are detached and compared by
 content, avoiding commit self-reference. Full parity independently inspects
 install trees, real DEB/tar outputs and metadata, wheels and native members,
 and complete OCI layouts/config/layers/rootfs/execution identities. Full parity
-requires an inspected OCI-confined driver. Digest-check OCI run and daemon
-inspection records and derive actual network, mount, capability, privilege, and
-AMD device state from them. A component-local compile or hand-written ledger
-cannot satisfy full parity. Generated absolute file references require manifest
+requires an inspected OCI-confined driver. Native Docker loads and successful
+converted loads require exact `docker load --input` executions. Exact
+`docker image inspect <reference>` stdout must match the selected config ID,
+manifest/rootfs identity, and launch record. `archive_inspection` binds
+`oci_layout_path`, detached inspection path/digest, manifest/config/layer/diff
+IDs, and embedded inspection; the physical layout is reinspected and compared
+with both records, then subjected to the same native dependency and preload
+closure as registered image builds. Logical loader paths resolve multi-level
+rootfs symlinks to regular content, with dangling, cyclic, or non-regular
+preload/cache targets rejected; an image with no `/etc` entry simply has no
+cache or preload. Every validation run carrying `oci_runtime` receives the full
+OCI archive, native closure, daemon inspection, confinement, and cleanup checks,
+not only registered container-image runs. Daemon `Image` and `Id` must equal
+the selected config digest and inspected container ID, the launch image argument
+must be that config digest, and the cidfile must contain the same container ID.
+Digest-check OCI run and daemon inspection records and derive actual network,
+mount, capability, privilege, and AMD device state from them. A component-local compile or hand-written ledger cannot
+satisfy full parity. Generated absolute file references require manifest
 coverage unless they are digest-verified entries in the typed immutable-input
 registry.
 
@@ -2238,7 +2383,10 @@ Package/Version/Architecture and Depends metadata; build-only dispositions
 resolve an executable whose runner-captured `--version` output, digest, and
 parent execution are validated. Both receive URI/path/digest entries in the
 unified offline cache, and build tools join the executable allowlist and global
-execution identity checks. Propagate the sysroot through CMake, pkg-config,
+execution identity checks. Every manifest compiler version probe uses exactly
+`[compiler_path, --version]`, the current acceptance-run and driver execution
+identities, and the captured physical compiler executable, which must be in the
+host allowlist. Propagate the sysroot through CMake, pkg-config,
 compiler paths,
 Python, Triton, and protoc with an explicit host allowlist and apt/pip/sudo
 failure shims. Run acceptance in a mount namespace or container exposing only
@@ -2247,10 +2395,37 @@ failure shims. Run acceptance in a mount namespace or container exposing only
 Add a digest-verified offline input cache for models, media, source mirrors,
 parser artifacts, and OCI base images with the exact layout expected by each
 runner, verified before use and covered by NGC/Hugging Face, git, wget/curl,
-Docker pull, apt, and pip failure shims. Define the fresh-host baseline as declared OS/driver/runtime packages and
+Docker pull, apt, and pip failure shims. Hugging Face inventory preserves
+`repo_type` and immutable revisions through source-ordered, function-scoped
+reaching definitions; after-call assignments, other functions, and control-flow
+merges cannot rewrite a call site's revision, and ambiguous values require the
+separately typed resolver map. Single-file downloads require matching file
+evidence; snapshot downloads and remote `from_pretrained` calls require
+recursive cache-tree manifests with per-member content and legal identities.
+The tree API URL strips model/dataset/Space web prefixes correctly.
+
+Generic HTTP discovery handles `url=`/`uri=` keywords, request-method
+positional URLs, common session/client forms, and imported requests/httpx/
+urllib aliases without treating arbitrary mapping `.get()` calls as downloads.
+Reaching-definition analysis invalidates imports, deletions, repeated-loop
+bindings, and comprehension assignment expressions, and merges loop-else paths
+conservatively; comprehension-local targets do not leak. Ambiguous revisions
+always require their callsite's typed resolver entry. A runner-executed HTTPS
+client captures every raw API array page, response status,
+URL, digest, and `Link` header, follows cursor links without repeats, and
+requires a terminal page. Normal file `oid` values are recomputed as Git blob
+IDs from physical bytes; LFS pointer and payload IDs and sizes are checked
+independently. The detached snapshot-tree signature covers the complete member
+set, pagination request, and source execution. Fixture replay is rejected as
+production evidence. Define the fresh-host baseline as declared OS/driver/runtime packages and
 prohibit unmanaged `/opt/tritonserver` or `/opt/tritonclient` content. Verify
 runtime closure with `DEPS_ROOT` absent using ELF, plugin-load, and Python-import
-checks. A later complete `DEPS_ROOT` installer requires the
+checks. Probes use isolated `python3 -I -S -B` startup, an exact sanitized
+environment, explicit import roots, and physical loaded-path evidence. Wheel
+imports derive from `top_level.txt` and `RECORD`, including multiple packages,
+namespace packages, and single modules. Native mappings must include the
+manifest dependency closure and exclude NVIDIA libraries and dependency-root
+paths. A later complete `DEPS_ROOT` installer requires the
 same confinement proof. The acceptance driver enumerates every ledger
 `build_method`, including separately built UDP, CUDA-example, text-embedder,
 PyDS, and `deepstream_libraries` wheel artifacts, builds/installs them into the
@@ -2324,8 +2499,9 @@ Then run the complete ledger, including:
   reference hosts enforce explicit regression, peak, and retained memory budgets
   with `retained <= peak`; cross-GPU CUDA comparisons are informational and
   subject to the license publication rule;
-- a two-second four-stream stress run, exactly 100 dynamic add/remove cycles and
-  100 pipeline restarts numbered 1..100 with the canonical source identities and
+- a two-second four-stream stress run with concurrent AMD and NVIDIA workers,
+  exactly 100 dynamic add/remove cycles and 100 pipeline restarts numbered
+  1..100 with the canonical source identities and
   workload digest from the independent catalog. Require continuous per-source
   progress, fresh output after every re-add, identical source-key sets in every
   record, and the pinned nonzero per-source frame deltas after every restart.
@@ -2351,6 +2527,15 @@ Then run the complete ledger, including:
   terminal interval, and require at least the configured two measured worker seconds. Archived
   execution path mappings are digest-bound and every relocated input still passes
   physical identity, source commit/tree, and execution-containment validation.
+  For every stress-required behavior, a `stress_sessions` record pairs matching
+  AMD and NVIDIA workload digests. Its canonical physical orchestration document
+  binds both raw worker digests and execution IDs, exact barrier participants,
+  and coordinator wall-clock ready/start/end intervals. The common barrier must
+  precede both starts and the intervals must have strictly positive overlap.
+  Worker monotonic timestamps remain scoped to each worker's own execution;
+  monotonic values are never compared across distinct physical hosts. The
+  intentional two-second/100-cycle workload is unchanged, and serialized workers
+  fail even when each worker passes its own duration checks.
 
 Run the repository's standard NVIDIA build/package and source4 sanity test on an
 NVIDIA host after shared-code changes. A result is marked unverified when the

@@ -4,9 +4,9 @@
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-__all__ = ["loader_dependencies", "resolve_library"]
+__all__ = ["DEFAULT_LIBRARY_PATHS", "loader_dependencies", "resolve_library"]
 
-_DEFAULT_LIBRARY_PATHS = (
+DEFAULT_LIBRARY_PATHS = (
     "/lib64",
     "/usr/lib64",
     "/lib/x86_64-linux-gnu",
@@ -33,12 +33,14 @@ def _search_directories(
     library_path: Iterable[str],
     cache_entries: Iterable[str],
     working_directory: Path,
+    default_library_paths: Iterable[str],
+    cached_libraries: Iterable[str],
+    inherited_rpaths: Iterable[tuple[Path, Mapping[str, Any]]],
 ) -> list[Path]:
-    origin = consumer.parent
     rpath = list(inspection.get("rpath", []))
     runpath = list(inspection.get("runpath", []))
 
-    def expand(value: str) -> Path:
+    def expand(value: str, origin: Path) -> Path:
         value = value.replace("${ORIGIN}", "$ORIGIN")
         value = value.replace("$ORIGIN", str(origin))
         if "$" in value:
@@ -48,20 +50,22 @@ def _search_directories(
         path = Path(value)
         return path if path.is_absolute() else working_directory / path
 
-    embedded = rpath if rpath and not runpath else runpath
-    ordered = []
-    if rpath and not runpath:
-        ordered.extend(embedded)
-        ordered.extend(library_path)
-    else:
-        ordered.extend(library_path)
-        ordered.extend(embedded)
+    local_rpath = [] if runpath else [expand(value, consumer.parent) for value in rpath]
+    ancestor_rpaths = [
+        expand(value, ancestor.resolve(strict=True).parent)
+        for ancestor, ancestor_inspection in inherited_rpaths
+        if ancestor_inspection.get("rpath") and not ancestor_inspection.get("runpath")
+        for value in ancestor_inspection["rpath"]
+    ]
+    local_runpath = [expand(value, consumer.parent) for value in runpath]
+    ordered = [*local_rpath, *ancestor_rpaths, *library_path, *local_runpath]
     ordered.extend(cache_entries)
-    ordered.extend(_DEFAULT_LIBRARY_PATHS)
+    ordered.extend(cached_libraries)
+    ordered.extend(default_library_paths)
     result = []
     seen = set()
     for value in ordered:
-        directory = expand(str(value)).resolve(strict=False)
+        directory = (value if isinstance(value, Path) else expand(str(value), consumer.parent)).resolve(strict=False)
         if directory not in seen:
             seen.add(directory)
             result.append(directory)
@@ -77,6 +81,9 @@ def resolve_library(
     library_path: Iterable[str] = (),
     cache_entries: Iterable[str] = (),
     working_directory: Path | None = None,
+    default_library_paths: Iterable[str] = DEFAULT_LIBRARY_PATHS,
+    cached_objects: Mapping[str, Iterable[str]] | None = None,
+    inherited_rpaths: Iterable[tuple[Path, Mapping[str, Any]]] = (),
 ) -> str:
     if not needed or "\0" in needed:
         raise ValueError("invalid empty loader dependency")
@@ -85,9 +92,11 @@ def resolve_library(
     if "/" in needed:
         candidates = [Path(needed) if Path(needed).is_absolute() else working_directory / needed]
     else:
+        cached_libraries = (cached_objects or {}).get(needed, ())
+        cached_paths = {Path(value).resolve(strict=False) for value in cached_libraries}
         candidates = [
-            directory / needed
-            for directory in _search_directories(consumer, inspection, library_path, cache_entries, working_directory)
+            directory if directory in cached_paths else directory / needed
+            for directory in _search_directories(consumer, inspection, library_path, cache_entries, working_directory, default_library_paths, cached_libraries, inherited_rpaths)
         ]
     for candidate in candidates:
         if not candidate.is_file():

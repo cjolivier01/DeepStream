@@ -33,6 +33,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 
 from scripts.rocm_binary_evidence import inspect_elf_bytes
+from scripts.rocm_execution import execute
 
 __all__ = ["inspect_oci_layout"]
 
@@ -398,6 +399,7 @@ def _read_regular_member(
     member: tarfile.TarInfo,
     label: str,
     capture_elf: bool,
+    capture_bytes: bool = False,
 ) -> tuple[str, bytes | None]:
     stream = archive.extractfile(member)
     _fail(stream is not None, f"cannot open physical tar member {label}")
@@ -416,8 +418,9 @@ def _read_regular_member(
                 digest.update(initial)
                 total += len(initial)
             is_elf = bytes(initial) == b"\x7fELF"
-            if capture_elf and is_elf:
-                _fail(member.size <= _MAX_ELF_BYTES, f"final ELF exceeds the {_MAX_ELF_BYTES}-byte inspection limit: {label}")
+            if (capture_elf and is_elf) or capture_bytes:
+                if capture_elf and is_elf:
+                    _fail(member.size <= _MAX_ELF_BYTES, f"final ELF exceeds the {_MAX_ELF_BYTES}-byte inspection limit: {label}")
                 captured = bytearray(initial)
             while True:
                 chunk = stream.read(_READ_CHUNK)
@@ -453,12 +456,14 @@ def _scan_layer(
     layer: dict[str, Any],
     layer_index: int,
     wanted_members: dict[int, dict[str, Any]] | None = None,
+    loader_content: set[tuple[int, int]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[int, bytes | None]]:
     descriptor = layer["descriptor"]
     digest = descriptor["digest"]
     label = f"OCI layer {layer_index} ({digest})"
     compression = _LAYER_MEDIA_TYPES[descriptor["mediaType"]]
     wanted_members = wanted_members or {}
+    loader_content = loader_content or set()
     operations: list[dict[str, Any]] = []
     retrieved: dict[int, bytes | None] = {}
     seen_paths: set[str] = set()
@@ -501,6 +506,7 @@ def _scan_layer(
                                 member,
                                 member_label,
                                 ordinal in wanted_members,
+                                path in {"etc/ld.so.cache", "etc/ld.so.preload"} or (layer_index, ordinal) in loader_content,
                             )
                             operation = {
                                 "path": path,
@@ -515,12 +521,13 @@ def _scan_layer(
                                     "member": ordinal,
                                 },
                             }
-                            if ordinal in wanted_members:
-                                wanted = wanted_members[ordinal]
-                                _fail(
-                                    wanted["digest"] == content_digest and wanted["size"] == member.size,
-                                    f"final file source changed in {member_label}",
-                                )
+                            if ordinal in wanted_members or path in {"etc/ld.so.cache", "etc/ld.so.preload"}:
+                                if ordinal in wanted_members:
+                                    wanted = wanted_members[ordinal]
+                                    _fail(
+                                        wanted["digest"] == content_digest and wanted["size"] == member.size,
+                                        f"final file source changed in {member_label}",
+                                    )
                                 retrieved[ordinal] = content
                         elif directory:
                             _fail(member.size == 0, f"directory tar member has payload data in {member_label}")
@@ -554,7 +561,7 @@ def _scan_layer(
         raise
     except (tarfile.TarError, EOFError, OSError, zlib.error, lzma.LZMAError, zstandard.ZstdError) as error:
         raise ValueError(f"invalid or unsupported {label}: {error}") from error
-    _fail(set(retrieved) == set(wanted_members), f"missing final file source members while rereading {label}")
+    _fail(set(wanted_members).issubset(retrieved), f"missing final file source members while rereading {label}")
     return operations, retrieved
 
 
@@ -628,7 +635,7 @@ def _validate_final_symlinks(rootfs: dict[str, dict[str, Any]]) -> None:
     for origin, entry in rootfs.items():
         if entry["type"] != "symlink":
             continue
-        pending = _resolved_link(origin, entry["target"], "symlink", "final rootfs")
+        pending = entry["target"]
         seen = {origin}
         while pending != ".":
             parts = pending.split("/")
@@ -643,7 +650,7 @@ def _validate_final_symlinks(rootfs: dict[str, dict[str, Any]]) -> None:
                 if target["type"] == "symlink":
                     _fail(prefix not in seen, f"symlink cycle in final rootfs: {origin}")
                     seen.add(prefix)
-                    resolved = _resolved_link(prefix, target["target"], "symlink", "final rootfs")
+                    resolved = target["target"]
                     if remainder:
                         combined = remainder if resolved == "." else posixpath.join(resolved, remainder)
                     else:
@@ -658,6 +665,40 @@ def _validate_final_symlinks(rootfs: dict[str, dict[str, Any]]) -> None:
             if restarted:
                 continue
             break
+
+
+def _final_regular_content(rootfs: dict[str, dict[str, Any]], path: str) -> tuple[tuple[int, int], str] | None:
+    pending = path
+    followed = False
+    seen = set()
+    while True:
+        parts = pending.split("/")
+        current = ""
+        restarted = False
+        for index, part in enumerate(parts):
+            current = part if not current else f"{current}/{part}"
+            entry = rootfs.get(current)
+            if entry is None:
+                if followed:
+                    raise ValueError(f"dangling loader path in final rootfs: {path}")
+                return None
+            if entry["type"] == "symlink":
+                _fail(current not in seen, f"loader-path symlink cycle in final rootfs: {path}")
+                seen.add(current)
+                target = entry["target"]
+                remainder = parts[index + 1:]
+                pending = posixpath.join(target, *remainder) if remainder else target
+                followed = True
+                restarted = True
+                break
+            if index < len(parts) - 1:
+                _fail(entry["type"] == "directory", f"nondirectory loader path component in final rootfs: {current}")
+            else:
+                _fail(entry["type"] in {"file", "hardlink"}, f"loader path is not a regular file in final rootfs: {path}")
+                content = entry["_content"]
+                return (content["layer"], content["member"]), current
+        if not restarted:
+            raise AssertionError("loader path resolution did not advance")
 
 
 def _validate_created(value: Any) -> str:
@@ -678,14 +719,65 @@ def _string_array_or_null(value: Any, label: str) -> list[str] | None:
     return list(values)
 
 
+def _inspect_loader_cache(data: bytes, execution_context: dict[str, Any] | None = None) -> dict[str, Any]:
+    tool = Path("/sbin/ldconfig").resolve(strict=True)
+    cache_digest = "sha256:" + hashlib.sha256(data).hexdigest()
+    _fail(execution_context is not None, "loader cache execution context required")
+    execution = execution_context.get("execution")
+    if execution is not None:
+        returncode = execution["exit_code"]
+        terminal = json.loads(Path(execution["terminal_path"]).read_text())
+        stdout = Path(terminal["stdout_path"]).read_text()
+        stderr = Path(terminal["stderr_path"]).read_text()
+        invocation = json.loads(Path(execution["invocation_path"]).read_text())
+        cache_path = Path(invocation["argv"][invocation["argv"].index("-C") + 1])
+        _fail("sha256:" + hashlib.sha256(cache_path.read_bytes()).hexdigest() == cache_digest, "loader cache content digest mismatch")
+    else:
+        evidence_root = Path(execution_context["evidence_root"])
+        cache = evidence_root / f"{hashlib.sha256(execution_context['execution_id'].encode()).hexdigest()[:24]}.ld.so.cache"
+        cache.write_bytes(data)
+        execution = execute(
+            [str(tool), "-p", "-C", str(cache)],
+            cwd=evidence_root,
+            evidence_root=evidence_root,
+            execution_id=execution_context["execution_id"],
+            acceptance_run_id=execution_context["acceptance_run_id"],
+            parent_execution_id=execution_context["parent_execution_id"],
+            environment=execution_context["environment"],
+            source_commit=execution_context.get("source_commit"),
+            source_tree_digest=execution_context.get("source_tree_digest"),
+        )
+        returncode = execution["exit_code"]
+        terminal = json.loads(Path(execution["terminal_path"]).read_text())
+        stdout = Path(terminal["stdout_path"]).read_text()
+        stderr = Path(terminal["stderr_path"]).read_text()
+    _fail(returncode == 0, f"cannot parse OCI loader cache: {stderr.strip()}")
+    objects = {}
+    for line in stdout.splitlines():
+        soname = line.partition("(")[0].strip()
+        target = line.partition(" => ")[2]
+        if target:
+            path = PurePosixPath(target)
+            _fail(soname and path.is_absolute() and ".." not in path.parts, f"invalid OCI loader cache target: {target!r}")
+            objects.setdefault(soname, []).append(path.as_posix().lstrip("/"))
+    return {
+        "tool_path": str(tool),
+        "tool_digest": "sha256:" + hashlib.sha256(tool.read_bytes()).hexdigest(),
+        "objects": objects,
+        "cache_digest": cache_digest,
+        "execution": execution,
+    }
+
+
 def inspect_oci_layout(
     root: Path,
     expected_image_id: str | None = None,
     expected_manifest_digest: str | None = None,
     *,
     expected_payload: dict[str, str] | None = None,
+    execution_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Inspect an OCI layout without extraction, network access, or subprocesses.
+    """Inspect an OCI layout without extraction or network access.
 
     Root and nested indexes are recursively resolved; exactly one manifest must
     satisfy linux/amd64 and any supplied image-id or manifest-digest constraint.
@@ -871,6 +963,9 @@ def inspect_oci_layout(
         operations, _ = _scan_layer(store, layer, layer["index"])
         _apply_layer(rootfs, operations, layer["index"])
     _validate_final_symlinks(rootfs)
+    cache_content = _final_regular_content(rootfs, "etc/ld.so.cache")
+    preload_content = _final_regular_content(rootfs, "etc/ld.so.preload")
+    loader_content = {content[0] for content in (cache_content, preload_content) if content is not None}
 
     content_paths: dict[tuple[int, int], list[str]] = {}
     contents: dict[tuple[int, int], dict[str, Any]] = {}
@@ -893,7 +988,7 @@ def inspect_oci_layout(
         }
         if not wanted:
             continue
-        _, retrieved = _scan_layer(store, layer, layer["index"], wanted)
+        _, retrieved = _scan_layer(store, layer, layer["index"], wanted, loader_content)
         for member, data in retrieved.items():
             final_bytes[(layer["index"], member)] = data
 
@@ -903,7 +998,9 @@ def inspect_oci_layout(
         if data is None:
             continue
         content = contents[key]
-        _fail(_digest_bytes(data) == content["digest"], f"final ELF digest changed during inspection: {content_paths[key]}")
+        _fail(_digest_bytes(data) == content["digest"], f"final content digest changed during inspection: {content_paths[key]}")
+        if not data.startswith(b"\x7fELF"):
+            continue
         layer = layers[key[0]]
         for path in sorted(content_paths[key]):
             inspection_path = (
@@ -960,6 +1057,11 @@ def inspect_oci_layout(
         if entry["type"] in {"file", "hardlink"}:
             file_digests[path] = entry["digest"]
 
+    cache_bytes = final_bytes.get(cache_content[0]) if cache_content is not None else None
+    preload_bytes = final_bytes.get(preload_content[0]) if preload_content is not None else None
+    _fail(cache_content is None or cache_bytes is not None, "failed to retrieve resolved loader cache")
+    _fail(preload_content is None or preload_bytes is not None, "failed to retrieve resolved loader preload")
+
     return {
         "image_id": image_id,
         "manifest_digest": manifest_descriptor["digest"],
@@ -986,6 +1088,9 @@ def inspect_oci_layout(
         ],
         "rootfs_entries": rootfs_entries,
         "file_digests": file_digests,
+        "loader_cache_present": cache_content is not None,
+        "loader_cache": _inspect_loader_cache(cache_bytes, execution_context) if execution_context is not None and cache_bytes is not None else None,
+        "ld_preload": preload_bytes.decode() if preload_bytes is not None else None,
         "entrypoint": entrypoint,
         "cmd": cmd,
         "environment": environment,

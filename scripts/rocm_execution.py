@@ -79,6 +79,36 @@ def _container_command(value: Iterable[str] | str | None) -> tuple[str | None, l
     return shlex.join(arguments), arguments
 
 
+def _namespace_identities(pid: int | str) -> dict[str, str]:
+    result = {}
+    for name in ("uts", "mnt"):
+        try:
+            result[name] = os.readlink(f"/proc/{pid}/ns/{name}")
+        except OSError:
+            continue
+    return result
+
+
+def _terminate_observed_process(process: subprocess.Popen) -> None:
+    try:
+        process.terminate()
+    except ProcessLookupError:
+        pass
+    except Exception:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+    try:
+        process.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+        process.wait()
+
+
 def execute(
     argv: Iterable[str],
     *,
@@ -180,6 +210,9 @@ def execute(
     with stdout_path.open("wb") as stdout_stream, stderr_path.open("wb") as stderr_stream:
         invocation_digest = _write_json(invocation_path, invocation)
         process = None
+        process_namespaces = {}
+        process_exit_monotonic_ns = None
+        process_exit_wall_ns = None
         observer_error = None
         spawn_error = None
         try:
@@ -197,7 +230,13 @@ def execute(
                     on_spawn(process)
                 except Exception as error:
                     observer_error = f"{type(error).__name__}: {error}"
+                    _terminate_observed_process(process)
+            process_namespaces = _namespace_identities(process.pid)
             returncode = process.wait()
+            process_exit_monotonic_ns = time.monotonic_ns()
+            process_exit_wall_ns = time.time_ns()
+            if observer_error is not None and returncode == 0:
+                returncode = 1
             if on_complete is not None:
                 try:
                     on_complete(process)
@@ -220,6 +259,11 @@ def execute(
             "wall_duration_ns": ended_wall_ns - started_wall_ns,
             "monotonic_duration_ns": ended_monotonic_ns - started_monotonic_ns,
             "spawned": process is not None,
+            "process_id": process.pid if process is not None else None,
+            "process_namespaces": process_namespaces,
+            "process_exit_monotonic_ns": process_exit_monotonic_ns,
+            "process_exit_wall_ns": process_exit_wall_ns,
+            "runner_namespaces": _namespace_identities("self"),
             "spawn_error": spawn_error,
             "observer_error": observer_error,
             "exit_code": returncode,
@@ -364,6 +408,8 @@ def validate_execution_record(
         raise ValueError(f"execution stderr digest mismatch for {execution_id}")
     if invocation["started_wall_ns"] > terminal["ended_wall_ns"] or invocation["started_monotonic_ns"] > terminal["ended_monotonic_ns"]:
         raise ValueError(f"execution time ordering mismatch for {execution_id}")
+    if terminal.get("process_exit_monotonic_ns") is not None and not invocation["started_monotonic_ns"] <= terminal["process_exit_monotonic_ns"] <= terminal["ended_monotonic_ns"]:
+        raise ValueError(f"execution process-exit interval mismatch for {execution_id}")
     if terminal["wall_duration_ns"] != terminal["ended_wall_ns"] - invocation["started_wall_ns"]:
         raise ValueError(f"execution wall interval mismatch for {execution_id}")
     if terminal["monotonic_duration_ns"] != terminal["ended_monotonic_ns"] - invocation["started_monotonic_ns"]:
@@ -372,8 +418,12 @@ def validate_execution_record(
         raise ValueError(f"invalid execution exit status for {execution_id}")
     if not isinstance(record["exit_code"], int) or isinstance(record["exit_code"], bool):
         raise ValueError(f"invalid outer execution exit status for {execution_id}")
+    if terminal["spawned"] is True and (not isinstance(terminal.get("process_id"), int) or isinstance(terminal["process_id"], bool) or terminal["process_id"] <= 0):
+        raise ValueError(f"invalid execution process identity for {execution_id}")
     if record["exit_code"] != terminal["exit_code"] or terminal["spawn_error"] is not None or terminal["spawned"] is not True:
         raise ValueError(f"execution terminal status mismatch for {execution_id}")
+    if terminal.get("observer_error") is not None:
+        raise ValueError(f"execution observer failure for {execution_id}: {terminal['observer_error']}")
     if require_success and terminal["exit_code"] != 0:
         detail = f": {terminal['observer_error']}" if terminal.get("observer_error") else ""
         raise ValueError(f"unsuccessful execution for {execution_id}{detail}")

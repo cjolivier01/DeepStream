@@ -108,6 +108,9 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
         for path in expected_files:
             if before_files.get(path) == expected_files[path]:
                 raise ValueError(f"acceptance method {method_id} did not produce {path}")
+        for path, target in expected_links.items():
+            if before_links.get(path) == target:
+                raise ValueError(f"acceptance method {method_id} did not produce symlink {path}")
         record = {
             "id": method_id,
             "kind": method["kind"],

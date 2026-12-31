@@ -960,6 +960,7 @@ def _classifier_metric(
         total = len(selected)
         reference_correct = sum(item["reference"] == item["annotation"] for item in selected)
         amd_correct = sum(item["amd"] == item["annotation"] for item in selected)
+        _fail(total > 0, f"undefined classifier accuracy for {class_name or 'overall'} scope with zero annotations")
         return reference_correct / total, amd_correct / total, total, reference_correct, amd_correct
 
     if scope == "overall":
@@ -1089,6 +1090,10 @@ def _frame_sort_key(frame_id: int | str) -> tuple[int, Any]:
     return (0, frame_id) if isinstance(frame_id, int) else (1, frame_id)
 
 
+def _tracker_identity(frame: dict[str, Any], track: dict[str, Any]) -> tuple[Any, Any]:
+    return frame["sequence_id"], track["track_id"]
+
+
 def _tracker_records(
     records: list[dict[str, Any]],
     classifications: dict[str, dict[str, int]],
@@ -1099,11 +1104,12 @@ def _tracker_records(
     frame_ids = set()
     for index, record in enumerate(records):
         path = f"collection.records[{index}]"
+        sequence_id = _frame_id(record.get("sequence_id", record.get("source_id", "default")), f"{path}.sequence_id")
         frame_id = _frame_id(_field(record, "frame_id", path), f"{path}.frame_id")
-        frame_key = (type(frame_id), frame_id)
-        _fail(frame_key not in frame_ids, f"duplicate tracker frame_id {frame_id!r}")
+        frame_key = (sequence_id, type(frame_id), frame_id)
+        _fail(frame_key not in frame_ids, f"duplicate tracker frame_id {frame_id!r} in sequence {sequence_id!r}")
         frame_ids.add(frame_key)
-        frame = {"id": record["id"], "frame_id": frame_id}
+        frame = {"id": record["id"], "sequence_id": sequence_id, "frame_id": frame_id}
         for side in ("reference", "amd", "annotation"):
             tracks = _list(_field(record, side, path), f"{path}.{side}")
             frame[side] = [
@@ -1113,7 +1119,7 @@ def _tracker_records(
             identities = [track["track_id"] for track in frame[side]]
             _fail(len(identities) == len(set(identities)), f"duplicate track identity at {path}.{side}")
         frames.append(frame)
-    frames.sort(key=lambda frame: _frame_sort_key(frame["frame_id"]))
+    frames.sort(key=lambda frame: (_frame_sort_key(frame["sequence_id"]), _frame_sort_key(frame["frame_id"])))
     _fail(sum(len(frame["annotation"]) for frame in frames) > 0, "tracker collection has no ground-truth trajectories")
     return frames
 
@@ -1122,7 +1128,8 @@ def _match_frame(
     ground_truth: list[dict[str, Any]],
     predictions: list[dict[str, Any]],
     threshold: float,
-    previous_matches: dict[str, str] | None = None,
+    previous_matches: dict[tuple[Any, Any], tuple[Any, Any]] | None = None,
+    sequence_id: Any = "default",
 ) -> list[tuple[int, int, float]]:
     if not ground_truth or not predictions:
         return []
@@ -1140,7 +1147,7 @@ def _match_frame(
             if overlap < threshold:
                 continue
             prediction_id = prediction_track["track_id"]
-            continuity = previous_matches.get(ground_truth_id) == prediction_id
+            continuity = previous_matches.get((sequence_id, ground_truth_id)) == (sequence_id, prediction_id)
             cost[row][column] = -(overlap + (continuity_bonus if continuity else 0.0))
             eligible[(row, column)] = (ground_truth_index, prediction_index, overlap)
     assignment = _hungarian(cost)
@@ -1240,7 +1247,7 @@ def _hota_assignments(
     for row, (ground_truth_index, ground_truth_track) in enumerate(ordered_ground_truth):
         for column, (prediction_index, prediction_track) in enumerate(ordered_predictions):
             similarity = _iou(ground_truth_track["box"], prediction_track["box"])
-            key = (ground_truth_track["track_id"], prediction_track["track_id"])
+            key = (_tracker_identity(frame, ground_truth_track), _tracker_identity(frame, prediction_track))
             cost[row][column] = -global_alignment.get(key, 0.0) * similarity if similarity >= alpha else 0.0
             similarities[(row, column)] = (ground_truth_index, prediction_index, similarity)
     assignment = _hungarian(cost)
@@ -1271,7 +1278,7 @@ def _hota(
                 similarity = similarities[ground_truth_index][prediction_index]
                 denominator = row_sums[ground_truth_index] + column_sums[prediction_index] - similarity
                 if denominator > 0 and similarity > 0:
-                    key = (ground_truth_track["track_id"], prediction_track["track_id"])
+                    key = (_tracker_identity(frame, ground_truth_track), _tracker_identity(frame, prediction_track))
                     potential_matches[key] = potential_matches.get(key, 0.0) + similarity / denominator
     global_alignment = {}
     for (ground_truth_id, prediction_id), potential in potential_matches.items():
@@ -1288,7 +1295,7 @@ def _hota(
             matches = assignments
             matched_total += len(matches)
             for ground_truth_index, prediction_index, _ in matches:
-                key = (frame["annotation"][ground_truth_index]["track_id"], frame[side][prediction_index]["track_id"])
+                key = (_tracker_identity(frame, frame["annotation"][ground_truth_index]), _tracker_identity(frame, frame[side][prediction_index]))
                 association_counts[key] = association_counts.get(key, 0) + 1
         misses = ground_truth_total - matched_total
         false_positives = prediction_total - matched_total
@@ -1322,24 +1329,24 @@ def _tracker_backend(
         ground_truth = frame["annotation"]
         predictions = frame[side]
         for track in ground_truth:
-            identity = track["track_id"]
+            identity = _tracker_identity(frame, track)
             ground_truth_occurrences[identity] = ground_truth_occurrences.get(identity, 0) + 1
         for track in predictions:
-            identity = track["track_id"]
+            identity = _tracker_identity(frame, track)
             prediction_occurrences[identity] = prediction_occurrences.get(identity, 0) + 1
         for ground_truth_track in ground_truth:
             for prediction_track in predictions:
                 if _iou(ground_truth_track["box"], prediction_track["box"]) >= threshold:
-                    key = (ground_truth_track["track_id"], prediction_track["track_id"])
+                    key = (_tracker_identity(frame, ground_truth_track), _tracker_identity(frame, prediction_track))
                     identity_overlaps[key] = identity_overlaps.get(key, 0) + 1
         if not ground_truth or not predictions:
             continue
-        matches = _match_frame(ground_truth, predictions, threshold, previous_matches)
+        matches = _match_frame(ground_truth, predictions, threshold, previous_matches, frame["sequence_id"])
         matched_total += len(matches)
         current_matches = {}
         for ground_truth_index, prediction_index, _ in matches:
-            ground_truth_id = ground_truth[ground_truth_index]["track_id"]
-            prediction_id = predictions[prediction_index]["track_id"]
+            ground_truth_id = _tracker_identity(frame, ground_truth[ground_truth_index])
+            prediction_id = _tracker_identity(frame, predictions[prediction_index])
             if ground_truth_id in last_matched and last_matched[ground_truth_id] != prediction_id:
                 id_switches += 1
             current_matches[ground_truth_id] = prediction_id
@@ -1347,8 +1354,9 @@ def _tracker_backend(
         previous_matches = current_matches
     misses = ground_truth_total - matched_total
     false_positives = prediction_total - matched_total
-    ground_truth_ids = sorted(ground_truth_occurrences)
-    prediction_ids = sorted(prediction_occurrences)
+    identity_sort = lambda identity: (_frame_sort_key(identity[0]), _frame_sort_key(identity[1]))
+    ground_truth_ids = sorted(ground_truth_occurrences, key=identity_sort)
+    prediction_ids = sorted(prediction_occurrences, key=identity_sort)
     identity_tp = _identity_counts(ground_truth_ids, prediction_ids, identity_overlaps)
     identity_fp = prediction_total - identity_tp
     identity_fn = ground_truth_total - identity_tp

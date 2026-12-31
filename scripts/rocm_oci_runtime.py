@@ -12,6 +12,7 @@ import lzma
 import os
 import re
 import shlex
+import shutil
 import stat
 import tarfile
 import time
@@ -277,7 +278,7 @@ def _extract_oci_archive(archive_path: Path, layout_path: Path) -> None:
                 if name in files or name in directories:
                     raise ValueError(f"duplicate OCI archive member {name}")
                 parent = PurePosixPath(name).parent
-                ancestors = [parent, *list(parent.parents)]
+                ancestors = [*reversed(list(parent.parents)), parent]
                 for ancestor in ancestors:
                     relative = ancestor.as_posix()
                     if relative in {"", "."}:
@@ -408,7 +409,15 @@ def build_image(
         raise ValueError("OCI build context or definition changed during the build")
     archive_digest = file_digest(archive)
     _extract_oci_archive(archive, layout)
-    inspection = inspect_oci_layout(layout)
+    inspection = inspect_oci_layout(layout, execution_context={
+        "evidence_root": evidence_root,
+        "execution_id": f"{execution_id}-loader-cache",
+        "acceptance_run_id": acceptance_run_id,
+        "parent_execution_id": execution_id,
+        "environment": environment_map,
+        "source_commit": source_commit,
+        "source_tree_digest": source_tree_digest,
+    })
     layout_digest, _ = _tree_identity(layout)
     references = _image_reference_annotations(inspection)
     if references and image_reference not in references:
@@ -602,11 +611,35 @@ def _verify_inspected_confinement(inspection: dict[str, Any]) -> None:
         raise ValueError("inspected container lacks no-new-privileges")
 
 
+def _verify_cidfile_container_id(cidfile: Path, container_id: str) -> None:
+    try:
+        cidfile_container_id = cidfile.read_text().strip()
+    except OSError as error:
+        raise ValueError(f"cannot read OCI cidfile {cidfile}: {error}") from error
+    if cidfile_container_id != container_id:
+        raise ValueError(f"OCI cidfile container identity mismatch: {cidfile_container_id!r} != {container_id!r}")
+
+
+def _verify_inspected_container_identity(
+    inspection: Mapping[str, Any],
+    *,
+    container_id: str,
+    resolved_image_id: str,
+    cidfile: Path,
+) -> None:
+    if inspection.get("Image") != resolved_image_id:
+        raise ValueError(f"inspected container image identity mismatch: {inspection.get('Image')!r} != {resolved_image_id!r}")
+    if inspection.get("Id") != container_id:
+        raise ValueError(f"inspected container identity mismatch: {inspection.get('Id')!r} != {container_id!r}")
+    _verify_cidfile_container_id(cidfile, container_id)
+
+
 def _inspect_container_on_spawn(
     process: Any,
     *,
     docker: str,
     cidfile: Path,
+    resolved_image_id: str,
     evidence_root: Path,
     execution_id: str,
     acceptance_run_id: str,
@@ -654,6 +687,12 @@ def _inspect_container_on_spawn(
             raise ValueError("docker container inspect did not return exactly one object")
         inspection = values[0]
         observed["inspection"] = inspection
+        _verify_inspected_container_identity(
+            inspection,
+            container_id=container_id,
+            resolved_image_id=resolved_image_id,
+            cidfile=cidfile,
+        )
         observed["namespaces"] = _namespace_snapshot(inspection)
         _verify_inspected_confinement(inspection)
         observed["confinement_verified"] = True
@@ -676,8 +715,368 @@ def _manifest_from_image_inspection(inspection: Mapping[str, Any]) -> str | None
     return None
 
 
-def _load_oci_descriptors(layout: Path, expected_manifest_digest: str | None) -> dict[str, Any]:
-    return inspect_oci_layout(layout, expected_manifest_digest=expected_manifest_digest)
+def _load_oci_descriptors(layout: Path, expected_manifest_digest: str | None, execution_context: dict[str, Any] | None = None) -> dict[str, Any]:
+    return inspect_oci_layout(layout, expected_manifest_digest=expected_manifest_digest, execution_context=execution_context)
+
+
+def _read_docker_archive_entry(source: tarfile.TarFile, image: str) -> dict[str, Any] | None:
+    members = {}
+    for member in source.getmembers():
+        name = _archive_member_name(member.name)
+        if name is None:
+            if not member.isdir():
+                raise ValueError("Docker image archive has a non-directory root member")
+            continue
+        if name in members:
+            raise ValueError(f"duplicate Docker archive member {name}")
+        if not member.isfile() and not member.isdir():
+            raise ValueError(f"non-regular Docker archive member {name}")
+        members[name] = member
+    if "manifest.json" not in members:
+        return None
+
+    def read(name: Any) -> bytes:
+        if not isinstance(name, str):
+            raise ValueError("Docker archive member names must be strings")
+        member = members.get(name)
+        if member is None or not member.isfile():
+            raise ValueError(f"missing regular Docker archive member {name}")
+        stream = source.extractfile(member)
+        if stream is None:
+            raise ValueError(f"cannot read Docker archive member {name}")
+        with stream:
+            content = stream.read()
+        if len(content) != member.size:
+            raise ValueError(f"truncated Docker archive member {name}")
+        return content
+
+    manifest_bytes = read("manifest.json")
+    manifest_document = json.loads(manifest_bytes)
+    if not isinstance(manifest_document, list) or len(manifest_document) != 1 or not isinstance(manifest_document[0], dict):
+        raise ValueError("Docker image archive must contain exactly one image")
+    entry = manifest_document[0]
+    tags = entry.get("RepoTags")
+    if not isinstance(tags, list) or any(not isinstance(tag, str) or not tag for tag in tags) or image not in tags:
+        raise ValueError(f"Docker archive does not contain the selected image reference {image}")
+    config_bytes = read(entry.get("Config"))
+    config = json.loads(config_bytes)
+    if not isinstance(config, dict) or config.get("architecture") != "amd64" or config.get("os") != "linux":
+        raise ValueError("Docker image archive is not linux/amd64")
+    config_digest = "sha256:" + hashlib.sha256(config_bytes).hexdigest()
+    layers = entry.get("Layers")
+    if not isinstance(layers, list) or any(not isinstance(layer, str) or not layer for layer in layers):
+        raise ValueError("Docker image layers must be an array of member names")
+    layer_digests = []
+    for layer_name in layers:
+        layer_bytes = read(layer_name)
+        layer_digests.append("sha256:" + hashlib.sha256(layer_bytes).hexdigest())
+    layer_members = [members[layer_name].name for layer_name in layers]
+    if config.get("rootfs", {}).get("diff_ids") != layer_digests:
+        raise ValueError("Docker image config diff IDs do not match physical layers")
+    repository_tags = {}
+    if "repositories" in members:
+        repositories = json.loads(read("repositories"))
+        if not isinstance(repositories, dict):
+            raise ValueError("Docker repositories metadata must be an object")
+        repository_tags = {
+            f"{repository}:{tag}": image_id
+            for repository, values in repositories.items()
+            if isinstance(values, dict)
+            for tag, image_id in values.items()
+        }
+        if set(repository_tags) != set(tags) or any(not isinstance(image_id, str) or not image_id for image_id in repository_tags.values()):
+            raise ValueError("Docker repositories metadata does not cover the manifest tags")
+    return {
+        "manifest_digest": "sha256:" + hashlib.sha256(manifest_bytes).hexdigest(),
+        "entry": entry,
+        "config_bytes": config_bytes,
+        "config_digest": config_digest,
+        "layer_digests": layer_digests,
+        "layer_members": layer_members,
+        "repository_ids": repository_tags,
+    }
+
+
+def _discard_docker_legacy_blobs(layout: Path, docker_layers: list[str]) -> list[dict[str, Any]]:
+    blobs = layout / "blobs" / "sha256"
+    index_bytes = (layout / "index.json").read_bytes()
+    if len(index_bytes) > 16 * 1024 * 1024:
+        raise ValueError("OCI index exceeds the archive-adaptation inspection limit")
+    index = json.loads(index_bytes)
+    if not isinstance(index, dict) or not isinstance(index.get("manifests"), list):
+        raise ValueError("OCI archive index must contain a manifests array")
+    pending = list(index["manifests"])
+    referenced = set()
+    visited = set()
+    while pending:
+        descriptor = pending.pop()
+        if not isinstance(descriptor, dict) or not isinstance(descriptor.get("digest"), str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", descriptor["digest"]):
+            raise ValueError("invalid descriptor in OCI archive adaptation")
+        digest = descriptor["digest"]
+        referenced.add(digest)
+        if digest in visited:
+            continue
+        visited.add(digest)
+        if len(visited) > 10000:
+            raise ValueError("OCI archive descriptor graph exceeds the adaptation limit")
+        media_type = descriptor.get("mediaType")
+        if media_type not in {
+            "application/vnd.oci.image.index.v1+json",
+            "application/vnd.oci.image.manifest.v1+json",
+            "application/vnd.docker.distribution.manifest.list.v2+json",
+            "application/vnd.docker.distribution.manifest.v2+json",
+        }:
+            continue
+        path = blobs / digest.removeprefix("sha256:")
+        if not path.is_file() or path.stat().st_size > 16 * 1024 * 1024:
+            raise ValueError(f"missing or oversized OCI descriptor {digest}")
+        document = json.loads(path.read_bytes())
+        if not isinstance(document, dict):
+            raise ValueError(f"OCI descriptor {digest} must contain an object")
+        if media_type in {"application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json"}:
+            children = document.get("manifests")
+            if not isinstance(children, list):
+                raise ValueError(f"OCI index {digest} lacks a manifests array")
+            pending.extend(children)
+        else:
+            config = document.get("config")
+            layers = document.get("layers")
+            if not isinstance(config, dict) or not isinstance(layers, list):
+                raise ValueError(f"OCI manifest {digest} lacks config or layers")
+            pending.append(config)
+            for layer in layers:
+                if not isinstance(layer, dict) or not isinstance(layer.get("digest"), str):
+                    raise ValueError(f"OCI manifest {digest} has an invalid layer descriptor")
+                referenced.add(layer["digest"])
+    discarded = []
+    for path in sorted(blobs.iterdir()):
+        if not path.is_file() or not re.fullmatch(r"[0-9a-f]{64}", path.name):
+            raise ValueError(f"invalid physical OCI blob name {path.name}")
+        digest = "sha256:" + path.name
+        if digest in referenced:
+            continue
+        size = path.stat().st_size
+        if file_digest(path) != digest:
+            raise ValueError(f"physical OCI blob digest mismatch: {digest}")
+        if digest in docker_layers:
+            kind = "docker-uncompressed-layer"
+        else:
+            if size > 16 * 1024 * 1024:
+                raise ValueError(f"unreferenced Docker compatibility blob is too large: {digest}")
+            content = path.read_bytes()
+            try:
+                document = json.loads(content)
+            except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                raise ValueError(f"unrecognized unreferenced blob in hybrid archive: {digest}") from error
+            legacy_config = (
+                isinstance(document, dict)
+                and isinstance(document.get("id"), str)
+                and isinstance(document.get("created"), str)
+                and isinstance(document.get("config"), dict)
+                and isinstance(document.get("container_config"), dict)
+                and document.get("architecture") == "amd64"
+                and document.get("os") == "linux"
+                and "rootfs" not in document
+            )
+            legacy_manifest = (
+                isinstance(document, dict)
+                and document.get("schemaVersion") == 2
+                and document.get("mediaType") == "application/vnd.docker.distribution.manifest.v2+json"
+                and isinstance(document.get("config"), dict)
+                and document["config"].get("digest") in referenced
+                and isinstance(document.get("layers"), list)
+                and all(isinstance(layer, dict) and layer.get("digest") in referenced for layer in document["layers"])
+            )
+            if legacy_config:
+                kind = "legacy-docker-config"
+            elif legacy_manifest:
+                kind = "legacy-docker-manifest"
+            else:
+                raise ValueError(f"unrecognized unreferenced blob in hybrid archive: {digest}")
+        discarded.append({"digest": digest, "size": size, "kind": kind})
+        path.unlink()
+    return discarded
+
+
+def _prepare_oci_archive_layout(archive: Path, image: str, layout: Path) -> dict[str, Any] | None:
+    with tarfile.open(archive, "r:*") as source:
+        docker = _read_docker_archive_entry(source, image)
+        names = {_archive_member_name(member.name) for member in source.getmembers()}
+        if "oci-layout" not in names:
+            if docker is None:
+                raise ValueError("image archive has neither OCI layout nor Docker manifest metadata")
+            blobs = layout / "blobs" / "sha256"
+            blobs.mkdir(parents=True)
+            (blobs / docker["config_digest"].removeprefix("sha256:")).write_bytes(docker["config_bytes"])
+            layer_descriptors = []
+            for layer_name, layer_digest in zip(docker["layer_members"], docker["layer_digests"], strict=True):
+                layer_bytes = source.extractfile(layer_name).read()
+                if "sha256:" + hashlib.sha256(layer_bytes).hexdigest() != layer_digest:
+                    raise ValueError("Docker image layer changed while normalizing the archive")
+                (blobs / layer_digest.removeprefix("sha256:")).write_bytes(layer_bytes)
+                layer_descriptors.append({
+                    "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                    "digest": layer_digest,
+                    "size": len(layer_bytes),
+                })
+            manifest = {
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": {
+                    "mediaType": "application/vnd.oci.image.config.v1+json",
+                    "digest": docker["config_digest"],
+                    "size": len(docker["config_bytes"]),
+                },
+                "layers": layer_descriptors,
+            }
+            manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+            manifest_digest = "sha256:" + hashlib.sha256(manifest_bytes).hexdigest()
+            (blobs / manifest_digest.removeprefix("sha256:")).write_bytes(manifest_bytes)
+            index = {
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "manifests": [{
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": manifest_digest,
+                    "size": len(manifest_bytes),
+                    "platform": {"os": "linux", "architecture": "amd64"},
+                    "annotations": {"org.opencontainers.image.ref.name": image},
+                }],
+            }
+            (layout / "index.json").write_bytes(json.dumps(index, sort_keys=True, separators=(",", ":")).encode())
+            (layout / "oci-layout").write_text('{"imageLayoutVersion":"1.0.0"}')
+            docker["archive_format"] = "docker"
+            return docker
+        _extract_oci_archive(archive, layout)
+    if docker is not None:
+        unexpected = {path.name for path in layout.iterdir()} - {"blobs", "index.json", "oci-layout", "manifest.json", "repositories"}
+        if unexpected:
+            raise ValueError(f"unexpected entries in hybrid Docker/OCI archive: {sorted(unexpected)}")
+        (layout / "manifest.json").unlink()
+        if (layout / "repositories").exists():
+            (layout / "repositories").unlink()
+        docker["legacy_blobs"] = _discard_docker_legacy_blobs(layout, docker["layer_digests"])
+        index_path = layout / "index.json"
+        docker["source_index_digest"] = file_digest(index_path)
+        index = json.loads(index_path.read_bytes())
+        manifests = index.get("manifests")
+        docker["index_platform_inferred"] = False
+        if (
+            isinstance(manifests, list)
+            and len(manifests) == 1
+            and isinstance(manifests[0], dict)
+            and "platform" not in manifests[0]
+        ):
+            manifests[0]["platform"] = {"os": "linux", "architecture": "amd64"}
+            index_path.write_bytes(json.dumps(index, sort_keys=True, separators=(",", ":")).encode())
+            docker["index_platform_inferred"] = True
+        docker["archive_format"] = "hybrid"
+    return docker
+
+
+def _validate_docker_oci_equivalence(inspection: dict[str, Any], docker: dict[str, Any] | None) -> None:
+    if docker is None:
+        return
+    if inspection["config_digest"] != docker["config_digest"] or inspection["diff_ids"] != docker["layer_digests"]:
+        raise ValueError("Docker and OCI archive representations select different image content")
+    layer_sources = docker["entry"].get("LayerSources")
+    if layer_sources is not None:
+        expected_sources = {
+            descriptor["digest"]: {
+                "mediaType": descriptor["mediaType"],
+                "size": descriptor["size"],
+                "digest": descriptor["digest"],
+            }
+            for descriptor in inspection["layer_descriptors"]
+        }
+        if layer_sources != expected_sources:
+            raise ValueError("Docker LayerSources do not match the selected OCI layer descriptors")
+
+
+def _inspect_oci_archive(
+    archive: Path,
+    image: str,
+    *,
+    evidence_root: Path,
+    execution_id: str,
+    acceptance_run_id: str,
+    expected_manifest_digest: str | None,
+    expected_config_digest: str | None,
+    execution_context: dict[str, Any] | None = None,
+    output_layout: Path | None = None,
+) -> dict[str, Any]:
+    identity = hashlib.sha256(execution_id.encode()).hexdigest()[:24]
+    layout = _require_new_output(output_layout or evidence_root / f"{identity}.oci-load-layout", "OCI load layout")
+    docker = _prepare_oci_archive_layout(archive, image, layout)
+    inspection = _load_oci_descriptors(layout, expected_manifest_digest, execution_context)
+    if expected_config_digest is not None and inspection["config_digest"] != expected_config_digest:
+        raise ValueError("OCI load config digest does not match the selected run identity")
+    _validate_docker_oci_equivalence(inspection, docker)
+    references = _image_reference_annotations(inspection)
+    if references and image not in references and docker is None:
+        raise ValueError(f"OCI archive does not annotate the selected image reference {image}")
+    inspection_path = evidence_root / f"{identity}.oci-load-inspection.json"
+    _write_record(inspection_path, {
+        "schema_version": _OCI_RUNTIME_SCHEMA_VERSION,
+        "record_type": "oci_load_inspection",
+        "execution_id": execution_id,
+        "acceptance_run_id": acceptance_run_id,
+        "inspection": inspection,
+    })
+    docker_evidence = None
+    if docker is not None:
+        docker_evidence = {
+            key: value for key, value in docker.items()
+            if key not in {"config_bytes", "layer_members"}
+        }
+    return {
+        "oci_layout_path": str(layout),
+        "oci_inspection_path": str(inspection_path),
+        "oci_inspection_digest": file_digest(inspection_path),
+        "image_manifest_digest": inspection["manifest_digest"],
+        "image_config_digest": inspection["config_digest"],
+        "layer_digests": inspection["layer_digests"],
+        "diff_ids": inspection["diff_ids"],
+        "archive_format": docker["archive_format"] if docker is not None else "oci",
+        "docker_archive": docker_evidence,
+        "inspection": inspection,
+    }
+
+
+def _reset_oci_load_outputs(evidence_root: Path, execution_id: str) -> None:
+    identity = hashlib.sha256(execution_id.encode()).hexdigest()[:24]
+    layout = evidence_root / f"{identity}.oci-load-layout"
+    work = evidence_root / f"{identity}.docker-load-input"
+    docker_archive = evidence_root / f"{identity}.docker-load.tar"
+    inspection_path = evidence_root / f"{identity}.oci-load-inspection.json"
+    outputs = (layout, work, docker_archive)
+    if not any(path.exists() or path.is_symlink() for path in (*outputs, inspection_path)):
+        return
+    record_path = _evidence_path(evidence_root, execution_id, "oci-run")
+    if not record_path.is_file():
+        raise ValueError(f"cannot replace OCI load outputs without their owning runtime record: {record_path}")
+    previous = json.loads(record_path.read_text())
+    archive = previous.get("archive_inspection") or {}
+    if (
+        previous.get("record_type") != "oci_container_run"
+        or previous.get("execution_id") != execution_id
+        or archive.get("oci_layout_path") != str(layout)
+        or archive.get("oci_inspection_path") != str(inspection_path)
+    ):
+        raise ValueError(f"existing OCI load outputs are not owned by execution {execution_id}")
+    conversion = previous.get("docker_load_conversion") or {}
+    if (work.exists() or work.is_symlink() or docker_archive.exists() or docker_archive.is_symlink()) and (
+        conversion.get("docker_archive_path") != str(docker_archive)
+        or any(layer.get("docker_layer_path") != str(work / f"{index}-{layer['source_digest'].removeprefix('sha256:')}.tar") for index, layer in enumerate(conversion.get("layers", [])))
+    ):
+        raise ValueError(f"existing Docker load outputs are not owned by execution {execution_id}")
+    for path in (*outputs, inspection_path):
+        if path.is_symlink() or (path.exists() and not path.is_dir() and not path.is_file()):
+            raise ValueError(f"refusing to replace unexpected OCI evidence path: {path}")
+        if path.is_dir():
+            shutil.rmtree(path)
+        elif path.exists():
+            path.unlink()
 
 
 def _docker_archive_from_oci(
@@ -689,16 +1088,23 @@ def _docker_archive_from_oci(
     acceptance_run_id: str,
     expected_manifest_digest: str | None,
     expected_config_digest: str | None,
+    execution_context: dict[str, Any] | None = None,
+    archive_evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     identity = hashlib.sha256(execution_id.encode()).hexdigest()[:24]
-    layout = _require_new_output(evidence_root / f"{identity}.oci-load-layout", "OCI load layout")
-    _extract_oci_archive(archive, layout)
-    inspection = _load_oci_descriptors(layout, expected_manifest_digest)
-    if expected_config_digest is not None and inspection["config_digest"] != expected_config_digest:
-        raise ValueError("OCI load config digest does not match the selected run identity")
-    references = _image_reference_annotations(inspection)
-    if references and image not in references:
-        raise ValueError(f"OCI archive does not annotate the selected image reference {image}")
+    if archive_evidence is None:
+        archive_evidence = _inspect_oci_archive(
+            archive,
+            image,
+            evidence_root=evidence_root,
+            execution_id=execution_id,
+            acceptance_run_id=acceptance_run_id,
+            expected_manifest_digest=expected_manifest_digest,
+            expected_config_digest=expected_config_digest,
+            execution_context=execution_context,
+        )
+    layout = Path(archive_evidence["oci_layout_path"])
+    inspection = archive_evidence["inspection"]
     work = _require_new_output(evidence_root / f"{identity}.docker-load-input", "Docker load input directory")
     work.mkdir()
     config_hex = inspection["config_digest"].removeprefix("sha256:")
@@ -829,13 +1235,36 @@ def _run_container(
         source_commit=source_commit,
         source_tree_digest=source_tree_digest,
     )
+    docker = runtime_identity["docker_cli_path"]
     load_execution = None
     native_oci_load_execution = None
     load_conversion = None
     archive_identity = None
+    archive_inspection = None
     if image_archive is not None:
         resolved_archive = Path(image_archive).resolve(strict=True)
         archive_identity = {"path": str(resolved_archive), "digest": file_digest(resolved_archive)}
+        _reset_oci_load_outputs(evidence_root, execution_id)
+        archive_inspection = _inspect_oci_archive(
+            resolved_archive,
+            image,
+            evidence_root=evidence_root,
+            execution_id=execution_id,
+            acceptance_run_id=acceptance_run_id,
+            expected_manifest_digest=image_manifest_digest,
+            expected_config_digest=image_config_digest,
+            execution_context={
+                "evidence_root": evidence_root,
+                "execution_id": f"{execution_id}-loader-cache",
+                "acceptance_run_id": acceptance_run_id,
+                "parent_execution_id": execution_id,
+                "environment": environment_map,
+                "source_commit": source_commit,
+                "source_tree_digest": source_tree_digest,
+            },
+        )
+        image_manifest_digest = image_manifest_digest or archive_inspection["image_manifest_digest"]
+        image_config_digest = image_config_digest or archive_inspection["image_config_digest"]
         load_execution, _, _, load_stderr = _invoke(
             [docker, "load", "--input", str(resolved_archive)],
             cwd=cwd,
@@ -858,6 +1287,16 @@ def _run_container(
                 acceptance_run_id=acceptance_run_id,
                 expected_manifest_digest=image_manifest_digest,
                 expected_config_digest=image_config_digest,
+                execution_context={
+                    "evidence_root": evidence_root,
+                    "execution_id": f"{execution_id}-loader-cache",
+                    "acceptance_run_id": acceptance_run_id,
+                    "parent_execution_id": execution_id,
+                    "environment": environment_map,
+                    "source_commit": source_commit,
+                    "source_tree_digest": source_tree_digest,
+                },
+                archive_evidence=archive_inspection,
             )
             image_manifest_digest = image_manifest_digest or load_conversion["image_manifest_digest"]
             image_config_digest = image_config_digest or load_conversion["image_config_digest"]
@@ -953,6 +1392,7 @@ def _run_container(
         argv.extend(["--workdir", effective_working_dir])
     if user is not None or image_config.get("User"):
         argv.extend(["--user", effective_user])
+    launch_image_index = len(argv)
     argv.append(local_config_digest)
     if command_arguments is not None:
         argv.extend(command_arguments)
@@ -964,6 +1404,7 @@ def _run_container(
             process,
             docker=docker,
             cidfile=cidfile,
+            resolved_image_id=local_config_digest,
             evidence_root=evidence_root,
             execution_id=execution_id,
             acceptance_run_id=acceptance_run_id,
@@ -998,6 +1439,9 @@ def _run_container(
         on_complete=on_complete,
         require_success=False,
     )
+    terminal = launch_evidence["terminal"]
+    if terminal["argv"][launch_image_index:launch_image_index + 1] != [local_config_digest]:
+        raise ValueError("OCI launch image argument does not match the selected config digest")
     if not observed.get("container_id"):
         try:
             completed_container_id = cidfile.read_text().strip() or None
@@ -1009,6 +1453,7 @@ def _run_container(
                 None,
                 docker=docker,
                 cidfile=cidfile,
+                resolved_image_id=local_config_digest,
                 evidence_root=evidence_root,
                 execution_id=execution_id,
                 acceptance_run_id=acceptance_run_id,
@@ -1065,13 +1510,14 @@ def _run_container(
             "namespace_evidence": observed.get("namespaces"),
         })
         inspection_digest = file_digest(inspection_path)
-    terminal = launch_evidence["terminal"]
     container_id = observed.get("container_id")
     if not container_id:
         try:
             container_id = cidfile.read_text().strip() or None
         except FileNotFoundError:
             container_id = None
+    if container_id:
+        _verify_cidfile_container_id(cidfile, container_id)
     container_exit = launch_execution["exit_code"] if container_id else None
     result = {
         "schema_version": _OCI_RUNTIME_SCHEMA_VERSION,
@@ -1086,6 +1532,9 @@ def _run_container(
         "image_load_execution": load_execution,
         "native_oci_load_execution": native_oci_load_execution,
         "docker_load_conversion": load_conversion,
+        "archive_inspection": archive_inspection,
+        "layer_digests": archive_inspection["layer_digests"] if archive_inspection else None,
+        "diff_ids": archive_inspection["diff_ids"] if archive_inspection else image_inspection.get("RootFS", {}).get("Layers"),
         "image_archive": archive_identity,
         "image_inspect_execution": image_execution,
         "container_inspect_execution": observed.get("execution"),
@@ -1159,9 +1608,10 @@ def run_container(**kwargs: Any) -> dict[str, Any]:
         except FileNotFoundError:
             pass
         if container_id:
+            docker_cli = result["runtime_identity"]["docker_cli_path"] if result is not None else kwargs.get("docker", "docker")
             try:
                 cleanup, _, _, _ = _invoke(
-                    [kwargs.get("docker", "docker"), "rm", "--force", container_id],
+                    [docker_cli, "rm", "--force", container_id],
                     cwd=Path(kwargs["cwd"]).resolve(strict=True) if kwargs.get("cwd") is not None else evidence_root,
                     evidence_root=evidence_root,
                     execution_id=_unique_execution_id(execution_id, "container-remove"),
@@ -1175,7 +1625,7 @@ def run_container(**kwargs: Any) -> dict[str, Any]:
                 if result is not None:
                     result["cleanup_execution"] = cleanup
                     absence, _, _, _ = _invoke(
-                        [kwargs.get("docker", "docker"), "container", "inspect", container_id],
+                        [docker_cli, "container", "inspect", container_id],
                         cwd=Path(kwargs["cwd"]).resolve(strict=True) if kwargs.get("cwd") is not None else evidence_root,
                         evidence_root=evidence_root,
                         execution_id=_unique_execution_id(execution_id, "container-absent"),
@@ -1373,7 +1823,6 @@ def build_image_classic(
     evidence_root.mkdir(parents=True, exist_ok=True)
     archive = _require_new_output(Path(output_archive), "output_archive")
     layout = _require_new_output(Path(output_layout), "output_layout")
-    layout.mkdir()
     cwd = Path(cwd).resolve(strict=True) if cwd is not None else context
     environment_map = _docker_environment(environment)
     image_reference = image_reference or f"deepstream-rocm-evidence:{_slug(execution_id)}-{uuid.uuid4().hex}"
@@ -1428,64 +1877,30 @@ def build_image_classic(
     )
     if save_execution["exit_code"] != 0:
         raise RuntimeError(f"classic Docker save failed: {save_stderr.decode('utf-8', errors='replace')[-4000:]}")
-    with tarfile.open(archive, "r:*") as docker_archive:
-        manifest_document = json.loads(docker_archive.extractfile("manifest.json").read())
-        if not isinstance(manifest_document, list) or len(manifest_document) != 1:
-            raise ValueError("classic Docker archive must contain one image")
-        entry = manifest_document[0]
-        config_name = entry["Config"]
-        config_bytes = docker_archive.extractfile(config_name).read()
-        config = json.loads(config_bytes)
-        if config.get("architecture") != "amd64" or config.get("os") != "linux":
-            raise ValueError("classic Docker image is not linux/amd64")
-        layer_descriptors = []
-        layer_digests = []
-        blobs = layout / "blobs" / "sha256"
-        blobs.mkdir(parents=True)
-        for layer_name in entry["Layers"]:
-            layer_bytes = docker_archive.extractfile(layer_name).read()
-            layer_digest = "sha256:" + hashlib.sha256(layer_bytes).hexdigest()
-            (blobs / layer_digest.removeprefix("sha256:")).write_bytes(layer_bytes)
-            layer_descriptors.append({
-                "mediaType": "application/vnd.oci.image.layer.v1.tar",
-                "digest": layer_digest,
-                "size": len(layer_bytes),
-            })
-            layer_digests.append(layer_digest)
-        config_digest = "sha256:" + hashlib.sha256(config_bytes).hexdigest()
-        (blobs / config_digest.removeprefix("sha256:")).write_bytes(config_bytes)
-        diff_ids = config.get("rootfs", {}).get("diff_ids")
-        if diff_ids != layer_digests:
-            raise ValueError("classic Docker config diff IDs do not match physical layers")
-        manifest = {
-            "schemaVersion": 2,
-            "mediaType": "application/vnd.oci.image.manifest.v1+json",
-            "config": {
-                "mediaType": "application/vnd.oci.image.config.v1+json",
-                "digest": config_digest,
-                "size": len(config_bytes),
-            },
-            "layers": layer_descriptors,
-        }
-        manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
-        manifest_digest = "sha256:" + hashlib.sha256(manifest_bytes).hexdigest()
-        (blobs / manifest_digest.removeprefix("sha256:")).write_bytes(manifest_bytes)
-        index = {
-            "schemaVersion": 2,
-            "mediaType": "application/vnd.oci.image.index.v1+json",
-            "manifests": [{
-                "mediaType": "application/vnd.oci.image.manifest.v1+json",
-                "digest": manifest_digest,
-                "size": len(manifest_bytes),
-                "platform": {"os": "linux", "architecture": "amd64"},
-                "annotations": {"org.deepstream.image.id": image_id},
-            }],
-        }
-        index_bytes = json.dumps(index, sort_keys=True, separators=(",", ":")).encode()
-        (layout / "index.json").write_bytes(index_bytes)
-        (layout / "oci-layout").write_text('{"imageLayoutVersion":"1.0.0"}')
     archive_digest = file_digest(archive)
-    inspection = inspect_oci_layout(layout, image_id, manifest_digest)
+    archive_evidence = _inspect_oci_archive(
+        archive,
+        image_reference,
+        evidence_root=evidence_root,
+        execution_id=execution_id,
+        acceptance_run_id=acceptance_run_id,
+        expected_manifest_digest=None,
+        expected_config_digest=None,
+        execution_context={
+            "evidence_root": evidence_root,
+            "execution_id": f"{execution_id}-loader-cache",
+            "acceptance_run_id": acceptance_run_id,
+            "parent_execution_id": execution_id,
+            "environment": environment_map,
+            "source_commit": source_commit,
+            "source_tree_digest": source_tree_digest,
+        },
+        output_layout=layout,
+    )
+    inspection = archive_evidence["inspection"]
+    manifest_digest = archive_evidence["image_manifest_digest"]
+    config_digest = archive_evidence["image_config_digest"]
+    layer_digests = archive_evidence["layer_digests"]
     layout_digest, _ = _tree_identity(layout)
     inspection_path = _evidence_path(evidence_root, execution_id, "oci-inspection")
     inspection_document = _write_record(
@@ -1523,6 +1938,7 @@ def build_image_classic(
         "oci_archive_digest": archive_digest,
         "oci_layout_path": str(layout),
         "oci_layout_digest": layout_digest,
+        "archive_inspection": archive_evidence,
         "oci_index_digest": inspection["index_digest"],
         "image_manifest_digest": manifest_digest,
         "image_config_digest": config_digest,
