@@ -99,7 +99,10 @@ completion report additionally requires every unblocked entry to pass.
 
 The machine-readable contract is [`rocm-parity.schema.json`](rocm-parity.schema.json),
 validated by `scripts/validate_rocm_parity.py` before PR0A ledger population.
-The validator has negative fixtures for contradictory status/evidence,
+Both that validator and `scripts/rocm_acceptance.py` support direct
+`python3 scripts/<name>.py` invocation from the repository root without
+`PYTHONPATH`; their direct-entry bootstrap resolves package imports from the
+checkout. The validator has negative fixtures for contradictory status/evidence,
 dependencies, assets, manifests, and numerical/performance/stress records.
 Version 4 requires typed per-backend evaluation platforms and artifact maps,
 physical toolchain identities, successful content-addressed baseline runs, and
@@ -403,10 +406,12 @@ Production full parity requires backend-appropriate activity for every workload:
 `cupti-activity-json-v1` on NVIDIA. Each record binds the selected physical
 device, monotonic interval, and result digests. Process identity comes from
 process-scoped metadata; every operation separately retains its real worker
-`thread_id`. AMD copies require a GPU direction and thread-local
-`hipSetDevice`-to-agent correlation. Named and numeric device-to-device forms
-are accepted, and any recorded source/destination ordinals must both select the
-same manifested agent; host-to-host-only activity and cross-device copies fail.
+`thread_id`. AMD copies require a GPU direction and an observed thread-local
+`hipSetDevice`-to-agent correlation, including attach-style profiling; missing
+association cannot default to GPU 0. Named and numeric device-to-device forms
+are accepted only with both source and destination ordinals, and both must
+select the same manifested agent; host-to-host-only activity, missing endpoints,
+and cross-device copies fail.
 The CUPTI document contains `format`, `metadata`
 (`hostname`, `machine_id`, `pid`, `init_time`, `fini_time`), `devices` (`uuid`,
 `architecture`, `marketing_name`, `pci_bdf`), and `records` (`kind`,
@@ -424,7 +429,12 @@ attach-style profiling also requires a runner-issued
 `workload_process_observation_execution` with exact observation code and output.
 Its `/proc` monitor captures real ancestry, argv, process start and exit, starts
 before worker exit, and binds the worker terminal lifetime; a post-hoc JSON
-claim cannot substitute for that execution. OCI workloads use a host-executed
+claim cannot substitute for that execution. Both initial and zombie-polling
+`/proc/<pid>/stat` parses split after the final closing parenthesis, so process
+names containing spaces preserve the state field. Attach observations accept
+the runner itself and direct or multi-level descendants. They record the actual
+immediate `parent_process_id` and order `ancestor_process_ids` as
+`[immediate parent, ..., runner]`. OCI workloads use a host-executed
 attach-style profiler bound to the daemon-inspected container `State.Pid`, rather than treating the `docker run` client PID as the
 workload parent. A digest-bound
 `workload_process_observation` is required with `execution_id`, `process_id`,
@@ -2378,10 +2388,16 @@ builders require content consumption, while chmod/link operations may declare
 metadata-only dependencies. Non-truncating `O_CREAT` opens retain preexisting
 content as a potential input; bare `O_EXCL` has no creation semantics, `creat()`
 has implicit write/create/truncate flags, and new non-truncating outputs require
-an empty before-snapshot identity. Every traced write and metadata mutation,
-including chmod, rename, unlink, and root-directory metadata, is confined to the
-declared root; only compiler temporaries deleted before method completion may
-fall outside it. Auxiliary methods declare a positive operation
+an empty before-snapshot identity. `renameat`/`renameat2`/`linkat` resolve each
+operand with its own dirfd, `symlinkat` uses its destination dirfd, and
+`execveat` resolves its executable with the supplied dirfd. Descriptor-based
+`fchmod`, `fchown`, `ftruncate`, and `futimens` mutations resolve through the
+observed descriptor table or fail closed. Every traced write and metadata
+mutation, including chmod, rename, unlink, and root-directory metadata, is
+confined to the declared root. The sole external exemption is a direct `/tmp`
+child whose successful `O_CREAT|O_EXCL` open proves method ownership and which
+is absent, including as a symlink, before method completion. Auxiliary methods
+declare a positive operation
 (`native-finalize`, `wheel-build`, `install-assets`, `link-assets`, `metadata`,
 or `archive-package`) and reconcile the same actual input closure;
 link/metadata-only methods may have no file inputs. Shell command substitution
@@ -2437,10 +2453,21 @@ requires an inspected OCI-confined driver. Both `docker buildx build` and
 classic `docker build` are accepted only with `network=none`, `pull=false`, the
 recorded definition/context/tag/build arguments, and matching output identity.
 Classic saves must start after build completion and create the archive within
-the save interval; buildx archives must be fresh within the build interval.
-Build arguments are preserved and matched to the invocation, and every `FROM`
-expansion resolves to a recorded base selection or fails. Classic rootfs payload is validated exactly without assuming `/Dockerfile` was
-copied into the image. Native Docker loads and successful
+the save interval; buildx archives must be fresh within the build interval and
+the command must contain exactly `--output type=oci,dest=<recorded archive>`.
+Classic builds record `--iidfile`, digest-check its immutable image ID, save by
+that ID, and require it to equal the inspected archive config digest; an empty
+`RepoTags` list is valid for such an immutable save. Build arguments are
+preserved and matched to the invocation, and every `FROM` expansion resolves to
+a recorded base selection or fails. Source inventory retains the unexpanded
+base declaration and reference digest. When build arguments change that
+selection, `resolved_base_inventory_id`, `resolved_base_origin`, and
+`resolved_base_reference_digest` explicitly bind the resolved physical base;
+all three are checked together, and base payload/scratch validation uses that
+resolved identity. Classic rootfs payload is validated exactly without
+requiring `/Dockerfile`; when that optional file is present, its digest must
+match the recorded definition, and any other unexpected payload still fails.
+Native Docker loads and successful
 converted loads require exact `docker load --input` executions. Exact
 `docker image inspect <reference>` stdout must match the selected config ID,
 manifest/rootfs identity, and launch record. `archive_inspection` binds
@@ -2524,6 +2551,10 @@ The tree API URL strips model/dataset/Space web prefixes correctly.
 Generic HTTP discovery handles `url=`/`uri=` keywords, request-method
 positional URLs, common session/client forms, and imported requests/httpx/
 urllib aliases without treating arbitrary mapping `.get()` calls as downloads.
+Constructor assignments such as `s = requests.Session()` and
+`c = httpx.Client()` mark even abbreviated receivers as HTTP clients;
+`requests.sessions.Session`, imported constructor aliases, and annotated
+assignments receive the same tracking.
 Reaching-definition analysis invalidates imports, deletions, repeated-loop
 bindings, and comprehension assignment expressions, and merges loop-else paths
 conservatively; comprehension-local targets do not leak. Ambiguous revisions
@@ -2675,11 +2706,16 @@ Then run the complete ledger, including:
   authenticated `clock_domain` (hostname and machine ID), which must match the
   top-level host observation when present; cross-host skew cannot manufacture
   overlap. These executions join the global census and executable allowlist. The
-  common barrier must precede both coordinator-observed starts and those
-  intervals must have strictly positive overlap. Worker monotonic timestamps remain scoped to each worker's own execution;
-  monotonic values are never compared across distinct physical hosts. The
-  intentional two-second/100-cycle workload is unchanged, and serialized workers
-  fail even when each worker passes its own duration checks.
+  common barrier must precede both coordinator-observed starts. Each worker's
+  validated evaluation platform must match that authenticated clock domain.
+  Within it, the digest-bound raw workload
+  `started_monotonic_ns`/`ended_monotonic_ns` intervals must have strictly
+  positive overlap; delayed coordinator completion observations cannot extend
+  a finished workload to manufacture concurrency. Worker monotonic timestamps
+  otherwise remain scoped to each worker's own execution, and monotonic values
+  are never compared across distinct physical hosts. The intentional
+  two-second/100-cycle workload is unchanged, and serialized workers fail even
+  when each worker passes its own duration checks.
 
 Run the repository's standard NVIDIA build/package and source4 sanity test on an
 NVIDIA host after shared-code changes. A result is marked unverified when the

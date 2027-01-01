@@ -7,8 +7,12 @@ import hashlib
 import json
 import re
 import shlex
+import sys
 from pathlib import Path
 from typing import Any
+
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from scripts.rocm_binary_evidence import snapshot_tree
 from scripts.rocm_execution import canonical_digest, compiler_argument_inputs, execute, read_activity_trace, validate_activity_executions, validate_execution_record
@@ -236,7 +240,7 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
                 continue
             if candidate.is_absolute() and candidate.resolve(strict=False).is_relative_to(root):
                 continue
-            if candidate.parent == Path("/tmp") and value not in preexisting_paths and not candidate.exists() and not candidate.is_symlink():
+            if candidate.parent == Path("/tmp") and value in closure["owned_temporary"] and not candidate.exists() and not candidate.is_symlink():
                 continue
             raise ValueError(f"acceptance method {method_id} wrote outside its declared root: {value}")
         validate_activity_executions(method, invocation, closure["executions"], manifest.get("executable_allowlist"))

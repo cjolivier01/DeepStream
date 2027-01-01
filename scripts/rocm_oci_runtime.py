@@ -821,13 +821,17 @@ def _read_docker_archive_entry(source: tarfile.TarFile, image: str) -> dict[str,
         raise ValueError("Docker image archive must contain exactly one image")
     entry = manifest_document[0]
     tags = entry.get("RepoTags")
-    if not isinstance(tags, list) or any(not isinstance(tag, str) or not tag for tag in tags) or image not in tags:
-        raise ValueError(f"Docker archive does not contain the selected image reference {image}")
+    if tags is None:
+        tags = []
+    if not isinstance(tags, list) or any(not isinstance(tag, str) or not tag for tag in tags):
+        raise ValueError("Docker archive has invalid repository tags")
     config_bytes = read(entry.get("Config"))
     config = json.loads(config_bytes)
     if not isinstance(config, dict) or config.get("architecture") != "amd64" or config.get("os") != "linux":
         raise ValueError("Docker image archive is not linux/amd64")
     config_digest = "sha256:" + hashlib.sha256(config_bytes).hexdigest()
+    if image not in tags and image != config_digest:
+        raise ValueError(f"Docker archive does not contain the selected image reference {image}")
     layers = entry.get("Layers")
     if not isinstance(layers, list) or any(not isinstance(layer, str) or not layer for layer in layers):
         raise ValueError("Docker image layers must be an array of member names")
@@ -963,9 +967,9 @@ def _discard_docker_legacy_blobs(layout: Path, docker_layers: list[str]) -> list
     return discarded
 
 
-def _prepare_oci_archive_layout(archive: Path, image: str, layout: Path) -> dict[str, Any] | None:
+def _prepare_oci_archive_layout(archive: Path, image: str, layout: Path, *, selection_image: str | None = None) -> dict[str, Any] | None:
     with tarfile.open(archive, "r:*") as source:
-        docker = _read_docker_archive_entry(source, image)
+        docker = _read_docker_archive_entry(source, selection_image or image)
         names = {_archive_member_name(member.name) for member in source.getmembers()}
         if "oci-layout" not in names:
             if docker is None:
@@ -1072,7 +1076,7 @@ def _inspect_oci_archive(
 ) -> dict[str, Any]:
     identity = hashlib.sha256(execution_id.encode()).hexdigest()[:24]
     layout = _require_new_output(output_layout or evidence_root / f"{identity}.oci-load-layout", "OCI load layout")
-    docker = _prepare_oci_archive_layout(archive, image, layout)
+    docker = _prepare_oci_archive_layout(archive, image, layout, selection_image=expected_config_digest)
     inspection = _load_oci_descriptors(layout, expected_manifest_digest, execution_context)
     if expected_config_digest is not None and inspection["config_digest"] != expected_config_digest:
         raise ValueError("OCI load config digest does not match the selected run identity")
@@ -1965,7 +1969,8 @@ def build_image_classic(
         source_commit=source_commit,
         source_tree_digest=source_tree_digest,
     )
-    argv = [docker, "build", "--network=none", "--pull=false", "--file", str(definition), "--tag", image_reference]
+    iid_path = _require_new_output(evidence_root / f"{hashlib.sha256(execution_id.encode()).hexdigest()[:24]}.iid", "classic image ID")
+    argv = [docker, "build", "--network=none", "--pull=false", "--file", str(definition), "--tag", image_reference, "--iidfile", str(iid_path)]
     if platform is not None:
         argv.extend(["--platform", platform])
     argv.append(str(context))
@@ -1986,8 +1991,11 @@ def build_image_classic(
         raise RuntimeError(f"classic Docker build failed: {build_stderr.decode('utf-8', errors='replace')[-4000:]}")
     if _tree_identity(context)[0] != context_digest or file_digest(definition) != definition_digest:
         raise ValueError("OCI build context or definition changed during the build")
+    image_iid = iid_path.read_text().strip()
+    if re.fullmatch(r"sha256:[0-9a-f]{64}", image_iid) is None:
+        raise ValueError("classic build did not produce a valid immutable image ID")
     save_execution, _, _, save_stderr = _invoke(
-        [docker, "save", "--output", str(archive), image_reference],
+        [docker, "save", "--output", str(archive), image_iid],
         cwd=cwd,
         evidence_root=evidence_root,
         execution_id=f"{execution_id}-save",
@@ -2009,7 +2017,7 @@ def build_image_classic(
         execution_id=execution_id,
         acceptance_run_id=acceptance_run_id,
         expected_manifest_digest=None,
-        expected_config_digest=None,
+        expected_config_digest=image_iid,
         execution_context={
             "evidence_root": evidence_root,
             "execution_id": f"{execution_id}-loader-cache",
@@ -2024,6 +2032,8 @@ def build_image_classic(
     inspection = archive_evidence["inspection"]
     manifest_digest = archive_evidence["image_manifest_digest"]
     config_digest = archive_evidence["image_config_digest"]
+    if config_digest != image_iid:
+        raise ValueError(f"classic archive image identity mismatch: {config_digest} != {image_iid}")
     layer_digests = archive_evidence["layer_digests"]
     layout_digest, _ = _tree_identity(layout)
     inspection_path = _evidence_path(evidence_root, execution_id, "oci-inspection")
@@ -2052,6 +2062,9 @@ def build_image_classic(
         "runtime_identity": runtime_identity,
         "builder": "docker",
         "build_args": {},
+        "image_iid": image_iid,
+        "iid_path": str(iid_path),
+        "iid_digest": file_digest(iid_path),
         "image_reference": image_reference,
         "image_reference_annotations": [image_reference],
         "context_path": str(context),

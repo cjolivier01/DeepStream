@@ -27,6 +27,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
 from urllib.parse import urlsplit
 
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
 from packaging.requirements import Requirement
@@ -882,7 +885,8 @@ def _parse_rocprof_activity(document: dict[str, Any], device: dict[str, Any], ho
             continue
         device_to_device = copy_kind in {"DeviceToDevice", "hipMemcpyDeviceToDevice", "3"}
         _fail(copy_kind in {"HostToDevice", "DeviceToHost", "DeviceToDevice", "Device", "hipMemcpyHostToDevice", "hipMemcpyDeviceToHost", "hipMemcpyDeviceToDevice", "1", "2", "3"}, "rocprofiler copy lacks a GPU direction or explicit device association")
-        ordinal = thread_devices.get(thread_id, 0)
+        _fail(thread_id in thread_devices, "rocprofiler copy device association missing")
+        ordinal = thread_devices[thread_id]
         current_agents = [candidate for candidate in gpu_agents.values() if candidate.get("gpu_index", candidate.get("logical_node_id")) == ordinal]
         _fail(len(current_agents) == 1 and _agent_handle(current_agents[0]["id"]) == selected_handle, "rocprofiler copy device mismatch")
         if device_to_device:
@@ -891,8 +895,7 @@ def _parse_rocprof_activity(document: dict[str, Any], device: dict[str, Any], ho
                 ("dstDevice", "destinationDevice", "dstDeviceId", "destinationDeviceId", "dst_device", "destination_device"),
             ):
                 raw_ordinal = next((arguments[key] for key in names if key in arguments), None)
-                if raw_ordinal is None:
-                    continue
+                _fail(raw_ordinal is not None, "rocprofiler D2D endpoint ordinal missing")
                 try:
                     copy_ordinal = int(raw_ordinal)
                 except (TypeError, ValueError) as error:
@@ -1012,10 +1015,12 @@ def _workload_process_observation_code(execution_id: str, process_id: int, runne
         "        if current==runner_pid:\n"
         "            break\n"
         "        current=ppid(current)\n"
+        "parent_process_id=ancestors[-1] if ancestors else ppid(target_pid)\n"
         "for _ in range(360000):\n"
         "    try:\n"
-        "        fields=Path(f'/proc/{target_pid}/stat').read_text().split()\n"
-        "        if fields[2]=='Z':\n"
+        "        stat=Path(f'/proc/{target_pid}/stat').read_text()\n"
+        "        fields=stat[stat.rfind(') ')+2:].split()\n"
+        "        if fields[0]=='Z':\n"
         "            break\n"
         "    except FileNotFoundError:\n"
         "        break\n"
@@ -1032,7 +1037,7 @@ def _workload_process_observation_code(execution_id: str, process_id: int, runne
         "    raise RuntimeError('missing worker terminal evidence')\n"
         "ended=terminal['process_exit_monotonic_ns']\n"
         "started=max(started,terminal['started_monotonic_ns'])\n"
-        "process={'execution_id':execution_id,'process_id':target_pid,'parent_process_id':ancestors[-1] if ancestors else 0,'ancestor_process_ids':ancestors,'argv':argv,'host':socket.gethostname(),'host_id':Path('/etc/machine-id').read_text().strip(),'observation_kind':'runner-descendant','started_monotonic_ns':started,'ended_monotonic_ns':ended,'result_digest':result_digest}\n"
+        "process={'execution_id':execution_id,'process_id':target_pid,'parent_process_id':parent_process_id,'ancestor_process_ids':ancestors,'argv':argv,'host':socket.gethostname(),'host_id':Path('/etc/machine-id').read_text().strip(),'observation_kind':'runner-descendant','started_monotonic_ns':started,'ended_monotonic_ns':ended,'result_digest':result_digest}\n"
         "print(json.dumps(process,sort_keys=True,separators=(',',':')))\n"
     )
 
@@ -1060,6 +1065,15 @@ def _uses_direct_workload_profiler(run: dict[str, Any]) -> bool:
     activity = run.get("workload_gpu_activity") or {}
     profiler_execution = activity.get("profiler_execution") or {}
     return profiler_execution.get("execution_id") == (run.get("execution") or {}).get("execution_id")
+
+
+def _check_attach_ancestry(process: dict[str, Any], workload_pid: int, run_id: str) -> None:
+    ancestors = process.get("ancestor_process_ids")
+    _fail(process.get("observation_kind") == "runner-descendant" and isinstance(ancestors, list), f"workload process ancestry missing for {run_id}")
+    if process["process_id"] == workload_pid:
+        _fail(not ancestors, f"workload process ancestry mismatch for {run_id}")
+        return
+    _fail(bool(ancestors) and ancestors[-1] == workload_pid and ancestors[0] == process.get("parent_process_id") and all(isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 for pid in ancestors), f"workload process ancestry mismatch for {run_id}")
 
 
 def _check_workload_process(
@@ -1096,18 +1110,12 @@ def _check_workload_process(
         _fail(process.get("observation_kind") == "direct-profiler-child" and process.get("parent_process_id") == profiler_execution["terminal"]["process_id"], f"workload direct-child ancestry mismatch for {run_id}")
     else:
         _fail("--" not in argv and "--pid" in argv and argv[argv.index("--pid") + 1] == str(expected_process_id), f"separate profiler must attach to the workload PID for {run_id}")
-        ancestors = process.get("ancestor_process_ids")
-        _fail(process.get("observation_kind") == "runner-descendant" and isinstance(ancestors, list), f"workload process ancestry missing for {run_id}")
         if execution_backend != "oci":
             _check_workload_process_observation(run, activity, execution, process)
         if execution_backend == "oci":
             _fail(profiler_execution["invocation"]["execution_backend"] == "host", f"OCI workload profiler must execute on the host for {run_id}")
         else:
-            workload_pid = execution["terminal"]["process_id"]
-            if expected_process_id == workload_pid:
-                _fail(not ancestors, f"workload process ancestry mismatch for {run_id}")
-            else:
-                _fail(bool(ancestors) and ancestors[0] == workload_pid and ancestors[-1] == process.get("parent_process_id") and all(isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 for pid in ancestors), f"workload process ancestry mismatch for {run_id}")
+            _check_attach_ancestry(process, execution["terminal"]["process_id"], run_id)
     started = process.get("started_monotonic_ns")
     ended = process.get("ended_monotonic_ns")
     _fail(isinstance(started, int) and isinstance(ended, int) and execution["invocation"]["started_monotonic_ns"] <= started <= metadata["init_time"] <= metadata["fini_time"] <= ended <= execution["terminal"]["process_exit_monotonic_ns"], f"workload process interval mismatch for {run_id}")
@@ -1594,7 +1602,10 @@ def _check_oci_archive_evidence(runtime: dict[str, Any], mounts=None, backend: s
     _fail(image == inspection, "OCI archive physical/recorded inspection mismatch")
     with tempfile.TemporaryDirectory(prefix="rocm-archive-revalidation-") as temporary:
         normalized = Path(temporary) / "layout"
-        docker = _prepare_oci_archive_layout(Path(archive_identity["path"]), runtime["image_reference"], normalized)
+        docker = _prepare_oci_archive_layout(
+            Path(archive_identity["path"]), runtime["image_reference"], normalized,
+            selection_image=runtime["image_config_digest"],
+        )
         try:
             normalized_inspection = inspect_oci_layout(
                 normalized,
@@ -2596,6 +2607,7 @@ def _check_stress_concurrency(
     stress_evidence: dict[str, Any],
     stress_sessions: dict[str, Any],
     expected_clock_domain: dict[str, Any] | None = None,
+    evaluation_platforms: dict[str, dict[str, Any]] | None = None,
 ) -> None:
     behavior_id = behavior["id"]
     runs = {
@@ -2672,7 +2684,10 @@ def _check_stress_concurrency(
                 _fail(execution["invocation"]["started_wall_ns"] <= spawn_observation["observed_wall_ns"] <= process_exit, f"stress spawn observation outside worker startup interval for {behavior_id}:{run['run_id']}")
                 _fail(process_exit <= completion_observation["observed_wall_ns"] <= execution["terminal"]["ended_wall_ns"], f"stress completion observation outside worker exit interval for {behavior_id}:{run['run_id']}")
                 _fail(coordinator_ready <= released <= coordinator_started < coordinator_ended, f"stress barrier/worker ordering mismatch for {behavior_id}:{run['run_id']}")
-                intervals.append((coordinator_started, coordinator_ended))
+                if evaluation_platforms is not None and expected_clock_domain is not None:
+                    platform = evaluation_platforms.get(run["platform_id"])
+                    _fail(platform is not None and platform.get("host") == clock_domain["host"] and platform.get("host_id") == clock_domain["host_id"], f"stress worker clock domain mismatch for {behavior_id}:{run['run_id']}")
+                intervals.append((raw["started_monotonic_ns"], raw["ended_monotonic_ns"]))
             _fail(max(started for started, _ in intervals) < min(ended for _, ended in intervals), f"stress workers did not overlap for {behavior_id}:{amd['run_id']}:{nvidia['run_id']}")
             matching_sessions.append(session_id)
         _fail(bool(matching_sessions), f"missing concurrent AMD/NVIDIA stress session for {behavior_id}:{amd['run_id']}")
@@ -2870,7 +2885,11 @@ def _check_behavior(component: dict[str, Any], behavior: dict[str, Any], assets:
         elif run["kind"] == "stress":
             _check_stress(component, behavior, run, policies, stress_evidence)
     if behavior.get("stress_required"):
-        _check_stress_concurrency(component, behavior, stress_evidence, evaluation_data.get("stress_sessions", {}), evaluation_data["acceptance_run"].get("host_observation"))
+        _check_stress_concurrency(
+            component, behavior, stress_evidence, evaluation_data.get("stress_sessions", {}),
+            evaluation_data["acceptance_run"].get("host_observation"),
+            {platform["id"]: platform for platform in evaluation_data["evaluation_platforms"]},
+        )
 
 
 def _combine_status(statuses: set[str], implementation: bool) -> str:
@@ -4756,6 +4775,18 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return any(token in receiver for token in ("session", "client", "http", "requests", "urllib")), api
         return False, api
 
+    def http_constructor(node: python_ast.AST, constants: dict[str, Any]) -> tuple[str, str, str] | None:
+        if not isinstance(node, python_ast.Call):
+            return None
+        name = python_ast.unparse(node.func)
+        if name in {"requests.Session", "requests.sessions.Session", "httpx.Client", "urllib.request.Session"}:
+            return "http-alias", name, ""
+        if isinstance(node.func, python_ast.Name):
+            marker = constants.get(node.func.id)
+            if isinstance(marker, tuple) and len(marker) == 3 and marker[0] == "http-alias":
+                return marker
+        return None
+
     def emit_call(node: python_ast.Call, constants: dict[str, Any]) -> None:
         if not (node.args or node.keywords):
             return
@@ -4933,13 +4964,13 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     assign(target, None, constants)
             elif isinstance(node, python_ast.Assign):
                 visit_expression(node.value, constants)
-                value, _ = _python_expression(node.value, constants)
+                value = http_constructor(node.value, constants) or _python_expression(node.value, constants)[0]
                 for target in node.targets:
                     assign(target, value, constants)
             elif isinstance(node, python_ast.AnnAssign):
                 if node.value is not None:
                     visit_expression(node.value, constants)
-                    value, _ = _python_expression(node.value, constants)
+                    value = http_constructor(node.value, constants) or _python_expression(node.value, constants)[0]
                 else:
                     value = None
                 assign(node.target, value, constants)
@@ -5266,6 +5297,28 @@ def _final_docker_base(path: str, text: str, build_args: dict[str, str] | None =
     while base["base"] is not None:
         base = base["base"]
     return {"id": f"container-base/{path}/{base['offset']}", "origin": f"base:{path}:{base['image']}", "image": base["image"]}
+
+
+def _container_base_selection(
+    record: dict[str, Any],
+    source_base: dict[str, Any] | None,
+    definition_path: str,
+    definition_text: str,
+    build_args: dict[str, str],
+) -> tuple[str, str]:
+    _fail(source_base is not None and source_base["category"] == "container-base" and record["base_reference_digest"] == source_base["digest"], f"container base reference identity mismatch for {record['image_id']}")
+    final_base = _final_docker_base(definition_path, definition_text, build_args)
+    resolved = {
+        "resolved_base_inventory_id": final_base["id"],
+        "resolved_base_origin": final_base["origin"],
+        "resolved_base_reference_digest": _digest({"scratch": True}) if final_base["image"] == "scratch" else _digest(final_base["image"]),
+    }
+    present = set(resolved).intersection(record)
+    if present:
+        _fail(len(present) == len(resolved) and all(record[key] == value for key, value in resolved.items()), f"container ARG-resolved base mismatch for {record['image_id']}")
+        return record["resolved_base_inventory_id"], record["resolved_base_origin"]
+    _fail(record["base_inventory_id"] == final_base["id"] and source_base["origin"] == final_base["origin"], f"container final-stage base mismatch for {record['image_id']}")
+    return record["base_inventory_id"], source_base["origin"]
 
 
 def _git_clone_instructions(
@@ -6179,7 +6232,7 @@ def _check_production_source_closure(record: dict[str, Any], method: dict[str, A
             continue
         if candidate.is_absolute() and candidate.resolve(strict=False).is_relative_to(root):
             continue
-        _fail(candidate.parent == Path("/tmp") and value not in preexisting_paths and not candidate.exists() and not candidate.is_symlink(), f"production write outside declared root for {method_id}: {value}")
+        _fail(candidate.parent == Path("/tmp") and value in closure["owned_temporary"] and not candidate.exists() and not candidate.is_symlink(), f"production write outside declared root for {method_id}: {value}")
     _fail(record.get("activity_mutations") == closure["mutations"], f"production mutation record mismatch for {method_id}")
     _fail(record.get("activity_inputs") == sorted(activity_inputs) and record.get("activity_metadata_inputs") == sorted(activity_metadata_inputs), f"production activity input record mismatch for {method_id}")
     executable_allowlist = None
@@ -6264,13 +6317,18 @@ def _check_container_build_command(build_execution: dict[str, Any], build: dict[
     _fail(archive.is_file(), f"container build archive is missing for {label}")
     archive_mtime = archive.stat().st_mtime_ns
     if buildx:
+        _fail(option_values("--output") == [f"type=oci,dest={build['oci_archive_path']}"], f"buildx output identity mismatch for {label}")
         _fail(build_execution["invocation"]["started_wall_ns"] <= archive_mtime <= build_execution["terminal"]["ended_wall_ns"], f"buildx output freshness mismatch for {label}")
         return
     _fail(save_execution is not None, f"classic build save evidence missing for {label}")
+    _fail(option_values("--iidfile") == [build.get("iid_path")], f"classic build immutable identity mismatch for {label}")
+    iid_path = Path(build["iid_path"])
+    _fail(iid_path.is_file() and _file_digest(iid_path) == build.get("iid_digest") and iid_path.read_text().strip() == build.get("image_iid"), f"classic build IID evidence mismatch for {label}")
+    _fail(build.get("image_iid") == build["image_config_digest"], f"classic build/archive immutable identity mismatch for {label}")
     save_invocation = save_execution["invocation"]
     save_argv = save_invocation["argv"]
     _fail(save_invocation["executable_path"] == identity["docker_cli_path"] and save_invocation["executable_digest"] == identity["docker_cli_digest"], f"classic build save executable mismatch for {label}")
-    _fail(save_argv[1:] == ["save", "--output", build["oci_archive_path"], build["image_reference"]], f"classic build save command mismatch for {label}")
+    _fail(save_argv[1:] == ["save", "--output", build["oci_archive_path"], build["image_iid"]], f"classic build save command mismatch for {label}")
     _fail(build_execution["terminal"]["ended_monotonic_ns"] <= save_execution["invocation"]["started_monotonic_ns"], f"classic save started before build completion for {label}")
     _fail(save_execution["invocation"]["started_wall_ns"] <= archive_mtime <= save_execution["terminal"]["ended_wall_ns"], f"classic archive freshness mismatch for {label}")
 
@@ -7119,6 +7177,13 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             _fail(_file_digest(Path(build["oci_archive_path"])) == build["oci_archive_digest"], f"container build archive mismatch for {record['image_id']}")
             _fail(build["oci_layout_path"] == record["oci_layout_path"] and build["image_manifest_digest"] == record["image_digest"] and build["image_config_digest"] == record["config_digest"], f"container build output identity mismatch for {record['image_id']}")
             _fail(build["layer_digests"] == record["layer_digests"] and build["diff_ids"] == record["diff_ids"], f"container build layer identity mismatch for {record['image_id']}")
+            definition = inventory.get(record["definition_inventory_id"])
+            _fail(definition is not None and definition["category"] == "container-definition" and record["definition_digest"] == definition["digest"], f"container definition identity mismatch for {record['image_id']}")
+            definition_path = definition["origin"].removeprefix("container-definition:")
+            definition_text = Path(build["definition_path"]).read_text()
+            resolved_base_inventory_id, resolved_base_origin = _container_base_selection(
+                record, inventory.get(record["base_inventory_id"]), definition_path, definition_text, build.get("build_args", {}),
+            )
             try:
                 context_path = Path(record["context_path"])
                 _fail(_file_digest(context_path) == record["context_digest"], f"container context digest mismatch for {record['image_id']}")
@@ -7149,7 +7214,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                 expected_payload = {item["path"]: item["digest"] for item in package["payload_entries"]}
                 base_payload = {item["path"]: item["digest"] for item in record["base_payload_entries"]}
                 for item in record["base_payload_entries"]:
-                    check_payload_permission(record, item, f"oci:{record['base_inventory_id']}:{item['path']}", record["base_image_digest"])
+                    check_payload_permission(record, item, f"oci:{resolved_base_inventory_id}:{item['path']}", record["base_image_digest"])
                 _fail(not set(expected_payload).intersection(base_payload), f"package/base payload overlap for {record['image_id']}")
                 expected_payload.update(base_payload)
                 build_inspection = _json_evidence(build["oci_inspection_path"], build["oci_inspection_digest"], "OCI build inspection")
@@ -7209,8 +7274,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             for member in image["native_elf_members"]:
                 if member["path"] in package_paths:
                     _fail(member["backend_notes"] == [record["backend"]] and f"ds_gpu_backend_{record['backend']}" in member["exports"], f"container native backend mismatch for {record['image_id']}:{member['path']}")
-            base_origin = inventory[record["base_inventory_id"]]["origin"]
-            if base_origin.endswith(":scratch"):
+            if resolved_base_origin.endswith(":scratch"):
                 _fail(not base_payload and "base_oci_layout_path" not in record, f"scratch base has physical payload for {record['image_id']}")
             else:
                 _fail("base_oci_layout_path" in record, f"resolved base OCI layout missing for {record['image_id']}")
@@ -7223,14 +7287,6 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                 except ValueError as error:
                     raise ParityError(f"invalid base OCI evidence for {record['image_id']}: {error}") from error
                 _fail(base_image["manifest_digest"] == record["base_image_digest"], f"resolved base manifest mismatch for {record['image_id']}")
-            definition = inventory.get(record["definition_inventory_id"])
-            _fail(definition is not None and definition["category"] == "container-definition" and record["definition_digest"] == definition["digest"], f"container definition identity mismatch for {record['image_id']}")
-            definition_path = definition["origin"].removeprefix("container-definition:")
-            definition_text = Path(build["definition_path"]).read_text()
-            final_base = _final_docker_base(definition_path, definition_text, build.get("build_args", {}))
-            _fail(record["base_inventory_id"] == final_base["id"] and base_origin == final_base["origin"], f"container final-stage base mismatch for {record['image_id']}")
-            base = inventory.get(record["base_inventory_id"])
-            _fail(base is not None and base["category"] == "container-base" and record["base_reference_digest"] == base["digest"], f"container base reference identity mismatch for {record['image_id']}")
         _verify_detached_ledger(data)
 
 

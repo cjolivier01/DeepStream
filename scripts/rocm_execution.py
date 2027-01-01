@@ -332,6 +332,7 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
     metadata_inputs: dict[str, int] = {}
     writes: dict[str, int] = {}
     mutations: dict[str, int] = {}
+    owned_temporary: set[str] = set()
     first_write: set[str] = set()
     directories: set[str] = set()
     executions: dict[str, int] = {}
@@ -368,6 +369,14 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
         if filename not in mutations:
             mutations[filename] = ordinal
             ordinal += 1
+
+    def mutate_descriptor(pid: str, descriptor: str) -> None:
+        if not descriptor.isdigit():
+            raise ValueError(f"unresolved descriptor mutation for PID {pid}: {descriptor}")
+        filename = file_descriptors.get((pid, int(descriptor)))
+        if filename is None:
+            raise ValueError(f"unresolved descriptor mutation for PID {pid}: {descriptor}")
+        mutate(pid, filename)
 
     process_syscalls = {"fork", "vfork", "clone", "clone3"}
     pending_syscalls = {"execve", "execveat", "open", "openat", "openat2", "creat", "chdir", "fchdir", *process_syscalls}
@@ -407,7 +416,8 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
             working_directories[child] = parent_context if "CLONE_FS" in arguments else {"cwd": parent_context["cwd"]}
             continue
         if syscall in {"execve", "execveat"} and strings:
-            executable = resolve(pid, _trace_string(strings[0]))
+            dirfd = arguments.split(",", 1)[0].strip() if syscall == "execveat" else "AT_FDCWD"
+            executable = resolve(pid, _trace_string(strings[0]), dirfd)
             if executable not in executions:
                 executions[executable] = ordinal
                 ordinal += 1
@@ -424,13 +434,17 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
                     working_directories[pid] = {"cwd": resolved}
             continue
         if syscall in {"rename", "renameat", "renameat2", "link", "linkat"} and strings:
-            dirfd = arguments.split(",", 1)[0].strip() if syscall in {"renameat", "renameat2", "linkat"} else "AT_FDCWD"
-            for value in strings:
+            fields = arguments.split(",")
+            for index, value in enumerate(strings):
+                dirfd = fields[index * 2].strip() if syscall in {"renameat", "renameat2", "linkat"} and index * 2 < len(fields) else "AT_FDCWD"
                 mutate(pid, _trace_string(value), dirfd)
             continue
         if syscall in {"symlink", "symlinkat"} and strings:
-            dirfd = arguments.split(",", 1)[0].strip() if syscall == "symlinkat" else "AT_FDCWD"
+            dirfd = arguments.split(",")[1].strip() if syscall == "symlinkat" else "AT_FDCWD"
             mutate(pid, _trace_string(strings[-1]), dirfd)
+            continue
+        if syscall in {"fchmod", "fchown", "ftruncate", "futimens"}:
+            mutate_descriptor(pid, arguments.split(",", 1)[0].strip())
             continue
         if syscall in {"chmod", "chown", "lchown", "truncate", "fchmodat", "fchownat", "utimensat", "utimes", "unlink", "unlinkat", "rmdir", "mkdir", "mkdirat", "mknod", "mknodat", "setxattr", "lsetxattr", "removexattr", "lremovexattr"} and strings:
             dirfd = arguments.split(",", 1)[0].strip() if syscall in {"fchmodat", "fchownat", "utimensat", "unlinkat", "mkdirat", "mknodat"} else "AT_FDCWD"
@@ -466,6 +480,8 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
         exclusive_creation = "O_CREAT" in flags and "O_EXCL" in flags
         new_nontruncating_creation = "O_CREAT" in flags and preexisting_paths is not None and filename not in preexisting_paths
         creating = "O_TRUNC" in flags or exclusive_creation or new_nontruncating_creation
+        if exclusive_creation:
+            owned_temporary.add(filename)
         if reading and not creating and filename not in reads:
             reads[filename] = ordinal
             ordinal += 1
@@ -481,6 +497,7 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
     return {
         "inputs": inputs,
         "metadata_inputs": sorted(path for path in metadata_inputs if path not in first_write),
+        "owned_temporary": sorted(owned_temporary),
         "mutations": sorted(mutations, key=mutations.get),
         "outputs": sorted(writes),
         "executions": sorted(executions, key=executions.get),

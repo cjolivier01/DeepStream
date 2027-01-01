@@ -788,6 +788,7 @@ def inspect_oci_layout(
     expected_manifest_digest: str | None = None,
     *,
     expected_payload: dict[str, str] | None = None,
+    optional_payload: dict[str, str] | None = None,
     execution_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Inspect an OCI layout without extraction or network access.
@@ -803,6 +804,8 @@ def inspect_oci_layout(
     supported. Returned environment is a key/value map; environment_list preserves
     the original OCI entry order. native_elf_members contains path, digest, source
     identity, flattened ELF evidence, and the complete inspection object.
+    expected_payload is exact; optional_payload entries are digest-checked when
+    present without being required in the rootfs.
     """
     root = Path(root)
     if expected_image_id is not None:
@@ -816,6 +819,12 @@ def inspect_oci_layout(
         for path, digest in expected_payload.items():
             canonical = _canonical_payload_path(path, "expected_payload path")
             normalized_payload[canonical] = _sha256(digest, f"expected_payload[{path!r}]")
+    normalized_optional_payload = {}
+    if optional_payload is not None:
+        _fail(isinstance(optional_payload, dict), "optional_payload must be a dict of root-relative paths to sha256 digests")
+        for path, digest in optional_payload.items():
+            canonical = _canonical_payload_path(path, "optional_payload path")
+            normalized_optional_payload[canonical] = _sha256(digest, f"optional_payload[{path!r}]")
 
     store = _BlobStore(root)
     layout_bytes_reader = _HashingReader(_open_physical(root, store.snapshot, "oci-layout"))
@@ -1040,7 +1049,8 @@ def inspect_oci_layout(
     native_elf_members.sort(key=lambda member: member["path"])
 
     payload_closure = None
-    if normalized_payload is not None:
+    if normalized_payload is not None or normalized_optional_payload:
+        normalized_payload = normalized_payload or {}
         actual_payload = {}
         payload_entries = []
         for path, expected_digest in sorted(normalized_payload.items()):
@@ -1049,12 +1059,18 @@ def inspect_oci_layout(
             _fail(entry["digest"] == expected_digest, f"expected payload digest mismatch: {path}")
             actual_payload[path] = entry["digest"]
             payload_entries.append({"path": path, "type": entry["type"], "digest": entry["digest"]})
+        for path, expected_digest in sorted(normalized_optional_payload.items()):
+            entry = rootfs.get(path)
+            if entry is not None:
+                _fail(entry["type"] in {"file", "hardlink"}, f"optional payload is not a final regular file or hardlink: {path}")
+                _fail(entry["digest"] == expected_digest, f"optional payload digest mismatch: {path}")
+        allowed_payload = set(normalized_payload or {}) | set(normalized_optional_payload)
         unexpected_payload = [
             path for path, entry in rootfs.items()
-            if entry["type"] in {"file", "hardlink"} and path not in normalized_payload
+            if entry["type"] in {"file", "hardlink"} and path not in allowed_payload
         ]
         _fail(not unexpected_payload, f"unexpected final payload paths outside expected_payload: {unexpected_payload}")
-        unexpected_elfs = [member["path"] for member in native_elf_members if member["path"] not in normalized_payload]
+        unexpected_elfs = [member["path"] for member in native_elf_members if member["path"] not in allowed_payload]
         payload_closure = {
             "file_digests": actual_payload,
             "entries": payload_entries,

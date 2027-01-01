@@ -51,6 +51,7 @@ from scripts.validate_rocm_parity import (
     _dependency_lock_identity,
     _check_snapshot_api_members,
     _check_workload_process,
+    _check_attach_ancestry,
     _workload_process_observation_code,
     _check_snapshot_tree_source,
     _check_host_bound_execution,
@@ -60,6 +61,7 @@ from scripts.validate_rocm_parity import (
     _oci_nested_executions,
     _check_native_oci_load_evidence,
     _final_docker_base,
+    _container_base_selection,
     _check_allowed_executable,
     _check_oci_runtime_evidence,
     _check_oci_execution_aliases,
@@ -4876,6 +4878,40 @@ def test_activity_trace_propagates_cwd_across_fork_and_clone_fs(tmp_path):
     assert result["inputs"] == sorted([str(sealed / "payload.s"), str(other / "payload.s")])
 
 
+def test_activity_trace_parses_each_operand_dirfd_and_descriptor_mutations(tmp_path):
+    trace = tmp_path / "dirfd.strace"
+    trace.write_text(
+        '123 openat(AT_FDCWD, "/tmp/root", O_RDONLY|O_DIRECTORY) = 3\n'
+        '123 openat(AT_FDCWD, "/tmp/outside", O_RDONLY|O_DIRECTORY) = 4\n'
+        '123 renameat(3</tmp/root>, "old", 4</tmp/outside>, "new", 0) = 0\n'
+        '123 symlinkat("target", 4</tmp/outside>, "link") = 0\n'
+        '123 execveat(3</tmp/root>, "worker", ["worker"], 0x1, 0) = 0\n'
+        '123 openat(AT_FDCWD, "/tmp/root/file", O_RDWR) = 5\n'
+        '123 fchmod(5, 0644) = 0\n'
+    )
+    result = read_activity_trace(trace, tmp_path)
+    assert result["executions"] == ["/tmp/root/worker"]
+    assert result["mutations"] == ["/tmp/root/old", "/tmp/outside/new", "/tmp/outside/link", "/tmp/root/file"]
+
+
+def test_unowned_tmp_deletion_is_not_exempted(tmp_path):
+    manifest, manifest_path = _compile_production_fixture(tmp_path)
+    method = manifest["methods"][0]
+    source_path, source_digest = next(iter(method["source_inputs"].items()))
+    shared = Path(f"/tmp/parity-unowned-{os.getpid()}")
+    script = f"from pathlib import Path; p=Path({str(shared)!r}); p.write_bytes(b'unrelated'); p.unlink()"
+    method.update({
+        "id": "build-amd-unowned-tmp", "method_type": "auxiliary", "operation": "install-assets",
+        "argv": ["/bin/sh", "-c", shlex.join(["/usr/bin/python3", "-c", script])],
+        "source_inputs": {source_path: source_digest}, "outputs": {},
+    })
+    method.pop("dependency_file")
+    method.pop("link_inputs")
+    manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+    with pytest.raises(ValueError, match="wrote outside its declared root"):
+        run_production(manifest_path)
+
+
 def test_compiler_arguments_include_audit_objects(tmp_path):
     audit = tmp_path / "libaudit.so"
     audit.write_bytes(b"audit")
@@ -7703,6 +7739,19 @@ def test_stress_requires_digest_bound_overlap_and_rejects_serialized_workers():
     starts = [worker["started_wall_ns"] for worker in session["workers"]]
     ends = [worker["ended_wall_ns"] for worker in session["workers"]]
     assert max(starts) < min(ends)
+    matching_platforms = {
+        platform["id"]: {**platform, "host": session["clock_domain"]["host"], "host_id": session["clock_domain"]["host_id"]}
+        for platform in data["evaluation_platforms"]
+    }
+    _check_stress_concurrency(
+        data["components"][0], data["components"][0]["behaviors"][0], data["stress_evidence"], data["stress_sessions"],
+        session["clock_domain"], matching_platforms,
+    )
+    with pytest.raises(ParityError, match="stress worker clock domain mismatch"):
+        _check_stress_concurrency(
+            data["components"][0], data["components"][0]["behaviors"][0], data["stress_evidence"], data["stress_sessions"],
+            session["clock_domain"], {platform["id"]: platform for platform in data["evaluation_platforms"]},
+        )
 
     original = copy.deepcopy(session)
     session["workers"][0]["raw_digest"] = DIGEST
@@ -7745,6 +7794,57 @@ def test_stress_requires_digest_bound_overlap_and_rejects_serialized_workers():
     assert max(starts) >= min(ends)
     with pytest.raises(ParityError, match="stress workers did not overlap"):
         validate_ledger(data)
+
+    before_delay = copy.deepcopy(session)
+    amd_worker = next(worker for worker in session["workers"] if worker["backend"] == "amd")
+    nvidia_worker = next(worker for worker in session["workers"] if worker["backend"] == "nvidia")
+    amd_run = next(run for run in runs if run["backend"] == "amd")
+    nvidia_run = next(run for run in runs if run["backend"] == "nvidia")
+    raw_amd = data["stress_evidence"][amd_run["stress"]["raw_digest"]]
+    raw_nvidia = data["stress_evidence"][nvidia_run["stress"]["raw_digest"]]
+    assert raw_amd["ended_monotonic_ns"] <= raw_nvidia["started_monotonic_ns"]
+    delayed_end = nvidia_worker["coordinator_started_wall_ns"] + 1_000_000
+    completion_record = amd_worker["coordinator_completion_execution"]
+    completion_record_terminal_digest = completion_record["terminal_digest"]
+    completion_terminal_path = Path(completion_record["terminal_path"])
+    completion_terminal_bytes = completion_terminal_path.read_bytes()
+    completion_terminal = json.loads(completion_terminal_bytes)
+    completion_terminal["ended_wall_ns"] = delayed_end
+    completion_terminal["wall_duration_ns"] = delayed_end - completion_terminal["started_wall_ns"]
+    completion_output_path = Path(completion_terminal["stdout_path"])
+    completion_output_bytes = completion_output_path.read_bytes()
+    completion_output = json.loads(completion_output_bytes)
+    completion_output["observed_wall_ns"] = delayed_end
+    completion_output_path.write_bytes(json.dumps(completion_output, sort_keys=True, separators=(",", ":")).encode())
+    completion_terminal["stdout_digest"] = "sha256:" + hashlib.sha256(completion_output_path.read_bytes()).hexdigest()
+    completion_terminal["record_digest"] = _digest({key: value for key, value in completion_terminal.items() if key != "record_digest"})
+    completion_terminal_path.write_bytes(json.dumps(completion_terminal, sort_keys=True, separators=(",", ":")).encode())
+    completion_record["terminal_digest"] = "sha256:" + hashlib.sha256(completion_terminal_path.read_bytes()).hexdigest()
+    amd_terminal_path = Path(amd_run["execution"]["terminal_path"])
+    amd_execution_terminal_bytes = amd_terminal_path.read_bytes()
+    amd_execution_terminal_digest = amd_run["execution"]["terminal_digest"]
+    amd_execution_terminal = json.loads(amd_execution_terminal_bytes)
+    amd_execution_terminal["ended_wall_ns"] = delayed_end
+    amd_execution_terminal["wall_duration_ns"] = delayed_end - amd_execution_terminal["started_wall_ns"]
+    amd_execution_terminal["record_digest"] = _digest({key: value for key, value in amd_execution_terminal.items() if key != "record_digest"})
+    amd_terminal_path.write_bytes(json.dumps(amd_execution_terminal, sort_keys=True, separators=(",", ":")).encode())
+    amd_run["execution"]["terminal_digest"] = "sha256:" + hashlib.sha256(amd_terminal_path.read_bytes()).hexdigest()
+    amd_worker["ended_wall_ns"] = delayed_end
+    amd_worker["coordinator_ended_wall_ns"] = delayed_end
+    session["record_digest"] = _digest({key: value for key, value in session.items() if key != "record_digest"})
+    Path(session["evidence_path"]).write_bytes(json.dumps(session, sort_keys=True, separators=(",", ":")).encode())
+    coordinator_intervals = [(worker["coordinator_started_wall_ns"], worker["coordinator_ended_wall_ns"]) for worker in session["workers"]]
+    assert max(started for started, _ in coordinator_intervals) < min(ended for _, ended in coordinator_intervals)
+    with pytest.raises(ParityError, match="stress workers did not overlap"):
+        _check_stress_concurrency(data["components"][0], data["components"][0]["behaviors"][0], data["stress_evidence"], data["stress_sessions"])
+    completion_terminal_path.write_bytes(completion_terminal_bytes)
+    completion_output_path.write_bytes(completion_output_bytes)
+    completion_record["terminal_digest"] = completion_record_terminal_digest
+    amd_terminal_path.write_bytes(amd_execution_terminal_bytes)
+    amd_run["execution"]["terminal_digest"] = amd_execution_terminal_digest
+    data["stress_sessions"][raw["session_id"]] = before_delay
+    Path(before_delay["evidence_path"]).write_bytes(json.dumps(before_delay, sort_keys=True, separators=(",", ":")).encode())
+    session = before_delay
 
     forged_start = min(starts)
     forged_end = max(ends)
@@ -9784,18 +9884,47 @@ def test_buildx_and_classic_builder_commands_enforce_offline_identity(tmp_path):
         source_commit=COMMIT,
         source_tree_digest=DIGEST,
     )
+    definition_text = (context / "Dockerfile").read_text()
+    resolved = _final_docker_base("Dockerfile", definition_text, build["build_args"])
+    source_base = {"category": "container-base", "origin": "base:Dockerfile:${BASE}", "digest": _digest("${BASE}")}
+    resolved_record = {
+        "image_id": "buildx-image",
+        "base_inventory_id": resolved["id"],
+        "base_reference_digest": source_base["digest"],
+        "resolved_base_inventory_id": resolved["id"],
+        "resolved_base_origin": resolved["origin"],
+        "resolved_base_reference_digest": _digest({"scratch": True}),
+    }
+    assert resolved["origin"] == "base:Dockerfile:scratch"
+    assert _container_base_selection(resolved_record, source_base, "Dockerfile", definition_text, build["build_args"]) == (resolved["id"], resolved["origin"])
+    with pytest.raises(ParityError, match="container ARG-resolved base mismatch"):
+        _container_base_selection({**resolved_record, "resolved_base_origin": "base:Dockerfile:${BASE}"}, source_base, "Dockerfile", definition_text, build["build_args"])
     execution = validate_execution_record(build["execution"], acceptance_run_id="acceptance", parent_execution_id="driver")
     _check_container_build_command(execution, build)
+    wrong_output = copy.deepcopy(execution)
+    output_index = wrong_output["invocation"]["argv"].index("--output") + 1
+    wrong_output["invocation"]["argv"][output_index] = "type=oci,dest=/tmp/substituted.tar"
+    with pytest.raises(ParityError, match="buildx output identity mismatch"):
+        _check_container_build_command(wrong_output, build)
     docker = build["runtime_identity"]["docker_cli_path"]
+    iid_path = tmp_path / "classic.iid"
+    iid_path.write_text(build["image_config_digest"] + "\n")
+    classic_build = {
+        **build,
+        "builder": "docker",
+        "image_iid": build["image_config_digest"],
+        "iid_path": str(iid_path),
+        "iid_digest": "sha256:" + hashlib.sha256(iid_path.read_bytes()).hexdigest(),
+    }
     classic_argv = [
         docker, "build", "--network=none", "--pull=false", "--file", build["definition_path"],
-        "--tag", image_reference, "--build-arg", "BASE=scratch", build["context_path"],
+        "--tag", image_reference, "--iidfile", str(iid_path), "--build-arg", "BASE=scratch", build["context_path"],
     ]
     classic_execution = {"invocation": {**execution["invocation"], "argv": classic_argv}, "terminal": execution["terminal"]}
     archive_mtime = Path(build["oci_archive_path"]).stat().st_mtime_ns
     save_execution = {
         "invocation": {
-            "argv": [docker, "save", "--output", build["oci_archive_path"], image_reference],
+            "argv": [docker, "save", "--output", build["oci_archive_path"], classic_build["image_iid"]],
             "executable_path": docker,
             "executable_digest": build["runtime_identity"]["docker_cli_digest"],
             "started_monotonic_ns": execution["terminal"]["ended_monotonic_ns"],
@@ -9803,23 +9932,29 @@ def test_buildx_and_classic_builder_commands_enforce_offline_identity(tmp_path):
         },
         "terminal": {"ended_wall_ns": archive_mtime},
     }
-    _check_container_build_command(classic_execution, build, save_execution)
+    _check_container_build_command(classic_execution, classic_build, save_execution)
     classic_execution["invocation"]["argv"][2] = "--network=host"
     with pytest.raises(ParityError, match="container build network is not offline"):
-        _check_container_build_command(classic_execution, build, save_execution)
+        _check_container_build_command(classic_execution, classic_build, save_execution)
     classic_execution["invocation"]["argv"][2] = "--network=none"
     early_save = copy.deepcopy(save_execution)
     early_save["invocation"]["started_monotonic_ns"] = execution["terminal"]["ended_monotonic_ns"] - 1
     with pytest.raises(ParityError, match="classic save started before build completion"):
-        _check_container_build_command(classic_execution, build, early_save)
+        _check_container_build_command(classic_execution, classic_build, early_save)
     stale_save = copy.deepcopy(save_execution)
     stale_save["invocation"]["started_wall_ns"] = archive_mtime + 1
     with pytest.raises(ParityError, match="classic archive freshness mismatch"):
-        _check_container_build_command(classic_execution, build, stale_save)
+        _check_container_build_command(classic_execution, classic_build, stale_save)
     stale_build = copy.deepcopy(execution)
     stale_build["invocation"]["started_wall_ns"] = archive_mtime + 1
     with pytest.raises(ParityError, match="buildx output freshness mismatch"):
         _check_container_build_command(stale_build, build)
+    tag_save = copy.deepcopy(save_execution)
+    tag_save["invocation"]["argv"][-1] = image_reference
+    with pytest.raises(ParityError, match="classic build save command mismatch"):
+        _check_container_build_command(classic_execution, classic_build, tag_save)
+    with pytest.raises(ParityError, match="classic build IID evidence mismatch"):
+        _check_container_build_command(classic_execution, {**classic_build, "image_iid": DIGEST}, save_execution)
 
 
 def test_docker_arg_base_selection_is_preserved_and_unresolved_from_fails():
@@ -9853,6 +9988,10 @@ def test_classic_selective_copy_payload_does_not_require_dockerfile(tmp_path):
         source_commit=COMMIT,
         source_tree_digest=DIGEST,
     )
+    assert build["image_iid"] == build["image_config_digest"]
+    assert build["runtime_executions"]["save"]["invocation_path"]
+    save_invocation = json.loads(Path(build["runtime_executions"]["save"]["invocation_path"]).read_text())
+    assert save_invocation["argv"][-1] == build["image_iid"]
     digest = "sha256:" + hashlib.sha256(application.read_bytes()).hexdigest()
     inspection = inspect_oci_layout(
         build["oci_layout_path"],
@@ -9860,6 +9999,18 @@ def test_classic_selective_copy_payload_does_not_require_dockerfile(tmp_path):
         expected_payload={"usr/local/bin/deepstream-app": digest},
     )
     assert not inspection["payload_closure"]["unexpected_elfs"]
+    _check_oci_archive_evidence({
+        "execution": {"execution_id": build["execution_id"], "acceptance_run_id": "acceptance"},
+        "archive_inspection": build["archive_inspection"],
+        "image_archive": {"path": build["oci_archive_path"], "digest": build["oci_archive_digest"]},
+        "image_manifest_digest": build["image_manifest_digest"],
+        "image_config_digest": build["image_config_digest"],
+        "layer_digests": build["layer_digests"],
+        "diff_ids": build["diff_ids"],
+        "image_reference": build["image_reference"],
+    })
+    with pytest.raises(ValueError, match="selected image reference"):
+        _prepare_oci_archive_layout(Path(build["oci_archive_path"]), "parity-classic-selective:substituted", tmp_path / "wrong-tag-layout")
 
 
 def test_oci_runtime_requires_physical_archive_for_native_closure():
@@ -9920,6 +10071,30 @@ def test_oci_cleanup_failure_still_checks_absence_and_preserves_original(tmp_pat
     assert any("cleanup removal failure" in message for message in messages)
     assert [call[0][1] for call in calls] == ["rm", "container"]
     assert calls[0][1] is True and calls[1][1] is False
+
+
+def test_optional_payload_is_validated_without_being_required(tmp_path):
+    layout = tmp_path / "optional"
+    manifest_digest, _, _, payload_digest = _nested_zstd_oci_layout(layout, ({"path": "optional-file", "content": b"optional payload\n"},))
+    optional = tmp_path / "optional-file"
+    optional.write_text("optional payload\n")
+    digest = "sha256:" + hashlib.sha256(optional.read_bytes()).hexdigest()
+    inspection = inspect_oci_layout(layout, expected_manifest_digest=manifest_digest, expected_payload={"etc/deepstream-probe.txt": payload_digest}, optional_payload={"optional-file": digest})
+    assert inspection["payload_closure"] is not None
+    with pytest.raises(ValueError, match="optional payload digest mismatch"):
+        inspect_oci_layout(layout, expected_manifest_digest=manifest_digest, expected_payload={"etc/deepstream-probe.txt": payload_digest}, optional_payload={"optional-file": "sha256:" + "0" * 64})
+
+
+def test_direct_cli_entry_points_do_not_require_pythonpath():
+    repository = Path(__file__).resolve().parents[2]
+    environment = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    for script in ("validate_rocm_parity.py", "rocm_acceptance.py"):
+        result = subprocess.run(
+            [os.environ.get("PYTHON", "python3"), f"scripts/{script}", "--help"],
+            cwd=repository, env=environment, check=False, capture_output=True, text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "usage:" in result.stdout
 
 
 def test_oci_native_closure_visits_disconnected_cycles():
@@ -10461,6 +10636,15 @@ def test_rocprofiler_accepts_same_device_d2d_and_rejects_cross_device(copy_kind)
     }
     _, records = _parse_rocprof_activity(document, device, "test-host", "test-machine")
     assert len(records) == 1 and records[0]["copy_kind"] == copy_kind
+    missing_association = copy.deepcopy(document)
+    missing_association["rocprofiler-sdk-tool"][0]["buffer_records"]["hip_api"] = missing_association["rocprofiler-sdk-tool"][0]["buffer_records"]["hip_api"][1:]
+    with pytest.raises(ParityError, match="copy device association missing"):
+        _parse_rocprof_activity(missing_association, device, "test-host", "test-machine")
+    missing_endpoint = copy.deepcopy(document)
+    copy_record = missing_endpoint["rocprofiler-sdk-tool"][0]["buffer_records"]["hip_api"][1]
+    copy_record["args"] = [argument for argument in copy_record["args"] if argument["name"] != "srcDevice"]
+    with pytest.raises(ParityError, match="D2D endpoint ordinal missing"):
+        _parse_rocprof_activity(missing_endpoint, device, "test-host", "test-machine")
     cross = copy.deepcopy(document)
     copy_record = cross["rocprofiler-sdk-tool"][0]["buffer_records"]["hip_api"][1]
     copy_record["args"][-1]["value"] = "1"
@@ -10537,6 +10721,41 @@ def test_attach_workload_observation_authenticates_real_ancestry_and_lifetime(tm
     activity.pop("workload_process_observation_execution")
     with pytest.raises(ParityError, match="missing workload process observation execution"):
         _check_workload_process(run, activity, execution_evidence, profiler_evidence, metadata, platform)
+
+
+def test_attach_ancestry_accepts_direct_and_multi_level_descendants():
+    _check_attach_ancestry({"process_id": 222, "parent_process_id": 111, "ancestor_process_ids": [111], "observation_kind": "runner-descendant"}, 111, "direct")
+    _check_attach_ancestry({"process_id": 222, "parent_process_id": 222, "ancestor_process_ids": [222, 111], "observation_kind": "runner-descendant"}, 111, "multi")
+    _check_attach_ancestry({"process_id": 222, "parent_process_id": 111, "ancestor_process_ids": [], "observation_kind": "runner-descendant"}, 222, "self")
+    with pytest.raises(ParityError, match="ancestry mismatch"):
+        _check_attach_ancestry({"process_id": 222, "parent_process_id": 111, "ancestor_process_ids": [222], "observation_kind": "runner-descendant"}, 222, "wrong-parent")
+
+
+def test_workload_observation_handles_process_names_with_spaces(tmp_path):
+    target = ["/bin/bash", "-c", "exec -a 'worker A' /usr/bin/python3 -c 'import time;time.sleep(0.2)'"]
+    execution_id = "worker-with-spaces"
+    result_digest = _digest({"test": DIGEST})
+    observation = {}
+
+    def start(process):
+        terminal_path = tmp_path / (hashlib.sha256(execution_id.encode()).hexdigest()[:24] + ".terminal.json")
+        code = _workload_process_observation_code(execution_id, process.pid, process.pid, result_digest, str(terminal_path))
+
+        def monitor():
+            observation["record"] = execute(
+                ["/usr/bin/python3", "-I", "-S", "-B", "-c", code], cwd=tmp_path, evidence_root=tmp_path,
+                execution_id=f"{execution_id}-observation", acceptance_run_id="acceptance",
+                parent_execution_id=execution_id, environment=_runtime_probe_environment(),
+            )
+
+        observation["thread"] = threading.Thread(target=monitor)
+        observation["thread"].start()
+
+    execute(target, cwd=tmp_path, evidence_root=tmp_path, execution_id=execution_id, acceptance_run_id="acceptance", parent_execution_id="driver", environment={"PATH": "/usr/bin:/bin"}, on_spawn=start)
+    observation["thread"].join()
+    terminal = json.loads(Path(observation["record"]["terminal_path"]).read_text())
+    process = json.loads(Path(terminal["stdout_path"]).read_text())
+    assert process["process_id"] > 0 and process["parent_process_id"] > 0 and process["ended_monotonic_ns"] >= process["started_monotonic_ns"]
 
 
 def test_workload_gpu_activity_binds_profiler_process(tmp_path):
@@ -11804,12 +12023,32 @@ def test_http_keyword_session_and_alias_downloads_are_discovered():
     ]
 
 
+def test_abbreviated_http_session_and_client_constructors_are_tracked():
+    source = (
+        "import requests\n"
+        "import httpx\n"
+        "from requests import Session as S\n"
+        "s = requests.Session()\n"
+        "s.get('https://example.invalid/session.bin')\n"
+        "x = S()\n"
+        "x.get('https://example.invalid/imported-session.bin')\n"
+        "c = httpx.Client()\n"
+        "c.get('https://example.invalid/client.bin')\n"
+    )
+    _, downloads = _python_dynamic_inventory("abbreviated.py", source)
+    assert [download["url"] for download in downloads] == [
+        "https://example.invalid/session.bin",
+        "https://example.invalid/imported-session.bin",
+        "https://example.invalid/client.bin",
+    ]
+
+
 @pytest.mark.parametrize("binding", [
     "from config import revision\n",
     "del revision\n",
     "for item in []:\n    revision = 'main'\nelse:\n    snapshot_download(repo_id='org/model', revision=revision)\n",
     "[(revision := 'main') for item in [0]]\n",
-    "for item in [0]:\n    snapshot_download(repo_id='org/model', revision=revision)\n    revision = 'main'\n",
+    "for item in []:\n    snapshot_download(repo_id='org/model', revision=revision)\n    revision = 'main'\n",
 ])
 def test_ambiguous_reaching_revisions_require_typed_resolver(binding):
     revision = "1" * 40
