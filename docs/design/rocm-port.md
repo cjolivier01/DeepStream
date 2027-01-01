@@ -2396,11 +2396,12 @@ digest-bound `strace` activity envelope, including descendant executable
 identities and actual read-before-write inputs. Real `strace -f` output may use
 bare numeric PIDs or `[pid N]` prefixes; both forms are normalized before
 matching complete, unfinished, and resumed syscalls so descendant exec/read/
-mutation evidence is complete. An unfinished path mutation with intervening
-activity has ambiguous filesystem ordering and fails closed. Before spawning a
+mutation evidence is complete. An unfinished path-resolving syscall whose
+ordering conflicts with a filesystem mutation fails closed; this covers deferred
+open/exec/stat operations as well as unfinished mutations. Before spawning a
 traced method, the runner seals symlink targets and inode identities plus
 non-link directory paths for its working tree, executable/argument paths,
-target chains, and tool/runtime search locations. Replay across confined mount
+target chains, and recursive tool/runtime search locations. Replay across confined mount
 layouts uses that sealed state rather than the replay host's links. Replay never
 infers historical targets from final filesystem links; unknown live links fail
 closed. Components resolve in kernel order, following an
@@ -2430,7 +2431,9 @@ Directory renames move recorded symlink subtrees and rebase live cwd/descriptor
 locations; exchanged names swap both subtrees, while locations invalidated by
 replacement fail closed.
 Every traced write and metadata mutation, including chmod, rename, unlink, and root-directory
-metadata, is confined to the declared root. The sole external exemption is a direct `/tmp`
+metadata, is confined to the declared root using its syscall-time lexical path.
+Authorization never rebinds a historical path through the final filesystem or a
+later symlink. The sole external exemption is a direct `/tmp`
 child whose successful `O_CREAT|O_EXCL` open proves method ownership and which
 is absent, including as a symlink, before method completion. Auxiliary methods
 declare a positive operation
@@ -2511,9 +2514,11 @@ OCI layout and a pre-build `docker image inspect` proving that the daemon's
 local config ID and ordered diff IDs equal that layout. `--pull=false` alone is
 not local-base or registry-confinement proof. The same proof covers external
 images named by `COPY --from` and `RUN --mount from=`. Dockerfile instructions
-are parsed case-insensitively as logical lines with continuations and heredoc
-boundaries; external-image expansion follows stage-local ARG declarations and
-inherited stage arguments. Every effective buildx builder, including the implicit
+are parsed case-insensitively as logical lines with token-preserving
+continuations and quote-aware heredoc boundaries. Stage aliases and targets are
+case-insensitive. External-image expansion follows quoted and empty ARG defaults,
+the `-`, `:-`, `+`, and `:+` operators, stage-local declarations, and inherited
+stage arguments. Every effective buildx builder, including the implicit
 default, must return its name and the local `docker` driver from a pre-build
 inspection. Validation binds that identity and output, and also matches an
 explicit `--builder` argument when supplied. Build records preserve `--target`;
@@ -2562,9 +2567,12 @@ Launch invocation, outer runtime, and daemon inspection must agree exactly on
 command and command string, environment, working directory, user, supplementary
 groups, requested mounts, and requested devices for ordinary and
 driver/confinement runs. A default numeric host UID/GID identity carries its
-supplementary GPU/device groups explicitly. Captured `docker info` stdout must
-match the recorded daemon identity before remapping claims are trusted, and the
-runtime and detached inspection contain identical complete namespace snapshots.
+supplementary GPU/device groups explicitly. Captured `docker info` and buildx
+inspection executions use the authenticated physical Docker CLI `argv[0]` and
+digest, the launch/build parent execution, and the exact environment, including
+`DOCKER_CONTEXT`. Captured `docker info` stdout must match the recorded daemon
+identity before remapping claims are trusted, and the runtime and detached
+inspection contain identical complete namespace snapshots.
 Directory mounts are recomputed with `_tree_identity` and applied with Docker
 directory-shadowing semantics before closure resolution. Every mounted ELF,
 including disconnected and cross-mount cycles, is inspected at its target-relative path; native inputs must be read-only and stale, shadowed, mutated, or unrecorded providers fail.
@@ -2633,11 +2641,13 @@ assignments receive the same tracking. Constructor attributes resolve through
 module aliases such as `rq.Session()` and `hx.Client()`, and synchronous or
 asynchronous context-manager assignments retain the client marker. Assigned
 function and bound-method aliases propagate the same marker through live
-lexical scopes. Function bodies resolve late-bound globals and closures after
-the enclosing scope, while parameters and local assignments shadow outer
-clients; `global`/`nonlocal` declarations retain their enclosing bindings.
-Class methods skip class-local namespaces, and `httpx.AsyncClient` is recognized
-in direct, aliased, constructor-bound, and async context forms.
+lexical scopes. Functions and lambdas are analyzed after late bindings, with
+re-analysis when enclosing-binding versions change. Parameters and local
+assignments shadow outer clients; `global`/`nonlocal` writes update their proper
+enclosing bindings. Comprehension targets stay comprehension-local, loop-else
+bodies retain lexical parents, and methods and class-body lambdas skip every
+class namespace. `httpx.AsyncClient` is recognized in direct, aliased,
+constructor-bound, and async context forms.
 Reaching-definition analysis invalidates imports, deletions, repeated-loop
 bindings, and comprehension assignment expressions, and merges loop-else paths
 conservatively; comprehension-local targets do not leak. Ambiguous revisions

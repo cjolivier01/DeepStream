@@ -237,9 +237,9 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
         closure, activity_inputs, activity_metadata_inputs = _activity_inputs(Path(activity["path"]), Path(invocation["cwd"]), invocation["argv"], preexisting_paths, activity["symlinks"], activity["symlink_inodes"], activity["non_symlinks"])
         for value in [*closure["outputs"], *closure["mutations"]]:
             candidate = Path(value)
-            if dependency_file is not None and candidate.resolve(strict=False) == dependency_file.resolve(strict=False):
+            if dependency_file is not None and candidate == dependency_file:
                 continue
-            if candidate.is_absolute() and candidate.resolve(strict=False).is_relative_to(root):
+            if candidate.is_absolute() and candidate.is_relative_to(root):
                 continue
             if candidate.parent == Path("/tmp") and value in closure["owned_temporary"] and not candidate.exists() and not candidate.is_symlink():
                 continue

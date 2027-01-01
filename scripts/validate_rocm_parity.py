@@ -1503,11 +1503,22 @@ def _authenticated_docker_info(runtime: dict[str, Any], acceptance_run_id: str) 
     identity = runtime.get("runtime_identity") or {}
     execution = (runtime.get("runtime_executions") or {}).get("info")
     _fail(isinstance(execution, dict), "missing captured Docker info execution")
-    evidence = _check_execution(
-        {"execution": execution}, execution["parent_execution_id"],
+    expected_parent = runtime["parent_execution_id"] if "parent_execution_id" in runtime else runtime["execution"]["parent_execution_id"]
+    launch = _check_execution(
+        runtime, expected_parent, require_success=False,
         acceptance_run_id=acceptance_run_id, check_command=False,
     )
-    _fail(evidence["invocation"]["argv"][1:] == ["info", "--format", "{{json .}}"], "Docker info invocation mismatch")
+    evidence = _check_execution(
+        {"execution": execution}, expected_parent,
+        acceptance_run_id=acceptance_run_id, check_command=False,
+    )
+    invocation = evidence["invocation"]
+    launch_invocation = launch["invocation"]
+    _fail(launch_invocation["executable_path"] == identity.get("docker_cli_path") and launch_invocation["executable_digest"] == identity.get("docker_cli_digest"), "Docker launch/info executable identity mismatch")
+    _fail(invocation["executable_path"] == launch_invocation["executable_path"] and invocation["executable_digest"] == launch_invocation["executable_digest"], "Docker info executable identity mismatch")
+    _fail(invocation["argv"] and invocation["argv"][0] == launch_invocation["argv"][0], "Docker info argv executable mismatch")
+    _fail(invocation["environment"] == launch_invocation["environment"], "Docker info environment mismatch")
+    _fail(invocation["argv"][1:] == ["info", "--format", "{{json .}}"], "Docker info invocation mismatch")
     observed = json.loads(Path(evidence["terminal"]["stdout_path"]).read_text())
     _fail(isinstance(observed, dict) and observed == identity.get("docker_info"), "Docker info identity/output mismatch")
     return observed
@@ -4821,53 +4832,205 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         tree = python_ast.parse(text, filename=path)
     except SyntaxError as error:
         raise ParityError(f"invalid Python source for {path}: {error}") from error
-    loads = []
-    downloads = []
+    load_results = {}
+    download_results = {}
+    deferred = {}
+    pending = {}
 
-    class LexicalScope(dict):
-        def __init__(self, parent):
-            super().__init__()
+    class LexicalScope:
+        def __init__(self, kind, parent=None):
+            self.kind = kind
             self.parent = parent
-            self.declared = set()
+            self.module = self if parent is None else parent.module
+            self.values = {}
+            self.version = 0
+            self.local_names = set()
+            self.global_names = set()
+            self.nonlocal_names = set()
 
-        def get(self, name, default=None):
-            if dict.__contains__(self, name):
-                return dict.get(self, name)
-            return self.parent.get(name, default)
+        def ancestors(self):
+            scope = self.parent
+            while scope is not None:
+                yield scope
+                scope = scope.parent
 
-        def __getitem__(self, name):
-            if dict.__contains__(self, name):
-                return dict.__getitem__(self, name)
-            return self.parent[name]
+    def scope_bindings(body):
+        bindings = set()
+        globals_ = set()
+        nonlocals = set()
 
-        def __contains__(self, name):
-            return dict.__contains__(self, name) or name in self.parent
+        class BindingVisitor(python_ast.NodeVisitor):
+            def visit_Name(self, node):
+                if isinstance(node.ctx, (python_ast.Store, python_ast.Del)):
+                    bindings.add(node.id)
 
-        def declare(self, name):
-            dict.pop(self, name, None)
-            self.declared.add(name)
+            def visit_Global(self, node):
+                globals_.update(node.names)
 
-        def fork(self):
-            scope = LexicalScope(self.parent)
-            scope.update(self)
-            scope.declared = set(self.declared)
-            return scope
+            def visit_Nonlocal(self, node):
+                nonlocals.update(node.names)
 
-    def copy_scope(constants):
-        return constants.fork() if isinstance(constants, LexicalScope) else dict(constants)
+            def visit_NamedExpr(self, node):
+                bindings.add(node.target.id)
+                self.visit(node.value)
 
-    def function_scope(node, parent):
-        scope = LexicalScope(parent)
-        arguments = node.args
-        for parameter in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs, arguments.vararg, arguments.kwarg]:
-            if parameter is not None:
-                scope[parameter.arg] = None
-        if isinstance(node.body, list):
-            for name in bound_names(node.body):
-                scope[name] = None
+            def visit_FunctionDef(self, node):
+                bindings.add(node.name)
+                for expression in [*node.decorator_list, *node.args.defaults, *node.args.kw_defaults]:
+                    if expression is not None:
+                        self.visit(expression)
+
+            visit_AsyncFunctionDef = visit_FunctionDef
+
+            def visit_ClassDef(self, node):
+                bindings.add(node.name)
+                for expression in [*node.decorator_list, *node.bases, *(keyword.value for keyword in node.keywords)]:
+                    self.visit(expression)
+
+            def visit_Lambda(self, node):
+                for expression in [*node.args.defaults, *node.args.kw_defaults]:
+                    if expression is not None:
+                        self.visit(expression)
+
+            def visit_comprehension(self, node):
+                for generator in node.generators:
+                    self.visit(generator.iter)
+                    for condition in generator.ifs:
+                        self.visit(condition)
+                if isinstance(node, python_ast.DictComp):
+                    self.visit(node.key)
+                    self.visit(node.value)
+                else:
+                    self.visit(node.elt)
+
+            visit_ListComp = visit_comprehension
+            visit_SetComp = visit_comprehension
+            visit_DictComp = visit_comprehension
+            visit_GeneratorExp = visit_comprehension
+
+        for statement in body if isinstance(body, list) else [body]:
+            BindingVisitor().visit(statement)
+        return bindings, globals_, nonlocals
+
+    def configure_scope(scope, body, arguments=None):
+        bindings, globals_, nonlocals = scope_bindings(body)
+        if arguments is not None:
+            bindings.update(parameter.arg for parameter in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs, arguments.vararg, arguments.kwarg] if parameter is not None)
+        scope.local_names = bindings - globals_ - nonlocals
+        scope.global_names = globals_
+        scope.nonlocal_names = nonlocals
+
+    def function_parent(scope):
+        while scope is not None and scope.kind == "class":
+            scope = scope.parent
         return scope
 
-    def http_marker(node: python_ast.AST, constants: dict[str, Any]) -> tuple[str, str] | None:
+    def nonlocal_scope(scope, name):
+        parent = scope.parent
+        while parent is not None:
+            if parent.kind == "function":
+                if name in parent.local_names:
+                    return parent
+                if name in parent.nonlocal_names:
+                    return nonlocal_scope(parent, name)
+            parent = parent.parent
+        return scope.module
+
+    def assignment_scope(scope, name, named_expression=False):
+        if named_expression:
+            while scope.kind == "comprehension":
+                scope = scope.parent
+        if name in scope.global_names:
+            return scope.module
+        if name in scope.nonlocal_names:
+            return nonlocal_scope(scope, name)
+        return scope
+
+    class ScopeState:
+        def __init__(self, scope, parent=None):
+            self.scope = scope
+            self.values = {
+                scope: {name: None for name in scope.local_names} if scope.kind == "function" else {},
+            }
+            for ancestor in scope.ancestors():
+                if parent is not None and ancestor in parent.values:
+                    self.values[ancestor] = dict(parent.values[ancestor])
+                else:
+                    self.values[ancestor] = dict(ancestor.values)
+
+        def fork(self):
+            scope = object.__new__(ScopeState)
+            scope.scope = self.scope
+            scope.values = {parent: dict(values) for parent, values in self.values.items()}
+            return scope
+
+        def get(self, name, default=None):
+            scope = self.scope
+            while scope is not None:
+                if name in scope.global_names:
+                    return self.values.get(scope.module, {}).get(name, default)
+                if name in scope.nonlocal_names:
+                    return self.values.get(nonlocal_scope(scope, name), {}).get(name, default)
+                values = self.values.get(scope, {})
+                if name in values or scope.kind == "function" and name in scope.local_names:
+                    return values.get(name, default)
+                scope = scope.parent
+            return default
+
+        def __contains__(self, name):
+            marker = object()
+            return self.get(name, marker) is not marker
+
+        def __getitem__(self, name):
+            marker = object()
+            value = self.get(name, marker)
+            if value is marker:
+                raise KeyError(name)
+            return value
+
+        def __setitem__(self, name, value):
+            self.set(name, value)
+
+        def __iter__(self):
+            return iter(self.values[self.scope])
+
+        def set(self, name, value, named_expression=False):
+            scope = assignment_scope(self.scope, name, named_expression)
+            if scope not in self.values:
+                self.values[scope] = dict(scope.values)
+            self.values[scope][name] = value
+
+        def adopt_shared(self, other):
+            for scope, values in other.values.items():
+                if scope != other.scope and scope in self.values:
+                    self.values[scope] = dict(values)
+
+        def commit(self):
+            for scope, values in self.values.items():
+                if scope.values != values:
+                    scope.values = dict(values)
+                    scope.version += 1
+
+    def copy_scope(constants):
+        return constants.fork()
+
+    def merge(scopes, constants):
+        for parent in constants.values:
+            keys = set().union(*(scope.values.get(parent, {}).keys() for scope in scopes)) if scopes else set()
+            values = constants.values[parent]
+            for key in keys:
+                candidates = [scope.values.get(parent, {}).get(key) for scope in scopes]
+                values[key] = candidates[0] if all(value == candidates[0] for value in candidates[1:]) else None
+
+    def defer_function(node, parent):
+        if node in deferred:
+            return
+        scope = LexicalScope("function", function_parent(parent))
+        configure_scope(scope, node.body, node.args)
+        deferred[node] = {"scope": scope, "versions": {}}
+        pending[node] = None
+
+    def http_marker(node: python_ast.AST, constants: ScopeState) -> tuple[str, str] | None:
         if not isinstance(node, python_ast.Name):
             return None
         value = constants.get(node.id)
@@ -4875,7 +5038,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return value[1], value[2]
         return None
 
-    def http_call(node: python_ast.Call, constants: dict[str, Any]) -> tuple[bool, str]:
+    def http_call(node: python_ast.Call, constants: ScopeState) -> tuple[bool, str]:
         name = python_ast.unparse(node.func)
         api = name.rsplit(".", 1)[-1]
         direct_marker = http_marker(node.func, constants)
@@ -4895,7 +5058,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return any(token in receiver for token in ("session", "client", "http", "requests", "urllib")), api
         return False, api
 
-    def http_constructor(node: python_ast.AST, constants: dict[str, Any]) -> tuple[str, str, str] | None:
+    def http_constructor(node: python_ast.AST, constants: ScopeState) -> tuple[str, str, str] | None:
         if not isinstance(node, python_ast.Call):
             return None
         name = python_ast.unparse(node.func)
@@ -4914,7 +5077,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     return "http-alias", canonical, ""
         return None
 
-    def http_attribute(node: python_ast.AST, constants: dict[str, Any]) -> tuple[str, str] | None:
+    def http_attribute(node: python_ast.AST, constants: ScopeState) -> tuple[str, str] | None:
         if isinstance(node, python_ast.Name):
             value = constants.get(node.id)
             if isinstance(value, tuple) and len(value) == 3 and value[0] == "http-alias":
@@ -4930,7 +5093,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 return module, f"{attribute + '.' if attribute else ''}{node.attr}"
         return None
 
-    def http_value(node: python_ast.AST, constants: dict[str, Any]) -> Any:
+    def http_value(node: python_ast.AST, constants: ScopeState) -> Any:
         constructor = http_constructor(node, constants)
         if constructor is not None:
             return constructor
@@ -4945,12 +5108,14 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 return "http-alias", module, node.attr
         return _python_expression(node, constants)[0]
 
-    def emit_call(node: python_ast.Call, constants: dict[str, Any]) -> None:
+    def emit_call(node: python_ast.Call, constants: ScopeState) -> None:
+        load_results.pop(node, None)
+        download_results.pop(node, None)
         if not (node.args or node.keywords):
             return
         name = python_ast.unparse(node.func)
         if name.endswith("CDLL") and node.args:
-            loads.append(((node.lineno, node.col_offset), python_ast.unparse(node.args[0])))
+            load_results[node] = ((node.lineno, node.col_offset), python_ast.unparse(node.args[0]))
         is_http, http_api = http_call(node, constants)
         if is_http:
             argument_node = next((keyword.value for keyword in node.keywords if keyword.arg in {"url", "uri"}), None)
@@ -4960,7 +5125,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     argument_node = node.args[index]
             if argument_node is not None:
                 value, expression = _python_expression(argument_node, constants)
-                downloads.append({"url": value, "expression": expression, "offset": (node.lineno, node.col_offset)})
+                download_results[node] = {"url": value, "expression": expression, "offset": (node.lineno, node.col_offset)}
         api = name.rsplit(".", 1)[-1]
         if api not in {"hf_hub_download", "snapshot_download", "from_pretrained"}:
             return
@@ -4993,26 +5158,32 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             else:
                 url = f"https://huggingface.co/{prefixes[repo_type]}{repository}/tree/{revision}"
         url = url or (resolved_urls or {}).get(resolution_key)
-        downloads.append({"url": url, "expression": expression, "offset": (node.lineno, node.col_offset), "revision": revision, "revision_expression": revision_expression, "resolution_key": resolution_key, "kind": "file" if api == "hf_hub_download" else "snapshot"})
+        download_results[node] = {"url": url, "expression": expression, "offset": (node.lineno, node.col_offset), "revision": revision, "revision_expression": revision_expression, "resolution_key": resolution_key, "kind": "file" if api == "hf_hub_download" else "snapshot"}
 
-    def visit_expression(node: python_ast.AST, constants: dict[str, Any]) -> None:
+    def visit_expression(node: python_ast.AST, constants: ScopeState) -> None:
         if isinstance(node, python_ast.Call):
             emit_call(node, constants)
         elif isinstance(node, python_ast.NamedExpr):
-            assign(node.target, None, constants)
+            assign(node.target, None, constants, named_expression=True)
+        elif isinstance(node, python_ast.Lambda):
+            for default in [*node.args.defaults, *node.args.kw_defaults]:
+                if default is not None:
+                    visit_expression(default, constants)
+            defer_function(node, constants.scope)
+            return
         elif isinstance(node, (python_ast.ListComp, python_ast.SetComp, python_ast.DictComp, python_ast.GeneratorExp)):
             visit_comprehension(node, constants)
             return
         for child in python_ast.iter_child_nodes(node):
-            if isinstance(child, python_ast.Lambda):
-                visit_expression(child.body, function_scope(child, constants))
-            else:
-                visit_expression(child, constants)
+            visit_expression(child, constants)
 
-    def visit_comprehension(node: python_ast.AST, constants: dict[str, Any]) -> None:
-        local = copy_scope(constants)
+    def visit_comprehension(node: python_ast.AST, constants: ScopeState) -> None:
+        visit_expression(node.generators[0].iter, constants)
+        parent = function_parent(constants.scope) if constants.scope.kind == "class" else constants.scope
+        local = ScopeState(LexicalScope("comprehension", parent), constants)
         for index, generator in enumerate(node.generators):
-            visit_expression(generator.iter, constants if index == 0 else local)
+            if index:
+                visit_expression(generator.iter, local)
             assign(generator.target, None, local)
             for condition in generator.ifs:
                 visit_expression(condition, local)
@@ -5021,64 +5192,24 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             visit_expression(node.value, local)
         else:
             visit_expression(node.elt, local)
-        for descendant in python_ast.walk(node):
-            if isinstance(descendant, python_ast.NamedExpr):
-                assign(descendant.target, None, constants)
+        constants.adopt_shared(local)
 
-    def assign(target: python_ast.AST, value: Any, constants: dict[str, Any]) -> None:
+    def assign(target: python_ast.AST, value: Any, constants: ScopeState, named_expression: bool = False) -> None:
         if isinstance(target, python_ast.Name):
-            constants[target.id] = value
+            constants.set(target.id, value, named_expression)
         elif isinstance(target, (python_ast.Tuple, python_ast.List)):
             for element in target.elts:
-                assign(element, None, constants)
+                assign(element, None, constants, named_expression)
         elif isinstance(target, python_ast.Starred):
-            assign(target.value, None, constants)
+            assign(target.value, None, constants, named_expression)
 
-    def merge(scopes: list[dict[str, Any]], constants: dict[str, Any]) -> None:
-        keys = set().union(*(scope.keys() for scope in scopes)) if scopes else set()
-        for key in keys:
-            values = [scope.get(key) for scope in scopes]
-            constants[key] = values[0] if all(value == values[0] for value in values[1:]) else None
+    def prebind_loop(scope, body):
+        bindings, globals_, nonlocals = scope_bindings(body)
+        outer = scope.scope.global_names | scope.scope.nonlocal_names
+        for name in bindings - globals_ - nonlocals - outer:
+            scope.values[scope.scope][name] = None
 
-    def bound_names(body: list[python_ast.stmt]) -> set[str]:
-        names = set()
-
-        class BindingVisitor(python_ast.NodeVisitor):
-            def visit_Name(self, node):
-                if isinstance(node.ctx, (python_ast.Store, python_ast.Del)):
-                    names.add(node.id)
-
-            def visit_FunctionDef(self, node):
-                names.add(node.name)
-
-            visit_AsyncFunctionDef = visit_FunctionDef
-
-            def visit_ClassDef(self, node):
-                names.add(node.name)
-
-            def visit_Lambda(self, node):
-                return
-
-            def visit_Import(self, node):
-                for alias in node.names:
-                    names.add(alias.asname or alias.name.split(".", 1)[0])
-
-            def visit_ImportFrom(self, node):
-                for alias in node.names:
-                    if alias.name != "*":
-                        names.add(alias.asname or alias.name)
-
-            def visit_Global(self, node):
-                names.update(node.names)
-
-            def visit_Nonlocal(self, node):
-                names.update(node.names)
-
-        for statement in body:
-            BindingVisitor().visit(statement)
-        return names
-
-    def branch(bodies: list[list[python_ast.stmt]], constants: dict[str, Any], include_incoming: bool = False) -> None:
+    def branch(bodies: list[list[python_ast.stmt]], constants: ScopeState, include_incoming: bool = False) -> None:
         scopes = [copy_scope(constants)] if include_incoming else []
         for body in bodies:
             scope = copy_scope(constants)
@@ -5086,8 +5217,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             scopes.append(scope)
         merge(scopes, constants)
 
-    def process(body: list[python_ast.stmt], constants: dict[str, Any], function_parent=None) -> None:
-        deferred = []
+    def process(body: list[python_ast.stmt], constants: ScopeState) -> None:
         for node in body:
             if isinstance(node, (python_ast.FunctionDef, python_ast.AsyncFunctionDef)):
                 for decorator in node.decorator_list:
@@ -5096,17 +5226,20 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     if default is not None:
                         visit_expression(default, constants)
                 assign(python_ast.Name(id=node.name, ctx=python_ast.Store()), None, constants)
-                parent = constants if function_parent is None else function_parent
-                deferred.append((node, function_scope(node, parent)))
+                defer_function(node, constants.scope)
             elif isinstance(node, python_ast.ClassDef):
                 for decorator in node.decorator_list:
                     visit_expression(decorator, constants)
                 assign(python_ast.Name(id=node.name, ctx=python_ast.Store()), None, constants)
-                process(node.body, LexicalScope(constants), function_parent=constants)
+                class_scope = LexicalScope("class", function_parent(constants.scope))
+                configure_scope(class_scope, node.body)
+                class_state = ScopeState(class_scope, constants)
+                process(node.body, class_state)
+                constants.adopt_shared(class_state)
             elif isinstance(node, (python_ast.Import, python_ast.ImportFrom)):
                 for alias in node.names:
                     if alias.name == "*":
-                        for name in constants:
+                        for name in list(constants):
                             constants[name] = None
                         continue
                     if isinstance(node, python_ast.Import):
@@ -5142,24 +5275,22 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 branch([node.body, node.orelse] if node.orelse else [node.body], constants, not node.orelse)
             elif isinstance(node, (python_ast.For, python_ast.AsyncFor)):
                 visit_expression(node.iter, constants)
-                incoming = dict(constants)
+                incoming = copy_scope(constants)
                 scope = copy_scope(constants)
-                for name in bound_names([*node.body, *node.orelse]):
-                    scope[name] = None
+                prebind_loop(scope, [*node.body, *node.orelse])
                 assign(node.target, None, scope)
                 process(node.body, scope)
-                alternate = dict(scope)
+                alternate = copy_scope(scope)
                 merge([incoming, scope], alternate)
                 process(node.orelse, alternate)
                 merge([incoming, scope, alternate], constants)
             elif isinstance(node, python_ast.While):
                 visit_expression(node.test, constants)
-                incoming = dict(constants)
+                incoming = copy_scope(constants)
                 scope = copy_scope(constants)
-                for name in bound_names([*node.body, *node.orelse]):
-                    scope[name] = None
+                prebind_loop(scope, [*node.body, *node.orelse])
                 process(node.body, scope)
-                alternate = dict(scope)
+                alternate = copy_scope(scope)
                 merge([incoming, scope], alternate)
                 process(node.orelse, alternate)
                 merge([incoming, scope, alternate], constants)
@@ -5202,21 +5333,41 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                         visit_expression(case.guard, scope)
                     process(case.body, scope)
                     bodies.append(scope)
-                merge([dict(constants), *bodies], constants)
+                merge([copy_scope(constants), *bodies], constants)
             elif isinstance(node, (python_ast.Global, python_ast.Nonlocal)):
-                if isinstance(constants, LexicalScope):
-                    for name in node.names:
-                        constants.declare(name)
+                continue
             else:
                 for child in python_ast.iter_child_nodes(node):
-                    if isinstance(child, python_ast.Lambda):
-                        visit_expression(child.body, function_scope(child, constants))
-                    elif isinstance(child, python_ast.expr):
+                    if isinstance(child, python_ast.expr):
                         visit_expression(child, constants)
-        for function, scope in deferred:
-            process(function.body, scope)
 
-    process(tree.body, {})
+    module = LexicalScope("module")
+    configure_scope(module, tree.body)
+    module_state = ScopeState(module)
+    process(tree.body, module_state)
+    module_state.commit()
+    analyses = 0
+    while pending:
+        node = next(iter(pending))
+        pending.pop(node)
+        task = deferred[node]
+        scope = task["scope"]
+        constants = ScopeState(scope)
+        if isinstance(node, (python_ast.FunctionDef, python_ast.AsyncFunctionDef)):
+            process(node.body, constants)
+        else:
+            visit_expression(node.body, constants)
+        constants.commit()
+        task["versions"] = {parent: parent.version for parent in scope.ancestors()}
+        analyses += 1
+        _fail(analyses <= max(1024, (len(deferred) + 1) ** 2), f"deferred Python scope analysis did not converge for {path}")
+        for candidate_node, candidate in deferred.items():
+            if candidate is task or candidate_node in pending:
+                continue
+            if any(candidate["versions"].get(parent, -1) != parent.version for parent in candidate["scope"].ancestors()):
+                pending[candidate_node] = None
+    loads = sorted(load_results.values(), key=lambda item: item[0])
+    downloads = sorted(download_results.values(), key=lambda item: item["offset"])
     return loads, downloads
 
 
@@ -6368,13 +6519,14 @@ def _check_production_source_closure(record: dict[str, Any], method: dict[str, A
     preexisting_paths = {str(Path(record["root"]) / entry["path"]) for entry in record["before_entries"]}
     activity = invocation["activity_trace"]
     closure, activity_inputs, activity_metadata_inputs = _production_activity_inputs(Path(activity["path"]), Path(invocation["cwd"]), invocation["argv"], preexisting_paths, activity["symlinks"], activity["symlink_inodes"], activity["non_symlinks"])
-    root = Path(record["root"])
+    root = Path(os.path.normpath(record["root"]))
     declared_dependency_file = record.get("dependency_file")
+    dependency_file_lexical = None if declared_dependency_file is None else Path(os.path.normpath(declared_dependency_file))
     for value in [*closure["outputs"], *closure["mutations"]]:
-        candidate = Path(value)
-        if declared_dependency_file is not None and candidate.resolve(strict=False) == Path(declared_dependency_file).resolve(strict=False):
+        candidate = Path(os.path.normpath(value))
+        if dependency_file_lexical is not None and candidate == dependency_file_lexical:
             continue
-        if candidate.is_absolute() and candidate.resolve(strict=False).is_relative_to(root):
+        if candidate.is_absolute() and candidate.is_relative_to(root):
             continue
         _fail(candidate.parent == Path("/tmp") and value in closure["owned_temporary"] and not candidate.exists() and not candidate.is_symlink(), f"production write outside declared root for {method_id}: {value}")
     _fail(record.get("activity_mutations") == closure["mutations"], f"production mutation record mismatch for {method_id}")
@@ -6410,7 +6562,7 @@ def _check_production_source_closure(record: dict[str, Any], method: dict[str, A
         return
     _fail(record.get("dependency_file") == method.get("dependency_file") and record.get("link_inputs", []) == method.get("link_inputs", []), f"acceptance compiler evidence identity mismatch for {method_id}")
     dependency_file = Path(record["dependency_file"])
-    _fail(dependency_file.is_absolute() and str(dependency_file.resolve()) == str(dependency_file), f"noncanonical compiler dependency file for {method_id}")
+    _fail(dependency_file.is_absolute() and str(dependency_file) == os.path.normpath(dependency_file), f"noncanonical compiler dependency file for {method_id}")
     _fail(_file_digest(dependency_file) == record["dependency_file_digest"], f"compiler dependency-file digest mismatch for {method_id}")
     try:
         arguments = compiler_argument_inputs(invocation["argv"], Path(invocation["cwd"]), closure["inputs"])
@@ -6495,10 +6647,14 @@ def _check_container_build_command(build_execution: dict[str, Any], build: dict[
         inspection = build["runtime_executions"].get("builder_inspect")
         _fail(isinstance(inspection, dict), f"buildx builder inspection missing for {label}")
         builder_evidence = _check_execution(
-            {"execution": inspection}, inspection["parent_execution_id"],
+            {"execution": inspection}, build["parent_execution_id"],
             acceptance_run_id=build["acceptance_run_id"], check_command=False,
         )
-        _fail(builder_evidence["invocation"]["argv"][1:] == ["buildx", "inspect", *expected_builder], f"buildx builder inspection argv mismatch for {label}")
+        builder_invocation = builder_evidence["invocation"]
+        _fail(builder_invocation["executable_path"] == identity["docker_cli_path"] and builder_invocation["executable_digest"] == identity["docker_cli_digest"], f"buildx builder inspection executable identity mismatch for {label}")
+        _fail(builder_invocation["argv"] and builder_invocation["argv"][0] == invocation["argv"][0], f"buildx builder inspection argv executable mismatch for {label}")
+        _fail(builder_invocation["environment"] == invocation["environment"], f"buildx builder inspection environment mismatch for {label}")
+        _fail(builder_invocation["argv"][1:] == ["buildx", "inspect", *expected_builder], f"buildx builder inspection argv mismatch for {label}")
         _fail(builder_evidence["terminal"]["ended_monotonic_ns"] <= build_execution["invocation"]["started_monotonic_ns"], f"buildx builder proof is not pre-build for {label}")
         builder_output = Path(builder_evidence["terminal"]["stdout_path"]).read_text()
         builder_name = re.search(r"(?m)^Name:\s*(\S+)\s*$", builder_output)

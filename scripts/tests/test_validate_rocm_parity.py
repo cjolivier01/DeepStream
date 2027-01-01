@@ -32,7 +32,7 @@ from scripts.rocm_binary_evidence import inspect_archive, inspect_elf_bytes, ins
 from scripts.rocm_config import canonicalize_configuration, canonicalize_pair, canonicalizer_digest
 from scripts.rocm_execution import compiler_argument_inputs, execute, read_activity_trace, validate_activity_executions, validate_execution_record
 from scripts.rocm_acceptance import run_production
-from scripts.rocm_oci_runtime import _docker_archive_from_oci, _docker_userns_remapping, _prepare_oci_archive_layout, _probe_events, _tree_identity, _verify_inspected_confinement, _verify_inspected_container_identity, _verify_userns_confinement, build_image, build_image_classic, docker_external_image_references, run_container, run_host_driver_confinement
+from scripts.rocm_oci_runtime import _docker_archive_from_oci, _docker_userns_remapping, _prepare_oci_archive_layout, _probe_events, _tree_identity, _verify_inspected_confinement, _verify_inspected_container_identity, _verify_userns_confinement, build_image, build_image_classic, docker_external_image_references, docker_stages, docker_target_stage, run_container, run_host_driver_confinement
 from scripts.rocm_oci_evidence import _apply_layer, _final_regular_content, inspect_oci_layout
 from scripts.rocm_numerical import _hota_assignments, _match_frame, _structured_field_datatypes, _tracker_backend, _tracker_records, _validate_structured_values, compute_metric
 from scripts.rocm_loader import loader_dependencies, resolve_library
@@ -4980,6 +4980,12 @@ def test_unfinished_path_mutations_replay_or_fail_closed(tmp_path):
     with pytest.raises(ValueError, match="interleaved unfinished filesystem mutation"):
         read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
     trace.write_text(
+        f'123 openat(AT_FDCWD, "{method / "alias" / "payload"}", O_WRONLY <unfinished ...>\n'
+        + f'124 symlink("{method}", "{method / "alias"}") = 0\n'
+    )
+    with pytest.raises(ValueError, match="interleaved unfinished filesystem mutation"):
+        read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
+    trace.write_text(
         unfinished
         + '123 <... symlink resumed>) = 0\n'
         + f'123 openat(AT_FDCWD, "{method / "alias" / "payload"}", O_WRONLY|O_CREAT, 0666) = 3\n'
@@ -5005,6 +5011,18 @@ def test_exec_unshares_clone_files_descriptor_table(tmp_path):
     )
     result = read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
     assert result["outputs"] == [str(outside / "payload")]
+
+
+def test_openssl_python_activity_has_sealed_runtime_links(tmp_path):
+    execution = execute(
+        ["/usr/bin/python3", "-c", "import hashlib,ssl; ssl.create_default_context()"],
+        cwd=tmp_path, evidence_root=tmp_path, execution_id="openssl-runtime",
+        acceptance_run_id="acceptance", parent_execution_id="driver",
+        environment={"PATH": "/usr/bin:/bin"}, activity_trace=True,
+    )
+    assert execution["exit_code"] == 0
+    result = _read_execution_activity(execution, tmp_path)
+    assert any(path.endswith("/openssl.cnf") for path in [*result["inputs"], *result["metadata_inputs"]])
 
 
 def test_real_strace_pid_prefixes_capture_descendant_activity(tmp_path):
@@ -5093,6 +5111,59 @@ def test_symlink_parent_escape_is_rejected_by_production(tmp_path):
     with pytest.raises(ValueError, match="wrote outside its declared root"):
         run_production(manifest_path)
     assert (outside / "payload").is_file()
+
+
+def test_final_symlink_rebinding_cannot_authorize_outside_write(tmp_path):
+    def prepare(root):
+        root.mkdir()
+        manifest, manifest_path = _compile_production_fixture(root)
+        method = manifest["methods"][0]
+        method_root = Path(method["root"])
+        outside = Path(manifest["repository_root"]) / "outside" / "tree"
+        moved = method_root / "tree"
+        source_path, source_digest = next(iter(method["source_inputs"].items()))
+        script = (
+            "import os,shutil; "
+            f"os.makedirs({str(outside)!r}); "
+            f"shutil.copyfile({str(source_path)!r},{str(outside / 'payload')!r}); "
+            f"os.rename({str(outside)!r},{str(moved)!r}); os.symlink({str(moved)!r},{str(outside)!r})"
+        )
+        method.update({
+            "id": "build-amd-final-rebind", "method_type": "auxiliary", "operation": "install-assets",
+            "argv": ["/bin/sh", "-c", shlex.join(["/usr/bin/python3", "-c", script])], "source_inputs": {source_path: source_digest}, "outputs": {},
+        })
+        method.pop("dependency_file")
+        method.pop("link_inputs")
+        manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+        return manifest, manifest_path, method, moved
+
+    manifest, manifest_path, _, moved = prepare(tmp_path / "producer")
+    with pytest.raises(ValueError, match="wrote outside its declared root"):
+        run_production(manifest_path)
+    assert (moved / "payload").is_file()
+
+    manifest, _, method, moved = prepare(tmp_path / "independent")
+    execution = execute(
+        method["argv"], cwd=Path(method.get("cwd", manifest["repository_root"])),
+        evidence_root=Path(manifest["evidence_root"]), execution_id=method["id"],
+        acceptance_run_id=manifest["acceptance_run_id"], parent_execution_id=manifest["parent_execution_id"],
+        environment=method["environment"], source_commit=manifest["evaluation_commit"],
+        source_tree_digest=manifest["source_tree_digest"], activity_trace=True,
+    )
+    assert execution["exit_code"] == 0 and (moved / "payload").is_file()
+    record = {
+        "id": method["id"], "method_type": method["method_type"],
+        "source_inputs": method["source_inputs"], "before_entries": [], "root": method["root"],
+    }
+    data = ledger()
+    data["evaluation_commit"] = manifest["evaluation_commit"]
+    data["acceptance_run"]["repository_root"] = manifest["repository_root"]
+    evidence = validate_execution_record(
+        execution, acceptance_run_id=manifest["acceptance_run_id"],
+        parent_execution_id=manifest["parent_execution_id"], require_success=True,
+    )
+    with pytest.raises(ParityError, match="production write outside declared root"):
+        _check_production_source_closure(record, method, data, evidence, {})
 
 
 def test_directory_rename_preserves_symlink_cwd_and_dirfd_state(tmp_path):
@@ -10325,6 +10396,27 @@ def test_amd_oci_runner_revalidates_complete_runtime_evidence(tmp_path):
     assert result["container_user"] == f"{os.getuid()}:{os.getgid()}"
     assert {int(group) for group in result["container_groups"]} == set(os.getgroups()) | {os.getgid()}
     _check_oci_runtime_evidence(result, "acceptance", {result["runtime_identity"]["docker_cli_path"]})
+    launch_invocation = json.loads(Path(result["execution"]["invocation_path"]).read_text())
+    wrong_cli = execute(
+        ["/usr/bin/python3", "-c", f"import json; print(json.dumps({result['runtime_identity']['docker_info']!r}))"],
+        cwd=tmp_path, evidence_root=tmp_path, execution_id="substitute-docker-info",
+        acceptance_run_id="acceptance", parent_execution_id=result["parent_execution_id"],
+        environment=launch_invocation["environment"], source_commit=COMMIT, source_tree_digest=DIGEST,
+    )
+    forged_cli = copy.deepcopy(result)
+    forged_cli["runtime_executions"]["info"] = wrong_cli
+    with pytest.raises(ParityError, match="Docker info executable identity mismatch"):
+        _authenticated_docker_info(forged_cli, "acceptance")
+    wrong_context = execute(
+        ["/usr/bin/docker", "info", "--format", "{{json .}}"],
+        cwd=tmp_path, evidence_root=tmp_path, execution_id="other-docker-context",
+        acceptance_run_id="acceptance", parent_execution_id=result["parent_execution_id"],
+        environment={**launch_invocation["environment"], "DOCKER_CONTEXT": "default"}, source_commit=COMMIT, source_tree_digest=DIGEST,
+    )
+    forged_context = copy.deepcopy(result)
+    forged_context["runtime_executions"]["info"] = wrong_context
+    with pytest.raises(ParityError, match="Docker info environment mismatch"):
+        _authenticated_docker_info(forged_context, "acceptance")
     forged_info = copy.deepcopy(result)
     forged_info["runtime_identity"]["docker_info"]["SecurityOptions"] = ["name=userns", *forged_info["runtime_identity"]["docker_info"].get("SecurityOptions", [])]
     with pytest.raises(ParityError, match="Docker info identity/output mismatch"):
@@ -10505,6 +10597,16 @@ def test_buildx_and_classic_builder_commands_enforce_offline_identity(tmp_path):
         _container_base_selection({**resolved_record, "resolved_base_origin": "base:Dockerfile:${BASE}"}, source_base, "Dockerfile", definition_text, build["build_args"])
     execution = validate_execution_record(build["execution"], acceptance_run_id="acceptance", parent_execution_id="driver")
     _check_container_build_command(execution, build)
+    wrong_inspection = execute(
+        ["/usr/bin/python3", "-c", "print('Name: default\\nDriver: docker')"],
+        cwd=tmp_path, evidence_root=tmp_path, execution_id="substitute-builder-inspection",
+        acceptance_run_id="acceptance", parent_execution_id="driver",
+        environment=execution["invocation"]["environment"], source_commit=COMMIT, source_tree_digest=DIGEST,
+    )
+    substituted_builder = copy.deepcopy(build)
+    substituted_builder["runtime_executions"]["builder_inspect"] = wrong_inspection
+    with pytest.raises(ParityError, match="buildx builder inspection executable identity mismatch"):
+        _check_container_build_command(execution, substituted_builder)
     with pytest.raises(ParityError, match="buildx builder argument mismatch"):
         _check_container_build_command(execution, {**build, "builder": "remote"})
     with pytest.raises(ParityError, match="buildx target argument mismatch"):
@@ -10613,6 +10715,25 @@ def test_external_image_arguments_follow_stage_scope_and_heredocs():
     assert docker_external_image_references(heredoc) == ["busybox"]
 
 
+def test_docker_syntax_preserves_token_and_stage_identity():
+    quoted = 'FROM scratch\nRUN echo "<<EOF"\nCOPY --from=busybox /etc/passwd /passwd\nRUN echo done \\\nEOF\n'
+    assert docker_external_image_references(quoted) == ["busybox"]
+    continued = "FROM scr\\\natch\nCOPY --from=busy\\\nbox /etc/passwd /passwd\n"
+    assert docker_external_image_references(continued) == ["busybox"]
+    assert docker_stages(continued)[0]["image"] == "scratch"
+    spaced = "FROM scratch\nCOPY --from=busybox \\\n/etc/passwd /passwd\n"
+    assert docker_external_image_references(spaced) == ["busybox"]
+    mixed_case = "FROM scratch AS Base\nFROM base AS final\nCOPY --from=BASE /a /b\n"
+    assert docker_external_image_references(mixed_case) == []
+    assert docker_target_stage(mixed_case)["ancestors"][-1]["image"] == "scratch"
+    assert docker_target_stage(mixed_case, target="BASE")["selected"]["alias"] == "Base"
+    assert docker_stages('ARG BASE="busybox"\nFROM $BASE\n')[0]["image"] == "busybox"
+    empty = "ARG BASE=\nFROM ${BASE:-scratch}\n"
+    assert docker_stages(empty)[0]["image"] == "scratch"
+    assert docker_stages(empty, {"BASE": ""})[0]["image"] == "scratch"
+    assert docker_stages("ARG BASE=busybox\nFROM ${BASE:+scratch}\n")[0]["image"] == "scratch"
+
+
 def test_classic_selective_copy_payload_does_not_require_dockerfile(tmp_path):
     context = tmp_path / "context"
     context.mkdir()
@@ -10691,9 +10812,11 @@ def test_non_scratch_classic_build_requires_local_base_proof(tmp_path):
     child_context = tmp_path / "child-context"
     child_context.mkdir()
     (child_context / "Dockerfile").write_text(f"FROM {base_reference}\n")
+    copy_flag = f"--from={second_reference}"
+    split = len(copy_flag) // 2
     mount_definition = (
         f"from {base_reference}\n"
-        f"copy \\\n  --from={second_reference} /usr/local/bin/deepstream-app /usr/local/bin/deepstream-app-copy\n"
+        f"copy {copy_flag[:split]}\\\n{copy_flag[split:]} /usr/local/bin/deepstream-app /usr/local/bin/deepstream-app-copy\n"
         f"run --mount=type=bind,from={second_reference},source=/usr/local/bin,target=/mnt [\"/mnt/deepstream-app\"]\n"
     )
     assert docker_external_image_references(mount_definition) == [base_reference, second_reference]
@@ -12862,6 +12985,62 @@ def test_http_aliases_respect_late_binding_and_lexical_scopes():
         "https://example.invalid/late-async.bin",
         "https://example.invalid/lambda.bin",
     }
+
+
+def test_http_aliases_follow_declared_bindings_and_control_flow():
+    source = (
+        "import httpx\n"
+        "def run():\n"
+        "    c.get('https://example.invalid/global-setup.bin')\n"
+        "def setup():\n"
+        "    global c\n"
+        "    c = httpx.Client()\n"
+        "def outer():\n"
+        "    c = None\n"
+        "    def run_inner():\n"
+        "        c.get('https://example.invalid/nonlocal-setup.bin')\n"
+        "    def setup_inner():\n"
+        "        nonlocal c\n"
+        "        c = httpx.Client()\n"
+        "def comprehension(items):\n"
+        "    values = [c for c in items]\n"
+        "    c.get('https://example.invalid/comprehension.bin')\n"
+        "if condition:\n"
+        "    def branch():\n"
+        "        c.get('https://example.invalid/branch.bin')\n"
+        "c = httpx.Client()\n"
+        "handler = lambda: c.get('https://example.invalid/late-lambda.bin')\n"
+        "class Outer:\n"
+        "    c = None\n"
+        "    class Inner:\n"
+        "        def method(self):\n"
+        "            c.get('https://example.invalid/nested-class.bin')\n"
+        "        handler = lambda: c.get('https://example.invalid/class-lambda.bin')\n"
+        "def loops(items):\n"
+        "    for item in items:\n"
+        "        pass\n"
+        "    else:\n"
+        "        c.get('https://example.invalid/for-else.bin')\n"
+        "    while False:\n"
+        "        pass\n"
+        "    else:\n"
+        "        c.get('https://example.invalid/while-else.bin')\n"
+        "setup()\n"
+        "run()\n"
+    )
+    _, downloads = _python_dynamic_inventory("declared_bindings.py", source)
+    assert {download["url"] for download in downloads} == {
+        "https://example.invalid/global-setup.bin",
+        "https://example.invalid/nonlocal-setup.bin",
+        "https://example.invalid/comprehension.bin",
+        "https://example.invalid/branch.bin",
+        "https://example.invalid/late-lambda.bin",
+        "https://example.invalid/nested-class.bin",
+        "https://example.invalid/class-lambda.bin",
+        "https://example.invalid/for-else.bin",
+        "https://example.invalid/while-else.bin",
+    }
+    assert len(downloads) == 9
 
 
 def test_abbreviated_http_session_and_client_constructors_are_tracked():

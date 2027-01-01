@@ -112,7 +112,7 @@ def _terminate_observed_process(process: subprocess.Popen) -> None:
         process.wait()
 
 
-def _activity_symlink_snapshot(cwd: Path, additional_paths: Iterable[Path] = ()) -> tuple[dict[str, str], dict[str, list[int]], list[str]]:
+def _activity_symlink_snapshot(cwd: Path, additional_paths: Iterable[Path] = (), search_paths: Iterable[Path] = ()) -> tuple[dict[str, str], dict[str, list[int]], list[str]]:
     symlinks: dict[str, str] = {}
     symlink_inodes: dict[str, list[int]] = {}
     non_symlinks: set[str] = set()
@@ -121,12 +121,15 @@ def _activity_symlink_snapshot(cwd: Path, additional_paths: Iterable[Path] = ())
     def capture(path: Path) -> str | None:
         try:
             metadata = path.lstat()
-        except FileNotFoundError:
+        except (FileNotFoundError, PermissionError):
             return None
         if not stat.S_ISLNK(metadata.st_mode):
             return None
-        target = os.readlink(path)
-        confirmed = path.lstat()
+        try:
+            target = os.readlink(path)
+            confirmed = path.lstat()
+        except (FileNotFoundError, PermissionError):
+            return None
         identity = [metadata.st_dev, metadata.st_ino]
         if not stat.S_ISLNK(confirmed.st_mode) or identity != [confirmed.st_dev, confirmed.st_ino]:
             raise ValueError(f"symlink changed during activity snapshot: {path}")
@@ -150,8 +153,11 @@ def _activity_symlink_snapshot(cwd: Path, additional_paths: Iterable[Path] = ())
                 return path
             target = capture(path)
             if target is None:
-                if path.is_dir():
-                    non_symlinks.add(str(path))
+                try:
+                    if stat.S_ISDIR(path.lstat().st_mode):
+                        non_symlinks.add(str(path))
+                except OSError:
+                    pass
                 current = path
                 continue
             replacement = Path(target)
@@ -161,11 +167,16 @@ def _activity_symlink_snapshot(cwd: Path, additional_paths: Iterable[Path] = ())
         return current
 
     def scan(directory: Path) -> None:
-        with os.scandir(directory) as entries:
+        try:
+            entries = os.scandir(directory)
+        except (FileNotFoundError, PermissionError):
+            return
+        with entries:
             for entry in entries:
                 path = Path(entry.path)
-                target = capture(path)
-                if target is None and entry.is_dir(follow_symlinks=False):
+                if entry.is_symlink():
+                    capture(path)
+                elif entry.is_dir(follow_symlinks=False):
                     non_symlinks.add(str(path))
                     scan(path)
 
@@ -180,19 +191,10 @@ def _activity_symlink_snapshot(cwd: Path, additional_paths: Iterable[Path] = ())
         *(str(path) for root in (Path("/lib"), Path("/usr/lib")) for path in root.glob("*-linux-gnu*") if path.is_dir()),
         *(str(path) for root in (Path("/usr/lib"), Path("/usr/local/lib")) for path in root.glob("python3*") if path.is_dir()),
     )
-    for value in system_directories:
+    for value in dict.fromkeys([*system_directories, *search_paths]):
         directory = Path(value)
         capture_chain(directory)
-        try:
-            entries = os.scandir(directory)
-        except FileNotFoundError:
-            continue
-        with entries:
-            for entry in entries:
-                path = Path(entry.path)
-                target = capture(path)
-                if target is None and entry.is_dir(follow_symlinks=False):
-                    non_symlinks.add(str(path))
+        scan(directory)
     index = 0
     while index < len(target_chains):
         path, target = target_chains[index]
@@ -281,7 +283,10 @@ def execute(
                 for directory in environment.get("PATH", os.defpath).split(os.pathsep)
             )
         snapshot_paths.extend(Path(argument) for argument in arguments[1:] if Path(argument).is_absolute() and os.path.lexists(argument))
-        symlinks, symlink_inodes, non_symlinks = _activity_symlink_snapshot(cwd, snapshot_paths)
+        search_paths = [Path(environment[name]) for name in ("ROCM_PATH", "CUDA_PATH", "DEPS_ROOT") if environment.get(name) and Path(environment[name]).is_absolute()]
+        for name in ("PATH", "LD_LIBRARY_PATH", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "PKG_CONFIG_PATH"):
+            search_paths.extend(Path(value) for value in environment.get(name, "").split(os.pathsep) if value and Path(value).is_absolute())
+        symlinks, symlink_inodes, non_symlinks = _activity_symlink_snapshot(cwd, snapshot_paths, search_paths)
         trace = {
             "schema": "deepstream-rocm-activity-trace-v1",
             "tool_path": str(tracer),
@@ -671,6 +676,7 @@ def read_activity_trace(
         "stat", "lstat", "newfstatat", "fstatat64", "statx", *process_syscalls,
     }
     path_mutations = {"chdir", "fchdir", "rename", "renameat", "renameat2", "link", "linkat", "symlink", "symlinkat", "unlink", "unlinkat", "rmdir", "mkdir", "mkdirat", "mknod", "mknodat"}
+    path_resolution = {"open", "openat", "openat2", "creat", "execve", "execveat", "stat", "lstat", "newfstatat", "fstatat64", "statx", "chdir", "fchdir"}
     for line in Path(path).read_text().splitlines():
         pid_prefix = re.match(r"^\[pid\s+(\d+)\]\s+(.+)$", line)
         if pid_prefix is not None:
@@ -680,6 +686,9 @@ def read_activity_trace(
             resumed_key = re.match(r"^(\d+)\s+<\.\.\.\s+([A-Za-z0-9_]+)\s+resumed>", line)
             if resumed_key is None or (resumed_key.group(1), resumed_key.group(2)) not in blocked:
                 raise ValueError("interleaved unfinished filesystem mutation has ambiguous path state")
+        operation = re.match(r"^\d+\s+(?:<\.\.\.\s+)?([A-Za-z0-9_]+)", line)
+        if operation is not None and operation.group(1) in path_mutations and any(key[1] in path_resolution for key in pending):
+            raise ValueError("interleaved unfinished filesystem mutation has ambiguous path state")
         unfinished = re.match(r"^(\d+)\s+([A-Za-z0-9_]+)\((.*)\s+<unfinished \.\.\.>$", line)
         if unfinished is not None:
             pid, syscall, arguments = unfinished.groups()

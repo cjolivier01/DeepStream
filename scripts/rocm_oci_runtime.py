@@ -324,6 +324,58 @@ def _image_reference_annotations(inspection: dict[str, Any]) -> list[str]:
     return inspection["image_reference_annotations"]
 
 
+def _docker_heredocs(declaration: str) -> list[tuple[str, bool]]:
+    markers = []
+    quote = None
+    escaped = False
+    index = 0
+    while index < len(declaration):
+        character = declaration[index]
+        if escaped:
+            escaped = False
+            index += 1
+            continue
+        if character == "\\" and quote != "'":
+            escaped = True
+            index += 1
+            continue
+        if quote is not None:
+            if character == quote:
+                quote = None
+            index += 1
+            continue
+        if character in {"'", '"'}:
+            quote = character
+            index += 1
+            continue
+        if not declaration.startswith("<<", index):
+            index += 1
+            continue
+        cursor = index + 2
+        strip_tabs = cursor < len(declaration) and declaration[cursor] == "-"
+        cursor += int(strip_tabs)
+        while cursor < len(declaration) and declaration[cursor].isspace():
+            cursor += 1
+        if cursor < len(declaration) and declaration[cursor] in {"'", '"'}:
+            delimiter_quote = declaration[cursor]
+            end = declaration.find(delimiter_quote, cursor + 1)
+            if end < 0:
+                raise ValueError("unterminated Docker heredoc delimiter")
+            delimiter = declaration[cursor + 1:end]
+            cursor = end + 1
+        else:
+            match = re.match(r"[A-Za-z0-9_]+", declaration[cursor:])
+            if match is None:
+                index += 2
+                continue
+            delimiter = match.group(0)
+            cursor += len(delimiter)
+        if delimiter:
+            markers.append((delimiter, strip_tabs))
+        index = cursor
+    return markers
+
+
 def docker_logical_instructions(text: str) -> list[tuple[int, str, str]]:
     instructions = []
     pending = None
@@ -364,23 +416,29 @@ def docker_logical_instructions(text: str) -> list[tuple[int, str, str]]:
         trailing = len(stripped) - len(stripped.rstrip(escape))
         if trailing % 2:
             fragment = stripped if continuing else declaration
-            declaration = f"{declaration} {fragment[:-1].rstrip()}".strip() if continuing else fragment[:-1].rstrip()
+            fragment = fragment[:-1]
+            declaration = declaration + fragment if continuing else fragment
             pending = start, instruction, declaration
             continue
-        declaration = f"{declaration} {stripped}".strip() if pending is not None else declaration
+        declaration = declaration + stripped if pending is not None else declaration
         pending = None
         instructions.append((start, instruction, declaration))
         if instruction in {"COPY", "RUN"}:
-            for match in re.finditer(r"<<(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z0-9_]+))", declaration):
-                heredocs.append((match.group(2) or match.group(3) or match.group(4), bool(match.group(1))))
+            heredocs.extend(_docker_heredocs(declaration))
     if pending is not None or heredocs:
         raise ValueError("unterminated Docker continuation or heredoc")
     return instructions
 
 
 def _docker_argument(declaration: str, current: dict[str, str | None], inherited: dict[str, str | None], build_args: Mapping[str, str]) -> tuple[str, str | None]:
-    name, separator, default = declaration.split()[0].partition("=")
-    if re.fullmatch(r"[A-Za-z_]\w*", name) is None or (separator and not default):
+    try:
+        tokens = shlex.split(declaration, comments=True, posix=True)
+    except ValueError as error:
+        raise ValueError(f"unsupported ARG declaration: {declaration!r}") from error
+    if len(tokens) != 1:
+        raise ValueError(f"unsupported ARG declaration: {declaration!r}")
+    name, separator, default = tokens[0].partition("=")
+    if re.fullmatch(r"[A-Za-z_]\w*", name) is None:
         raise ValueError(f"unsupported ARG declaration: {declaration!r}")
     if name in build_args:
         value = build_args[name]
@@ -391,6 +449,29 @@ def _docker_argument(declaration: str, current: dict[str, str | None], inherited
     else:
         value = inherited.get(name)
     return name, value
+
+
+def _docker_expand(value: str, arguments: Mapping[str, str | None], require_resolved: bool, label: str) -> str:
+    def replacement(match: re.Match[str]) -> str:
+        name = match.group(1) or match.group(4)
+        operator, word = match.group(2), match.group(3)
+        present = name in arguments and arguments[name] is not None
+        nonempty = present and arguments[name] != ""
+        selected = nonempty if operator in {":-", ":+"} else present
+        if operator in {"-", ":-"}:
+            return arguments[name] if selected else word
+        if operator in {"+", ":+"}:
+            return word if selected else ""
+        if present:
+            return arguments[name]
+        if require_resolved:
+            raise ValueError(f"unresolved {label} expansion for {match.group(0)}")
+        return match.group(0)
+
+    expanded = re.sub(r"\$\{([A-Za-z_]\w*)(?:(:-|:\+|-|\+)([^}]*))?\}|\$([A-Za-z_]\w*)", replacement, value)
+    if require_resolved and re.search(r"\$\{?[A-Za-z_]", expanded):
+        raise ValueError(f"unresolved {label} expansion for {value}")
+    return expanded
 
 
 def docker_stages(text: str, build_args: Mapping[str, str] | None = None, require_resolved: bool = False) -> list[dict[str, Any]]:
@@ -408,7 +489,10 @@ def docker_stages(text: str, build_args: Mapping[str, str] | None = None, requir
             continue
         if instruction != "FROM":
             continue
-        tokens = declaration.split()
+        try:
+            tokens = shlex.split(declaration, comments=True, posix=True)
+        except ValueError as error:
+            raise ValueError(f"invalid FROM declaration at offset {offset}") from error
         while tokens and tokens[0].startswith("--"):
             flag = tokens.pop(0)
             if not (flag.startswith("--platform=") or flag == "--platform"):
@@ -421,27 +505,14 @@ def docker_stages(text: str, build_args: Mapping[str, str] | None = None, requir
             raise ValueError(f"missing FROM image at offset {offset}")
 
         arguments = {**global_arguments, **build_args}
-
-        def expand(found: re.Match[str]) -> str:
-            name, fallback = found.group(1) or found.group(3), found.group(2)
-            if name in arguments and arguments[name] is not None:
-                return arguments[name]
-            if fallback is not None:
-                return fallback
-            if require_resolved:
-                raise ValueError(f"unresolved FROM expansion for {found.group(0)}")
-            return found.group(0)
-
-        image = re.sub(r"\$\{([A-Za-z_]\w*)(?::-([^}]+))?\}|\$([A-Za-z_]\w*)", expand, tokens[0])
-        if require_resolved and re.search(r"\$\{?[A-Za-z_]", image):
-            raise ValueError(f"unresolved FROM expansion for {tokens[0]}")
+        image = _docker_expand(tokens[0], arguments, require_resolved, "FROM")
         alias = tokens[2] if len(tokens) >= 3 and tokens[1].upper() == "AS" else None
-        base = aliases.get(image)
+        base = aliases.get(image.lower())
         stage_arguments = dict(base["final_arguments"]) if base is not None else {}
         stage = {"offset": offset, "image": image, "alias": alias, "base": base, "arguments": dict(stage_arguments), "final_arguments": stage_arguments}
         stages.append(stage)
         if alias:
-            aliases[alias] = stage
+            aliases[alias.lower()] = stage
     return stages
 
 
@@ -453,19 +524,6 @@ def docker_external_image_references(text: str, build_args: Mapping[str, str] | 
     global_arguments: dict[str, str | None] = {}
     arguments: dict[str, str | None] = {}
     operands = []
-
-    def expand(value: str) -> str:
-        def replacement(match: re.Match[str]) -> str:
-            name, fallback = match.group(1) or match.group(3), match.group(2)
-            if name in arguments and arguments[name] is not None:
-                return arguments[name]
-            if fallback is not None:
-                return fallback
-            raise ValueError(f"unresolved external image expansion for {match.group(0)}")
-        expanded = re.sub(r"\$\{([A-Za-z_]\w*)(?::-([^}]+))?\}|\$([A-Za-z_]\w*)", replacement, value)
-        if re.search(r"\$\{?[A-Za-z_]", expanded):
-            raise ValueError(f"unresolved external image expansion for {value}")
-        return expanded
 
     for offset, instruction, declaration in docker_logical_instructions(text):
         if instruction == "FROM":
@@ -499,9 +557,9 @@ def docker_external_image_references(text: str, build_args: Mapping[str, str] | 
                         operands.append((offset, option.removeprefix("from=")))
             index += 1
     for offset, operand in operands:
-        image = expand(operand)
+        image = _docker_expand(operand, arguments, True, "external image")
         previous = [stage for stage in stages if stage["offset"] < offset]
-        if any(stage["alias"] == image for stage in previous) or image == "scratch":
+        if any(stage["alias"] is not None and stage["alias"].lower() == image.lower() for stage in previous) or image == "scratch":
             continue
         if image.isdigit():
             if int(image) < len(previous):
@@ -523,7 +581,7 @@ def docker_target_stage(text: str, build_args: Mapping[str, str] | None = None, 
         if index < len(stages):
             selected = stages[index]
     else:
-        selected = next((stage for stage in stages if stage["alias"] == target), None)
+        selected = next((stage for stage in stages if stage["alias"] is not None and stage["alias"].lower() == target.lower()), None)
     if selected is None:
         raise ValueError(f"unknown Docker target stage: {target}")
     ancestors = []
@@ -671,6 +729,7 @@ def build_image(
     layout = _require_new_output(Path(output_layout), "output_layout")
     cwd = Path(cwd).resolve(strict=True) if cwd is not None else context
     environment_map = _docker_environment(environment)
+    docker = str(resolve_executable(docker, cwd, environment_map))
     image_reference = image_reference or f"deepstream-rocm-evidence:{_slug(execution_id)}-{uuid.uuid4().hex}"
     context_digest, context_entries = _tree_identity(context)
     definition_digest = file_digest(definition)
@@ -1681,6 +1740,7 @@ def _run_container(
     evidence_root.mkdir(parents=True, exist_ok=True)
     cwd = Path(cwd).resolve(strict=True) if cwd is not None else evidence_root
     environment_map = _docker_environment(environment)
+    docker = str(resolve_executable(docker, cwd, environment_map))
     normalized_mounts = _normalize_mounts(_seal_directory_mounts(mounts, evidence_root))
     if rocm_devices and nvidia_devices:
         raise ValueError("AMD and NVIDIA device policies cannot be selected together")
@@ -2365,6 +2425,7 @@ def build_image_classic(
     layout = _require_new_output(Path(output_layout), "output_layout")
     cwd = Path(cwd).resolve(strict=True) if cwd is not None else context
     environment_map = _docker_environment(environment)
+    docker = str(resolve_executable(docker, cwd, environment_map))
     image_reference = image_reference or f"deepstream-rocm-evidence:{_slug(execution_id)}-{uuid.uuid4().hex}"
     image_id = image_id or image_reference
     context_digest, context_entries = _tree_identity(context)
