@@ -715,6 +715,15 @@ def docker_syntax_references(text: str) -> list[str]:
                 continue
             break
         first_line = False
+        if stripped.startswith("{"):
+            try:
+                document = json.loads(stripped)
+            except json.JSONDecodeError as error:
+                raise ValueError("invalid JSON frontend directive") from error
+            if not isinstance(document, dict) or not isinstance(document.get("syntax"), str) or not document["syntax"]:
+                raise ValueError("invalid JSON frontend directive")
+            references.append(document["syntax"])
+            continue
         match = re.fullmatch(r"(?i)(?:#|//)\s*syntax\s*=\s*(.+)", stripped)
         if match is not None:
             try:

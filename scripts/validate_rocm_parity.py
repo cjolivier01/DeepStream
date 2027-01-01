@@ -5154,11 +5154,15 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         return isinstance(value, str) and re.fullmatch(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", value) is not None
 
     def http_method_name(node: python_ast.AST) -> bool:
+        if isinstance(node, python_ast.Call):
+            return http_method_name(node.func)
         name = node.id if isinstance(node, python_ast.Name) else node.attr if isinstance(node, python_ast.Attribute) else ""
         name = name.lower()
         return name in {"method", "verb", "http_method", "http_verb", "method_name", "verb_name"} or name.endswith(("_method", "_verb"))
 
     def http_url_name(node: python_ast.AST) -> bool:
+        if isinstance(node, python_ast.Call):
+            return http_url_name(node.func)
         name = node.id if isinstance(node, python_ast.Name) else node.attr if isinstance(node, python_ast.Attribute) else ""
         name = name.lower()
         return name in {"url", "uri", "payload", "endpoint"} or name.endswith(("_url", "_uri"))
@@ -5188,7 +5192,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     api = url_first_stream_api
                 elif api == "stream" and not proven_httpx:
                     interpretations.add((url_first_stream_api, offset))
-                    if not ambiguous_stream_method_first(node, offset, constants, allow_unknown=True):
+                    if not ambiguous_stream_method_first(node, offset, constants):
                         continue
                 interpretations.add((api, offset))
         if syntactic_api not in methods:
@@ -5200,7 +5204,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             offset = 1 if receiver in supported_constructors else 0
             if syntactic_api == "stream" and not syntactic_proven_httpx:
                 interpretations.add((url_first_stream_api, offset))
-                if ambiguous_stream_method_first(node, offset, constants):
+                if ambiguous_stream_method_first(node, offset, constants, allow_unknown=isinstance(node.func.value, python_ast.Call)):
                     interpretations.add((syntactic_api, offset))
             else:
                 interpretations.add((syntactic_api, offset))

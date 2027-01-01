@@ -5457,6 +5457,10 @@ def test_delayed_clone_unshare_is_not_relinked(tmp_path, kind):
             '101 fchdir(5) = 0\n'
             '101 openat(AT_FDCWD, "escaped", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 6\n'
         )
+    if kind == "exec":
+        with pytest.raises(ValueError, match="interleaved unfinished descriptor mutation"):
+            read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
+        return
     result = read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
     assert result["outputs"] == [str(outside / "escaped")]
 
@@ -5499,6 +5503,10 @@ def test_failed_close_range_preserves_prior_unshare(tmp_path, flags):
         '101 fchdir(5) = 0\n'
         '101 openat(AT_FDCWD, "escaped", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 6\n'
     )
+    if kind == "exec":
+        with pytest.raises(ValueError, match="interleaved unfinished descriptor mutation"):
+            read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
+        return
     result = read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
     assert result["outputs"] == [str(outside / "escaped")]
 
@@ -11196,6 +11204,7 @@ def test_external_image_arguments_follow_stage_scope_and_heredocs():
 
 def test_docker_syntax_preserves_token_and_stage_identity():
     assert docker_external_image_references("# syntax=debian:12\nFROM scratch\n") == ["debian:12"]
+    assert docker_external_image_references('{"syntax":"debian:12"}\nFROM scratch\n') == ["debian:12"]
     assert docker_external_image_references("\ufeff# syntax=debian:12 # comment\nFROM scratch\n") == ["debian:12"]
     assert docker_external_image_references("// syntax=debian:12\nFROM scratch\n") == ["debian:12"]
     assert docker_external_image_references("#!/usr/bin/env dockerfile\n# syntax=debian:12\nFROM scratch\n") == ["debian:12"]
@@ -11332,6 +11341,32 @@ def test_classic_selective_copy_payload_does_not_require_dockerfile(tmp_path):
     })
     with pytest.raises(ValueError, match="selected image reference"):
         _prepare_oci_archive_layout(Path(build["oci_archive_path"]), "parity-classic-selective:substituted", tmp_path / "wrong-tag-layout")
+
+
+def test_json_frontend_directive_requires_local_proof(tmp_path):
+    context = tmp_path / "context"
+    context.mkdir()
+    application = context / "deepstream-app"
+    application.write_bytes(_static_app_fixture("amd"))
+    application.chmod(0o755)
+    (context / "Dockerfile").write_text('{"syntax":"debian:12"}\nFROM scratch\n')
+    with pytest.raises(ValueError, match="local base layout coverage mismatch"):
+        build_image_classic(
+            context_path=context,
+            definition_path=context / "Dockerfile",
+            output_archive=tmp_path / "image.tar",
+            output_layout=tmp_path / "layout",
+            evidence_root=tmp_path,
+            execution_id="json-frontend-proof",
+            acceptance_run_id="acceptance",
+            parent_execution_id="driver",
+            environment={"PATH": "/usr/bin:/bin"},
+            image_reference="parity-json-frontend:probe",
+            image_id="json-frontend",
+            local_base_layouts={},
+            source_commit=COMMIT,
+            source_tree_digest=DIGEST,
+        )
 
 
 def test_non_scratch_classic_build_requires_local_base_proof(tmp_path):
@@ -13925,6 +13960,24 @@ def test_http_dynamic_urls_and_custom_stream_methods():
     )
     _, downloads = _python_dynamic_inventory("custom_request_method.py", custom_request)
     assert [(download["url"], download["expression"]) for download in downloads] == [(None, "MODEL_URL")]
+    factory = (
+        "import httpx\n"
+        "def http_client_factory():\n"
+        "    return httpx.Client()\n"
+        "http_client_factory().stream(get_method(), MODEL_URL)\n"
+    )
+    _, downloads = _python_dynamic_inventory("factory_stream_method.py", factory)
+    assert [(download["url"], download["expression"]) for download in downloads] == [(None, "MODEL_URL")]
+    ambiguous = (
+        "import httpx\n"
+        "class Wrapper:\n"
+        "    pass\n"
+        "c = httpx.Client() if flag else Wrapper()\n"
+        "c.stream(get_url(), timeout)\n"
+        "c.stream(U, timeout)\n"
+    )
+    _, downloads = _python_dynamic_inventory("ambiguous_dynamic_stream.py", ambiguous)
+    assert [(download["url"], download["expression"]) for download in downloads] == [(None, "get_url()"), (None, "U")]
 
 
 def test_http_aliases_reanalyze_module_and_converge_competing_writers():

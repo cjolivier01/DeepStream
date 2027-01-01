@@ -2427,8 +2427,9 @@ explicitly, and inherited standard I/O descriptors have recorded evidence paths.
 `CLONE_NEWNS` and `CLONE_NEWUSER`, separates cwd and descriptor state.
 `close_range` applies range closing, unshare, and
 close-on-exec behavior, while descriptor xattr and other mutations resolve
-through the same table. Unfinished descriptor mutations with ambiguous resume
-ordering fail closed. Descriptor tables are copied across process creation and
+through the same table. Unfinished descriptor mutations and exec activity with
+ambiguous resume ordering fail closed. Descriptor tables are copied across
+process creation and
 shared for `CLONE_FILES`; successful exec unshares that table before close-on-exec
 handling. `dup`/`dup2`/`dup3`, descriptor duplication `fcntl`, `close`, and
 `O_CLOEXEC`/`FD_CLOEXEC` close-on-exec transitions update that state. Syscall
@@ -2535,8 +2536,9 @@ local config ID and ordered diff IDs equal that layout. `--pull=false` alone is
 not local-base or registry-confinement proof. The same proof covers external
 images named by `COPY --from`, `RUN --mount from=`, and active BuildKit `# syntax`
 or `// syntax` directives in the initial directive region, including an initial
-shebang, BOM, trailing-comment, and `// escape`/`// check` forms and
-`BUILDKIT_SYNTAX` overrides such as `dockerfile.v0`. Dockerfile instructions
+shebang, BOM, trailing-comment, JSON `{"syntax": "..."}`, and
+`// escape`/`// check` forms and `BUILDKIT_SYNTAX` overrides such as
+`dockerfile.v0`. Dockerfile instructions
 are parsed case-insensitively as logical lines with token-preserving
 continuations and quote/arithmetic/parameter/command-substitution-aware heredoc
 boundaries. Only nested `${` starts increase parameter-brace depth. Delimiters
@@ -2695,9 +2697,10 @@ receivers containing constructors retain compatible instances. Mixed
 bound/unbound `request`/`get`/`stream` calls use receiver compatibility rather
 than arity, preserving optional arguments. Method-first handling applies to
 `request` and proven HTTPX `stream` receivers, while URL-first wrappers retain
-their first URL expression without inventing URLs from methods or optional
-values. Arbitrary valid HTTP method tokens, including unresolved or factory
-methods and aliases, are supported consistently for `request` and `stream`.
+their first URL expression, including unresolved variables and URL-returning
+calls, without inventing URLs from methods or optional values. Arbitrary valid
+HTTP method tokens, including unresolved or factory methods and aliases, are
+supported consistently for `request` and `stream`.
 Method constants and unions including `TRACE` and `CONNECT` resolve without
 treating an HTTP verb as a download URL.
 Docker info proof must finish no later than the launch it authenticates.
