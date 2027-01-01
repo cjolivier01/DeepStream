@@ -483,6 +483,7 @@ def docker_logical_instructions(text: str) -> list[tuple[int, str, str]]:
     pending = None
     heredocs = []
     escape = "\\"
+    directives_enabled = True
     offset = 0
     for line in text.splitlines(keepends=True):
         line_offset = offset
@@ -497,13 +498,20 @@ def docker_logical_instructions(text: str) -> list[tuple[int, str, str]]:
         stripped = content.strip()
         continuing = pending is not None
         if pending is None:
-            if not stripped:
+            if directives_enabled and line_offset == 0 and stripped.startswith("#!"):
                 continue
-            directive = re.fullmatch(r"(?i)#\s*escape\s*=\s*([\\`])", stripped)
-            if directive is not None:
-                escape = directive.group(1)
-                continue
-            if stripped.startswith("#"):
+            if directives_enabled:
+                if not stripped:
+                    directives_enabled = False
+                    continue
+                directive = re.fullmatch(r"(?i)#\s*escape\s*=\s*([\\`])", stripped)
+                if directive is not None:
+                    escape = directive.group(1)
+                    continue
+                if re.fullmatch(r"(?i)(?:#|//)\s*(?:syntax|escape|check)\s*=\s*.+", stripped):
+                    continue
+                directives_enabled = False
+            if not stripped or stripped.startswith("#"):
                 continue
             match = re.fullmatch(r"([A-Za-z]+)(?:\s+(.*))?", stripped)
             if match is None:
@@ -870,6 +878,9 @@ def _prove_local_base_layouts(
         local = _json_output(output, f"local Docker base {reference}")
         if not isinstance(local, dict) or local.get("Id") != inspection["config_digest"] or local.get("RootFS", {}).get("Layers") != inspection["diff_ids"]:
             raise ValueError(f"local Docker base identity mismatch for {reference}")
+        loader_cache = inspection.get("loader_cache")
+        if loader_cache is not None:
+            executions[f"base_loader_cache_{index}"] = loader_cache["execution"]
         executions[f"base_inspect_{index}"] = inspect_execution
         records.append({
             "reference": reference,
@@ -878,6 +889,8 @@ def _prove_local_base_layouts(
             "image_manifest_digest": inspection["manifest_digest"],
             "image_config_digest": inspection["config_digest"],
             "diff_ids": inspection["diff_ids"],
+            "loader_cache_present": inspection["loader_cache_present"],
+            "loader_cache": loader_cache,
             "local_inspection": local,
             "inspection_execution": inspect_execution,
             "inspection_stdout_path": evidence["terminal"]["stdout_path"],

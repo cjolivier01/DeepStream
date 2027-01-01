@@ -909,11 +909,13 @@ def _parse_rocprof_activity(document: dict[str, Any], device: dict[str, Any], ho
             continue
         if operation not in copy_operations:
             continue
-        copy_kind = "Device" if operation in {"hipMemset", "hipMemsetAsync"} else str(arguments.get("kind", ""))
+        memset = operation in {"hipMemset", "hipMemsetAsync"}
+        copy_kind = "Device" if memset else str(arguments.get("kind", ""))
         if copy_kind in {"HostToHost", "hipMemcpyHostToHost", "0"}:
             continue
         device_to_device = copy_kind in {"DeviceToDevice", "hipMemcpyDeviceToDevice", "3"}
-        _fail(copy_kind in {"HostToDevice", "DeviceToHost", "DeviceToDevice", "Device", "hipMemcpyHostToDevice", "hipMemcpyDeviceToHost", "hipMemcpyDeviceToDevice", "1", "2", "3"}, "rocprofiler copy lacks a GPU direction or explicit device association")
+        memcpy_directions = {"HostToDevice", "DeviceToHost", "DeviceToDevice", "hipMemcpyHostToDevice", "hipMemcpyDeviceToHost", "hipMemcpyDeviceToDevice", "1", "2", "3"}
+        _fail(copy_kind == "Device" if memset else copy_kind in memcpy_directions, "rocprofiler copy lacks a GPU direction or explicit device association")
         _fail(thread_id in thread_devices, "rocprofiler copy device association missing")
         ordinal = thread_devices[thread_id]
         current_agents = [candidate for candidate in gpu_agents.values() if candidate.get("gpu_index", candidate.get("logical_node_id")) == ordinal]
@@ -4908,18 +4910,19 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return f"ReachingValues({sorted(self.values, key=repr)!r})"
 
     class MappingValue:
-        def __init__(self, entries, open=False):
-            self.entries = tuple(sorted(entries, key=lambda entry: repr(entry[0])))
+        def __init__(self, entries, open=False, open_keys=()):
+            self.entries = tuple(sorted(entries, key=lambda entry: (repr(entry[0]), repr(entry[1]), entry[2])))
             self.open = open
+            self.open_keys = frozenset(open_keys)
 
         def __eq__(self, other):
-            return isinstance(other, MappingValue) and self.entries == other.entries and self.open == other.open
+            return isinstance(other, MappingValue) and self.entries == other.entries and self.open == other.open and self.open_keys == other.open_keys
 
         def __hash__(self):
-            return hash((self.entries, self.open))
+            return hash((self.entries, self.open, self.open_keys))
 
         def __repr__(self):
-            return f"MappingValue({self.entries!r}, open={self.open!r})"
+            return f"MappingValue({self.entries!r}, open={self.open!r}, open_keys={sorted(self.open_keys, key=repr)!r})"
 
     class SequenceValue:
         def __init__(self, elements, open=False):
@@ -5298,8 +5301,9 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if isinstance(node, python_ast.Name):
             values = possible_expression_values(node, constants)
             return bool(values) and all(isinstance(value, tuple) and len(value) == 3 and httpx_stream_marker(value) for value in values)
-        if isinstance(node, python_ast.IfExp):
-            return proven_httpx_stream_receiver(node.body, constants) and proven_httpx_stream_receiver(node.orelse, constants)
+        if isinstance(node, (python_ast.IfExp, python_ast.BoolOp)):
+            alternatives = (node.body, node.orelse) if isinstance(node, python_ast.IfExp) else node.values
+            return all(proven_httpx_stream_receiver(alternative, constants) for alternative in alternatives)
         if isinstance(node, (python_ast.Call, python_ast.Attribute, python_ast.Subscript)):
             markers = http_attribute(node, constants)
             return bool(markers) and all(httpx_stream_marker(marker) for marker in markers)
@@ -5382,12 +5386,6 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if proven_url_only_stream_receiver(receiver, constants):
             interpretations.add((url_first_stream_api, receiver_offset))
             return
-        if namespace == factory_http_namespace and len(node.args) > receiver_offset + 1:
-            first_values = possible_expression_values(node.args[receiver_offset], constants)
-            second_values = possible_expression_values(node.args[receiver_offset + 1], constants)
-            if any(known_http_url(value) for value in second_values) and not any(known_http_url(value) for value in first_values):
-                interpretations.add(("stream", receiver_offset))
-                return
         interpretations.add((url_first_stream_api, receiver_offset))
         if ambiguous_stream_method_first(node, receiver_offset, constants, allow_unknown=namespace != url_first_http_namespace):
             interpretations.add(("stream", receiver_offset))
@@ -5417,7 +5415,9 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if syntactic_api not in methods:
             return interpretations
         if not interpretations and syntactic_api in {"urlretrieve", "urlopen"}:
-            interpretations.add((syntactic_api, 0))
+            receiver = node.func.value if isinstance(node.func, python_ast.Attribute) else node.func
+            if not known_non_http_expression(receiver, constants):
+                interpretations.add((syntactic_api, 0))
         if isinstance(node.func, python_ast.Attribute) and not interpretations and http_fallback_receiver(node.func.value, constants, syntactic_api):
             receiver = python_ast.unparse(node.func.value)
             offset = 1 if receiver in supported_constructors else 0
@@ -5434,24 +5434,33 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
     url_first_stream_api = "stream-url-first"
     http_namespaces = {"requests", "requests.api", "requests.sessions", "httpx", "httpx._api", "urllib", "urllib.request"}
     supported_constructors = {"requests.Session", "requests.sessions.Session", "httpx.Client", "httpx.AsyncClient", "urllib.request.Session"}
+    http_star_exports = {
+        "requests": {"delete", "get", "head", "options", "patch", "post", "put", "request", "Session"},
+        "requests.api": {"delete", "get", "head", "options", "patch", "post", "put", "request"},
+        "requests.sessions": {"Session"},
+        "httpx": {"AsyncClient", "Client", "delete", "get", "head", "options", "patch", "post", "put", "request", "stream"},
+        "httpx._api": {"Client", "delete", "get", "head", "options", "patch", "post", "put", "request", "stream"},
+        "urllib": {"request"},
+        "urllib.request": {"urlopen", "urlretrieve"},
+    }
 
     def http_constructor(node: python_ast.AST, constants: ScopeState) -> set[tuple[str, str, str]]:
         if not isinstance(node, python_ast.Call):
             return set()
         name = python_ast.unparse(node.func)
         if name in supported_constructors:
-            return {("http-alias", name, "")}
+            receiver = node.func.value if isinstance(node.func, python_ast.Attribute) else node.func
+            return set() if known_non_http_expression(receiver, constants) else {("http-alias", name, "")}
         instances = set()
         for marker in http_constructor_references(node.func, constants):
             if marker[0] == "http-constructor":
                 instances.add(("http-alias", marker[1], ""))
-            else:
-                instances.add(marker)
         return instances
 
     def http_attribute(node: python_ast.AST, constants: ScopeState) -> set[tuple[str, str, str]]:
-        if isinstance(node, python_ast.IfExp):
-            return http_attribute(node.body, constants) | http_attribute(node.orelse, constants)
+        if isinstance(node, (python_ast.IfExp, python_ast.BoolOp)):
+            alternatives = (node.body, node.orelse) if isinstance(node, python_ast.IfExp) else node.values
+            return set().union(*(http_attribute(alternative, constants) for alternative in alternatives))
         if isinstance(node, python_ast.Name):
             return http_named_markers(node, constants)
         if isinstance(node, python_ast.Call):
@@ -5497,8 +5506,9 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return http_named_markers(node, constants)
         if isinstance(node, python_ast.Attribute):
             return http_constructor_attribute(node, constants)
-        if isinstance(node, python_ast.IfExp):
-            return http_constructor_references(node.body, constants) | http_constructor_references(node.orelse, constants)
+        if isinstance(node, (python_ast.IfExp, python_ast.BoolOp)):
+            alternatives = (node.body, node.orelse) if isinstance(node, python_ast.IfExp) else node.values
+            return set().union(*(http_constructor_references(alternative, constants) for alternative in alternatives))
         return set()
 
     def definite_non_http_expression(node: python_ast.AST, constants: ScopeState) -> bool:
@@ -5527,29 +5537,54 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return unknown_key
 
     def dictionary_value(node: python_ast.Dict, constants: ScopeState) -> MappingValue:
-        entries = {}
+        entries = []
         open = False
+        open_keys = set()
+
+        def values_for(source, key):
+            return [(value, expression) for candidate_key, value, expression in source if candidate_key == key]
+
         for key_node, value_node in zip(node.keys, node.values):
             if key_node is None:
                 expanded = http_value(value_node, constants)
-                for candidate in value_possibilities(expanded):
-                    if isinstance(candidate, MappingValue):
-                        entries.update({key: (value, expression) for key, value, expression in candidate.entries})
-                        open = open or candidate.open
-                    else:
-                        open = True
+                candidates = list(value_possibilities(expanded))
+                mappings = [candidate for candidate in candidates if isinstance(candidate, MappingValue)]
+                old_entries = entries
+                old_keys = {key for key, _, _ in old_entries}
+                expanded_keys = {key for candidate in mappings for key, _, _ in candidate.entries}
+                keys = old_keys | expanded_keys
+                entries = []
+                next_open_keys = set()
+                for key in keys:
+                    old_values = values_for(old_entries, key)
+                    merged = []
+                    for candidate in mappings:
+                        candidate_values = values_for(candidate.entries, key)
+                        merged.extend(candidate_values or old_values)
+                        if key in candidate.open_keys or not candidate_values and (candidate.open or key in open_keys):
+                            next_open_keys.add(key)
+                    if len(mappings) != len(candidates):
+                        merged.extend(old_values)
+                        next_open_keys.add(key)
+                    entries.extend((key, value, expression) for value, expression in dict.fromkeys(merged))
+                open_keys = next_open_keys
+                open = open or len(mappings) != len(candidates) or any(candidate.open for candidate in mappings)
                 continue
             key = static_key(key_node, constants)
             if key is unknown_key:
                 open = True
+                open_keys.update(key for key, _, _ in entries)
                 continue
             try:
                 hash(key)
             except TypeError:
                 open = True
+                open_keys.update(key for key, _, _ in entries)
                 continue
-            entries[key] = (http_value(value_node, constants), python_ast.unparse(value_node))
-        return MappingValue([(key, *entry) for key, entry in entries.items()], open)
+            entries = [entry for entry in entries if entry[0] != key]
+            entries.append((key, http_value(value_node, constants), python_ast.unparse(value_node)))
+            open_keys.discard(key)
+        return MappingValue(entries, open, open_keys)
 
     def sequence_value(node: python_ast.List | python_ast.Tuple | python_ast.Set, constants: ScopeState) -> SequenceValue:
         elements = []
@@ -5576,27 +5611,36 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         values = []
         for candidate in value_possibilities(base):
             if isinstance(candidate, MappingValue):
-                entries = {entry_key: (value, expression) for entry_key, value, expression in candidate.entries}
+                entries = {}
+                for entry_key, value, expression in candidate.entries:
+                    entries.setdefault(entry_key, []).append((value, expression))
                 if key is unknown_key:
-                    values.extend(value for value, _ in entries.values())
+                    values.extend(value for alternatives in entries.values() for value, _ in alternatives)
                     if candidate.open:
                         values.append(None)
                 elif key in entries:
-                    values.append(entries[key][0])
+                    values.extend(value for value, _ in entries[key])
+                    if key in candidate.open_keys:
+                        values.append(None)
                 elif candidate.open:
                     values.append(None)
-            elif isinstance(candidate, SequenceValue) and isinstance(key, int) and not candidate.open:
+            elif isinstance(candidate, SequenceValue) and isinstance(key, int):
                 try:
                     values.append(candidate.elements[key])
                 except IndexError:
                     pass
+                if candidate.open:
+                    values.append(None)
             else:
                 values.append(None)
         return reaching_values(*values) if values else non_http_value
 
     def http_value(node: python_ast.AST, constants: ScopeState) -> Any:
-        if isinstance(node, python_ast.IfExp):
-            return reaching_values(http_value(node.body, constants), http_value(node.orelse, constants))
+        if isinstance(node, (python_ast.IfExp, python_ast.BoolOp)):
+            alternatives = (node.body, node.orelse) if isinstance(node, python_ast.IfExp) else node.values
+            return reaching_values(*(http_value(alternative, constants) for alternative in alternatives))
+        if isinstance(node, python_ast.Call) and isinstance(node.func, python_ast.Attribute) and python_ast.unparse(node.func) in supported_constructors and known_non_http_expression(node.func.value, constants):
+            return non_http_value
         constructors = http_constructor(node, constants)
         if constructors:
             return reaching_values(*constructors)
@@ -5619,7 +5663,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 ]
                 return reaching_values(("http-alias", stream_fallback_namespace(node.value, constants), node.attr), *instances)
             if markers:
-                if node.attr == "stream" and isinstance(node.value, (python_ast.Name, python_ast.IfExp)) and any(value is None for value in possible_expression_values(node.value, constants)):
+                if node.attr == "stream" and isinstance(node.value, (python_ast.Name, python_ast.IfExp, python_ast.BoolOp)) and any(value is None for value in possible_expression_values(node.value, constants)):
                     return reaching_values(None, *markers)
                 return reaching_values(*markers)
         elif isinstance(node, python_ast.Subscript):
@@ -5642,8 +5686,9 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         return _python_expression(node, constants)[0]
 
     def possible_expression_values(node: python_ast.AST, constants: ScopeState) -> set[Any]:
-        if isinstance(node, python_ast.IfExp):
-            return possible_expression_values(node.body, constants) | possible_expression_values(node.orelse, constants)
+        if isinstance(node, (python_ast.IfExp, python_ast.BoolOp)):
+            alternatives = (node.body, node.orelse) if isinstance(node, python_ast.IfExp) else node.values
+            return set().union(*(possible_expression_values(alternative, constants) for alternative in alternatives))
         if isinstance(node, python_ast.Name):
             return value_possibilities(constants.get(node.id))
         if isinstance(node, (python_ast.Call, python_ast.Dict, python_ast.List, python_ast.Tuple, python_ast.Set, python_ast.Subscript)):
@@ -5652,10 +5697,10 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         return {value}
 
     def receiver_compatibility(node: python_ast.AST, constants: ScopeState) -> bool | None:
-        if isinstance(node, python_ast.IfExp):
-            body = receiver_compatibility(node.body, constants)
-            alternate = receiver_compatibility(node.orelse, constants)
-            return body if body == alternate else None
+        if isinstance(node, (python_ast.IfExp, python_ast.BoolOp)):
+            alternatives = (node.body, node.orelse) if isinstance(node, python_ast.IfExp) else node.values
+            compatibilities = [receiver_compatibility(alternative, constants) for alternative in alternatives]
+            return compatibilities[0] if all(value == compatibilities[0] for value in compatibilities) else None
         values = possible_expression_values(node, constants)
         if values and all(isinstance(value, tuple) and len(value) == 3 and value[0] == "http-alias" and value[1] in supported_constructors and not value[2] for value in values):
             return True
@@ -5680,18 +5725,27 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 continue
             expression = "**" + python_ast.unparse(keyword.value)
             expansion = http_value(keyword.value, constants)
+            candidate_expanded = []
+            candidate_unknown = []
             for candidate in value_possibilities(expansion):
                 if not isinstance(candidate, MappingValue):
-                    unknown.append((None, expression))
+                    candidate_unknown.append((None, expression))
                     continue
                 matches = [
                     (value if isinstance(value, str) else None, value_expression)
                     for key, value, value_expression in candidate.entries if key in names
                 ]
+                matched_keys = {key for key, _, _ in candidate.entries if key in names}
                 if matches:
-                    expanded.extend(matches)
+                    candidate_expanded.extend(matches)
+                    if matched_keys & candidate.open_keys:
+                        candidate_expanded.append((None, expression))
                 elif candidate.open:
-                    unknown.append((None, expression))
+                    candidate_unknown.append((None, expression))
+            if candidate_expanded:
+                expanded.extend([*candidate_expanded, *candidate_unknown])
+            else:
+                unknown.extend(candidate_unknown)
         if explicit:
             return explicit[:1], []
         if expanded:
@@ -5806,7 +5860,27 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if isinstance(node, python_ast.Call):
             emit_call(node, constants)
         elif isinstance(node, python_ast.NamedExpr):
-            assign(node.target, None, constants, named_expression=True)
+            visit_expression(node.value, constants)
+            value = http_value(node.value, constants)
+            if constants.scope.kind == "comprehension":
+                value = reaching_values(constants.get(node.target.id), value)
+            assign(node.target, value, constants, named_expression=True)
+            return
+        elif isinstance(node, python_ast.BoolOp):
+            visit_expression(node.values[0], constants)
+            for operand in node.values[1:]:
+                incoming = copy_scope(constants)
+                visit_expression(operand, constants)
+                merge([incoming, constants], constants)
+            return
+        elif isinstance(node, python_ast.IfExp):
+            visit_expression(node.test, constants)
+            body_scope = copy_scope(constants)
+            visit_expression(node.body, body_scope)
+            alternate_scope = copy_scope(constants)
+            visit_expression(node.orelse, alternate_scope)
+            merge([body_scope, alternate_scope], constants)
+            return
         elif isinstance(node, python_ast.Lambda):
             for default in [*node.args.defaults, *node.args.kw_defaults]:
                 if default is not None:
@@ -5826,7 +5900,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         for index, generator in enumerate(node.generators):
             if index:
                 visit_expression(generator.iter, local)
-            assign(generator.target, None, local)
+            assign_iteration_target(generator.target, generator.iter, local)
             for condition in generator.ifs:
                 visit_expression(condition, local)
         if isinstance(node, python_ast.DictComp):
@@ -5836,14 +5910,52 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             visit_expression(node.elt, local)
         constants.adopt_shared(local)
 
+    def visit_target(target: python_ast.AST, constants: ScopeState) -> None:
+        if isinstance(target, python_ast.Attribute):
+            visit_expression(target.value, constants)
+        elif isinstance(target, python_ast.Subscript):
+            visit_expression(target.value, constants)
+            visit_expression(target.slice, constants)
+        elif isinstance(target, (python_ast.Tuple, python_ast.List)):
+            for element in target.elts:
+                visit_target(element, constants)
+        elif isinstance(target, python_ast.Starred):
+            visit_target(target.value, constants)
+
+    def unpacked_target_values(target, value):
+        starred = [index for index, element in enumerate(target.elts) if isinstance(element, python_ast.Starred)]
+        values = []
+        for index, element in enumerate(target.elts):
+            candidates = []
+            for candidate in value_possibilities(value):
+                if not isinstance(candidate, SequenceValue) or candidate.open:
+                    candidates.append(None)
+                    continue
+                elements = candidate.elements
+                if not starred and len(elements) == len(target.elts):
+                    candidates.append(elements[index])
+                elif starred and len(elements) >= len(target.elts) - 1:
+                    star_index = starred[0]
+                    if index < star_index:
+                        candidates.append(elements[index])
+                    elif index == star_index:
+                        rest_length = len(elements) - len(target.elts) + 1
+                        candidates.append(SequenceValue(elements[index:index + rest_length]))
+                    else:
+                        candidates.append(elements[index + len(elements) - len(target.elts)])
+                else:
+                    candidates.append(None)
+            values.append(reaching_values(*candidates))
+        return values
+
     def assign(target: python_ast.AST, value: Any, constants: ScopeState, named_expression: bool = False) -> None:
         if isinstance(target, python_ast.Name):
             constants.set(target.id, value, named_expression)
         elif isinstance(target, (python_ast.Tuple, python_ast.List)):
-            for element in target.elts:
-                assign(element, None, constants, named_expression)
+            for element, element_value in zip(target.elts, unpacked_target_values(target, value)):
+                assign(element, element_value, constants, named_expression)
         elif isinstance(target, python_ast.Starred):
-            assign(target.value, None, constants, named_expression)
+            assign(target.value, value, constants, named_expression)
 
     def prebind_loop(scope, body):
         bindings, globals_, nonlocals = scope_bindings(body)
@@ -5876,18 +5988,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         return items or [None]
 
     def assign_iteration_target(target, iterable, constants):
-        items = iteration_items(iterable, constants)
-        if isinstance(target, (python_ast.Tuple, python_ast.List)) and not any(isinstance(element, python_ast.Starred) for element in target.elts):
-            for index, element in enumerate(target.elts):
-                values = [
-                    item.elements[index]
-                    if isinstance(item, SequenceValue) and not item.open and len(item.elements) == len(target.elts)
-                    else None
-                    for item in items
-                ]
-                assign(element, reaching_values(*values), constants)
-            return
-        assign(target, reaching_values(*items), constants)
+        assign(target, reaching_values(*iteration_items(iterable, constants)), constants)
 
     def process_loop(node, constants: ScopeState) -> None:
         incoming = copy_scope(constants)
@@ -5928,6 +6029,10 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             elif isinstance(node, python_ast.ClassDef):
                 for decorator in node.decorator_list:
                     visit_expression(decorator, constants)
+                for base in node.bases:
+                    visit_expression(base, constants)
+                for keyword in node.keywords:
+                    visit_expression(keyword.value, constants)
                 assign(python_ast.Name(id=node.name, ctx=python_ast.Store()), None, constants)
                 class_scope = LexicalScope("class", function_parent(constants.scope))
                 configure_scope(class_scope, node.body)
@@ -5939,8 +6044,14 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             elif isinstance(node, (python_ast.Import, python_ast.ImportFrom)):
                 for alias in node.names:
                     if alias.name == "*":
-                        for name in list(constants):
-                            constants[name] = None
+                        module = node.module or ""
+                        exports = http_star_exports.get(module)
+                        if exports is None:
+                            for name in list(constants):
+                                constants[name] = None
+                        else:
+                            for export in exports:
+                                constants[export] = ("http-alias", module, export)
                         continue
                     if isinstance(node, python_ast.Import):
                         target_name = alias.asname or alias.name.split(".", 1)[0]
@@ -5954,19 +6065,27 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     constants[target_name] = marker
             elif isinstance(node, python_ast.Delete):
                 for target in node.targets:
+                    visit_target(target, constants)
                     assign(target, None, constants)
             elif isinstance(node, python_ast.Assign):
                 visit_expression(node.value, constants)
                 value = http_value(node.value, constants)
                 for target in node.targets:
+                    visit_target(target, constants)
                     assign(target, value, constants)
             elif isinstance(node, python_ast.AnnAssign):
-                if not postponed_annotations and constants.scope.kind in {"module", "class"}:
-                    visit_expression(node.annotation, constants)
                 if node.value is not None:
                     visit_expression(node.value, constants)
-                    assign(node.target, http_value(node.value, constants), constants)
+                    value = http_value(node.value, constants)
+                else:
+                    value = None
+                visit_target(node.target, constants)
+                if node.value is not None:
+                    assign(node.target, value, constants)
+                if not postponed_annotations and constants.scope.kind in {"module", "class"}:
+                    visit_expression(node.annotation, constants)
             elif isinstance(node, python_ast.AugAssign):
+                visit_target(node.target, constants)
                 visit_expression(node.value, constants)
                 assign(node.target, None, constants)
             elif isinstance(node, python_ast.If):
@@ -7269,12 +7388,32 @@ def _check_container_base_inputs(build: dict[str, Any], build_execution: dict[st
     for index, entry in enumerate(entries):
         layout = Path(entry["oci_layout_path"])
         _fail(_tree_identity(layout)[0] == entry["oci_layout_digest"], f"local base layout identity mismatch for {entry['reference']}")
-        inspection = inspect_oci_layout(layout, expected_manifest_digest=entry["image_manifest_digest"])
-        _fail(inspection["config_digest"] == entry["image_config_digest"] and inspection["diff_ids"] == entry["diff_ids"], f"local base config identity mismatch for {entry['reference']}")
+        cache = entry.get("loader_cache")
+        cache_present = entry.get("loader_cache_present")
+        _fail(isinstance(cache_present, bool) and cache_present == (cache is not None), f"local base loader-cache evidence mismatch for {entry['reference']}")
+        cache_record = cache.get("execution") if isinstance(cache, dict) else None
+        registered_cache = build["runtime_executions"].get(f"base_loader_cache_{index}")
+        if cache is None:
+            _fail(registered_cache is None, f"unexpected local base loader-cache execution for {entry['reference']}")
+        else:
+            _fail(isinstance(cache_record, dict) and registered_cache == cache_record, f"local base loader-cache census binding mismatch for {entry['reference']}")
         execution = _check_execution(
             {"execution": entry["inspection_execution"]}, build["parent_execution_id"],
             acceptance_run_id=build["acceptance_run_id"], check_command=False,
         )
+        cache_execution = None
+        if cache_record is not None:
+            cache_execution = _check_execution(
+                {"execution": cache_record}, build["parent_execution_id"],
+                acceptance_run_id=build["acceptance_run_id"], check_command=False,
+            )
+        inspection = inspect_oci_layout(
+            layout,
+            expected_manifest_digest=entry["image_manifest_digest"],
+            execution_context={"execution": cache_record} if cache_record is not None else None,
+        )
+        _fail(inspection["config_digest"] == entry["image_config_digest"] and inspection["diff_ids"] == entry["diff_ids"], f"local base config identity mismatch for {entry['reference']}")
+        _fail(inspection["loader_cache_present"] == cache_present and inspection.get("loader_cache") == cache, f"local base loader-cache inspection mismatch for {entry['reference']}")
         _fail(build["runtime_executions"].get(f"base_inspect_{index}") == entry["inspection_execution"], f"local base inspection census binding mismatch for {entry['reference']}")
         _fail(execution["invocation"]["argv"][1:] == ["image", "inspect", "--format", "{{json .}}", entry["reference"]], f"local base inspection argv mismatch for {entry['reference']}")
         _fail(execution["invocation"]["executable_path"] == identity["docker_cli_path"] and execution["invocation"]["executable_digest"] == identity["docker_cli_digest"], f"local base inspection executable mismatch for {entry['reference']}")
@@ -7285,6 +7424,28 @@ def _check_container_base_inputs(build: dict[str, Any], build_execution: dict[st
         _fail(output_path == Path(execution["terminal"]["stdout_path"]) and _file_digest(output_path) == entry["inspection_stdout_digest"] == execution["terminal"]["stdout_digest"], f"local base inspection output binding mismatch for {entry['reference']}")
         local = json.loads(output_path.read_text())
         _fail(local == entry["local_inspection"] and local.get("Id") == entry["image_config_digest"] and local.get("RootFS", {}).get("Layers") == entry["diff_ids"], f"local base daemon identity mismatch for {entry['reference']}")
+        if cache_execution is not None:
+            invocation = cache_execution["invocation"]
+            terminal = cache_execution["terminal"]
+            argv = invocation["argv"]
+            tool = Path(cache["tool_path"])
+            _fail(tool.is_absolute() and invocation["executable_path"] == str(tool) and invocation["executable_digest"] == cache["tool_digest"] == _file_digest(tool), f"local base loader-cache executable identity mismatch for {entry['reference']}")
+            _fail(len(argv) == 4 and argv[:3] == [str(tool), "-p", "-C"], f"local base loader-cache command mismatch for {entry['reference']}")
+            cache_path = Path(argv[3])
+            _fail(cache_path.is_absolute() and _file_digest(cache_path) == cache["cache_digest"], f"local base loader-cache content identity mismatch for {entry['reference']}")
+            evidence_root = Path(cache_record["invocation_path"]).parent
+            _fail(invocation["cwd"] == str(evidence_root) and cache_path.parent == evidence_root, f"local base loader-cache execution context mismatch for {entry['reference']}")
+            _fail(invocation["environment"] == build_execution["invocation"]["environment"], f"local base loader-cache environment mismatch for {entry['reference']}")
+            _fail(invocation.get("source_commit") == build_execution["invocation"].get("source_commit") and invocation.get("source_tree_digest") == build_execution["invocation"].get("source_tree_digest"), f"local base loader-cache source identity mismatch for {entry['reference']}")
+            _fail(terminal["ended_monotonic_ns"] <= execution["invocation"]["started_monotonic_ns"], f"local base loader-cache proof is not pre-inspection for {entry['reference']}")
+            _fail(terminal["ended_monotonic_ns"] <= build_execution["invocation"]["started_monotonic_ns"], f"local base loader-cache proof is not pre-build for {entry['reference']}")
+            parsed_cache = {}
+            for line in Path(terminal["stdout_path"]).read_text().splitlines():
+                soname = line.partition("(")[0].strip()
+                target = line.partition(" => ")[2]
+                if target:
+                    parsed_cache.setdefault(soname, []).append(target.lstrip("/"))
+            _fail(parsed_cache == cache["objects"], f"local base loader-cache output mismatch for {entry['reference']}")
 
 
 def _check_container_build_command(build_execution: dict[str, Any], build: dict[str, Any], save_execution: dict[str, Any] | None = None) -> None:

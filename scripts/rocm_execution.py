@@ -527,6 +527,7 @@ def read_activity_trace(
     descriptor_tables: dict[str, dict[int, dict[str, Any]]] = {}
     inherited_descriptors = {int(fd): dict(entry) for fd, entry in (initial_descriptors or {}).items()}
     pending: dict[tuple[str, str], str] = {}
+    closed_pending_opens = {}
     reads: dict[str, int] = {}
     metadata_inputs: dict[str, int] = {}
     writes: dict[str, int] = {}
@@ -922,6 +923,7 @@ def read_activity_trace(
                 continue
             pid, syscall, arguments, result = complete.groups()
             note_pid(pid)
+        closed_during_open = closed_pending_opens.pop((pid, syscall), set()) if syscall in descriptor_opens else set()
         if result.startswith("-") or not result[:1].isdigit():
             if syscall in {"execve", "execveat", "close_range"} and pid in unshared_tables:
                 descriptor_tables[pid] = unshared_tables.pop(pid)
@@ -1111,7 +1113,12 @@ def read_activity_trace(
             descriptor_match = re.match(r"\s*(\d+)", arguments)
             if descriptor_match is None:
                 raise ValueError(f"unresolved descriptor close for PID {pid}: {arguments}")
-            descriptor_tables[pid].pop(int(descriptor_match.group(1)), None)
+            number = int(descriptor_match.group(1))
+            if number not in descriptor_tables[pid]:
+                for key in pending:
+                    if key[1] in descriptor_opens and related_descriptor_state(pid, key):
+                        closed_pending_opens.setdefault(key, set()).add(number)
+            descriptor_tables[pid].pop(number, None)
             continue
         if syscall not in {"open", "openat", "openat2", "creat"} or not strings:
             continue
@@ -1132,9 +1139,12 @@ def read_activity_trace(
             resumed is not None or any(related_descriptor_state(pid, key) for key in pending)
         ):
             raise ValueError("interleaved unfinished descriptor mutation has ambiguous descriptor state")
-        descriptor_tables[pid][result_number] = {
-            "path": filename, "cloexec": "O_CLOEXEC" in flags, "directory": directory_descriptor,
-        }
+        if result_number in closed_during_open:
+            descriptor_tables[pid].pop(result_number, None)
+        else:
+            descriptor_tables[pid][result_number] = {
+                "path": filename, "cloexec": "O_CLOEXEC" in flags, "directory": directory_descriptor,
+            }
         if "O_DIRECTORY" in flags:
             directories.add(filename)
         writing = any(flag in flags for flag in ("O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC"))

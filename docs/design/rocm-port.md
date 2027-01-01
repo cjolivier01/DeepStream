@@ -423,7 +423,9 @@ successful return status. Async copies and memsets additionally require exactly
 one matching correlation completion on the selected agent. `memory_copy` requires
 both endpoint IDs: H2D/D2H bind the selected GPU endpoint and require a manifested
 host agent at the other, D2D requires both endpoints to select that GPU, and
-memset requires its destination on that GPU. `kernel_dispatch` covers
+memset requires its destination on that GPU. `Device` is memset-only; memcpy and
+async memcpy require an explicit memcpy direction, including D2D ordinal and
+completion endpoint validation. `kernel_dispatch` covers
 kernel-backed operations. Both forms bind the HIP call's
 worker thread and require completed device-side timestamps no earlier than the
 call. Present completion statuses accept only supported integer/string success
@@ -2439,7 +2441,10 @@ explicitly, and inherited standard I/O descriptors have recorded evidence paths.
 `CLONE_NEWNS` and `CLONE_NEWUSER`, separates cwd and descriptor state.
 `close_range` applies range closing, unshare, and
 close-on-exec behavior, while descriptor xattr and other mutations resolve
-through the same table. Unfinished descriptor mutations and exec activity with
+through the same table. Successful closes related to an unfinished open are
+applied when that open resumes, even for previously unknown descriptors, so a
+closed result cannot be revived for `fchdir` or descriptor mutations and later
+reuse still works. Unfinished descriptor mutations and exec activity with
 ambiguous resume ordering fail closed. Descriptor tables are copied across
 process creation and
 shared for `CLONE_FILES`; successful exec unshares that table before close-on-exec
@@ -2544,7 +2549,11 @@ that ID, and require it to equal the inspected archive config digest; an empty
 and hybrid normalization and are checked during manifest selection; conflicting
 annotations fail. Every non-scratch external stage base requires a sealed local
 OCI layout and a pre-build `docker image inspect` proving that the daemon's
-local config ID and ordered diff IDs equal that layout. `--pull=false` alone is
+local config ID and ordered diff IDs equal that layout. Any loader-cache
+inspection spawned for that layout is retained in `local_base_inputs` and
+`runtime_executions`; validation binds its census record, executable, parent,
+source, cache bytes, parsed output, and pre-inspection/build timing so no
+unrecorded execution remains. `--pull=false` alone is
 not local-base or registry-confinement proof. The same proof covers external
 images named by `COPY --from`, `RUN --mount from=`, and active BuildKit `# syntax`
 or `// syntax` directives in the initial directive region, including an initial
@@ -2553,7 +2562,10 @@ shebang, BOM, trailing-comment, JSON `{"syntax": "..."}`, and
 `dockerfile.v0`. Dockerfile instructions
 are parsed case-insensitively as logical lines with token-preserving
 continuations and quote/arithmetic/parameter/command-substitution-aware heredoc
-boundaries. Continuations match BuildKit exactly: one unescaped terminal escape
+boundaries. Escape directives apply only in BuildKit's initial directive region
+before any blank line, ordinary comment, or builder instruction; an optional
+BOM/shebang preserves that region, and late directives remain comments.
+Continuations match BuildKit exactly: one unescaped terminal escape
 may be followed only by spaces/tabs; repeated escapes and other trailing
 whitespace do not absorb the next instruction. Only nested `${` starts increase parameter-brace depth. Delimiters
 support escapes, punctuation, parentheses, mixed quoting, literal dollars that

@@ -15,6 +15,7 @@ import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -5743,6 +5744,42 @@ def test_unfinished_open_rejects_pending_close_reusing_returned_descriptor(tmp_p
     )
     with pytest.raises(ValueError, match="interleaved unfinished descriptor mutation"):
         read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
+
+
+def test_unfinished_open_does_not_revive_successfully_closed_descriptor(tmp_path):
+    method = tmp_path / "method"
+    outside = tmp_path / "outside"
+    method.mkdir()
+    outside.mkdir()
+    trace = tmp_path / "unfinished-open-closed-result.strace"
+    trace.write_text(
+        '100 clone(child_stack=NULL, flags=CLONE_FILES|SIGCHLD) = 101\n'
+        f'100 openat(AT_FDCWD, "{outside}", O_RDONLY|O_DIRECTORY <unfinished ...>\n'
+        '101 close(4) = 0\n'
+        '100 <... openat resumed>) = 4\n'
+        '100 fchdir(4) = 0\n'
+    )
+    with pytest.raises(ValueError, match="unresolved fchdir descriptor"):
+        read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
+
+
+def test_unfinished_open_closed_result_allows_subsequent_descriptor_reuse(tmp_path):
+    method = tmp_path / "method"
+    outside = tmp_path / "outside"
+    method.mkdir()
+    outside.mkdir()
+    trace = tmp_path / "unfinished-open-closed-result-reuse.strace"
+    trace.write_text(
+        '100 clone(child_stack=NULL, flags=CLONE_FILES|SIGCHLD) = 101\n'
+        f'100 openat(AT_FDCWD, "{method}", O_RDONLY|O_DIRECTORY <unfinished ...>\n'
+        '101 close(4) = 0\n'
+        '100 <... openat resumed>) = 4\n'
+        f'100 openat(AT_FDCWD, "{outside}", O_RDONLY|O_DIRECTORY) = 4\n'
+        '100 fchdir(4) = 0\n'
+        '100 openat(AT_FDCWD, "escaped", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 5\n'
+    )
+    result = read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
+    assert result["outputs"] == [str(outside / "escaped")]
 
 
 def test_delayed_vfork_preserves_child_state(tmp_path):
@@ -11569,6 +11606,19 @@ def test_docker_buildkit_continuation_allows_only_spaces_and_tabs_after_escape()
     assert docker_external_image_references(backtick) == ["parity-actual"]
 
 
+@pytest.mark.parametrize("prefix", ["FROM scratch\n", "# ordinary comment\n", "\n"])
+def test_docker_late_escape_directive_cannot_hide_external_copy(prefix):
+    definition = prefix + "# escape=`\nFROM scratch\nRUN echo ok # `\nCOPY --from=registry.invalid/hidden:latest /a /b\n"
+    assert docker_external_image_references(definition) == ["registry.invalid/hidden:latest"]
+    assert [instruction for _, instruction, _ in oci_runtime_module.docker_logical_instructions(definition)][-2:] == ["RUN", "COPY"]
+
+
+@pytest.mark.parametrize("prefix", ["\ufeff", "#!/usr/bin/env dockerfile\n", "\ufeff#!/usr/bin/env dockerfile\n"])
+def test_docker_initial_escape_directive_preserves_bom_and_shebang(prefix):
+    definition = prefix + "# escape=`\nFROM scratch\nCOPY --from=parity-actual` \t\n /a /b\n"
+    assert docker_external_image_references(definition) == ["parity-actual"]
+
+
 def test_classic_selective_copy_payload_does_not_require_dockerfile(tmp_path):
     context = tmp_path / "context"
     context.mkdir()
@@ -11647,6 +11697,81 @@ def test_json_frontend_directive_requires_local_proof(tmp_path):
             source_commit=COMMIT,
             source_tree_digest=DIGEST,
         )
+
+
+def _local_base_loader_cache_build(root):
+    layout = root / "layout"
+    _, config_digest, _, _ = _nested_zstd_oci_layout(layout, ({"path": "etc/ld.so.cache", "content": Path("/etc/ld.so.cache").read_bytes()},))
+    diff_ids = json.loads((layout / "blobs" / "sha256" / config_digest.removeprefix("sha256:")).read_text())["rootfs"]["diff_ids"]
+    reference = "example/nested:latest"
+    docker = root / "docker"
+    docker.write_text("#!/usr/bin/python3\nimport json\nprint(json.dumps(" + repr({"Id": config_digest, "RootFS": {"Layers": diff_ids}}) + "))\n")
+    docker.chmod(0o755)
+    definition = root / "Dockerfile"
+    definition.write_text(f"FROM {reference}\n")
+    common = {
+        "cwd": root, "evidence_root": root, "acceptance_run_id": "acceptance", "parent_execution_id": "driver",
+        "environment": {"PATH": "/usr/bin:/bin"}, "source_commit": COMMIT, "source_tree_digest": DIGEST,
+    }
+    entries, executions = oci_runtime_module._prove_local_base_layouts(
+        definition=definition, build_args={}, local_base_layouts={reference: layout}, docker=str(docker),
+        execution_id="local-base-proof", runtime_identity={}, **common,
+    )
+    build_record = execute([str(docker), "build"], execution_id="local-base-proof-build", **common)
+    build = {
+        "definition_path": str(definition), "build_args": {}, "local_base_inputs": entries,
+        "image_reference": "child", "runtime_identity": {
+            "docker_cli_path": str(docker), "docker_cli_digest": "sha256:" + hashlib.sha256(docker.read_bytes()).hexdigest(),
+        },
+        "parent_execution_id": "driver", "acceptance_run_id": "acceptance", "runtime_executions": executions,
+    }
+    evidence = validate_execution_record(build_record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    return build, evidence, build_record
+
+
+def test_local_base_loader_cache_execution_is_censused_and_bound(tmp_path):
+    build, evidence, build_record = _local_base_loader_cache_build(tmp_path)
+    entry = build["local_base_inputs"][0]
+    cache = entry["loader_cache"]
+    assert entry["loader_cache_present"] is True
+    assert cache["execution"]["execution_id"] == "local-base-proof-base-0-layout"
+    assert build["runtime_executions"]["base_loader_cache_0"] == cache["execution"]
+    _check_container_base_inputs(build, evidence)
+    recorded_ids = {record["execution_id"] for record in build["runtime_executions"].values()} | {build_record["execution_id"]}
+    envelope_ids = {json.loads(path.read_text())["execution_id"] for path in tmp_path.glob("*.invocation.json")}
+    assert envelope_ids == recorded_ids
+
+
+def test_local_base_loader_cache_requires_census_record(tmp_path):
+    build, evidence, _ = _local_base_loader_cache_build(tmp_path)
+    build["runtime_executions"].pop("base_loader_cache_0")
+    with pytest.raises(ParityError, match="local base loader-cache census binding mismatch"):
+        _check_container_base_inputs(build, evidence)
+
+
+@pytest.mark.parametrize("failure", ["parent", "source", "timing"])
+def test_local_base_loader_cache_rejects_unbound_or_late_execution(tmp_path, failure):
+    build, evidence, _ = _local_base_loader_cache_build(tmp_path)
+    entry = build["local_base_inputs"][0]
+    cache = entry["loader_cache"]
+    original_invocation = json.loads(Path(cache["execution"]["invocation_path"]).read_text())
+    parent = "other" if failure == "parent" else "driver"
+    source_commit = None if failure == "source" else COMMIT
+    source_tree_digest = None if failure == "source" else DIGEST
+    replacement = execute(
+        original_invocation["argv"], cwd=tmp_path, evidence_root=tmp_path, execution_id=f"local-base-cache-{failure}",
+        acceptance_run_id="acceptance", parent_execution_id=parent, environment={"PATH": "/usr/bin:/bin"},
+        source_commit=source_commit, source_tree_digest=source_tree_digest,
+    )
+    cache["execution"] = replacement
+    build["runtime_executions"]["base_loader_cache_0"] = replacement
+    expected = {
+        "parent": "invalid execution evidence",
+        "source": "local base loader-cache source identity mismatch",
+        "timing": "local base loader-cache proof is not pre-inspection",
+    }[failure]
+    with pytest.raises(ParityError, match=expected):
+        _check_container_base_inputs(build, evidence)
 
 
 def test_non_scratch_classic_build_requires_local_base_proof(tmp_path):
@@ -12563,6 +12688,21 @@ def test_rocprofiler_async_completion_rejects_ambiguity_and_unverified_legacy():
     tool["buffer_records"]["memcpy"] = [activity]
     with pytest.raises(ParityError, match="async activity completion missing"):
         _parse_rocprof_activity(legacy, device, "test-host", "test-machine")
+
+
+@pytest.mark.parametrize("operation", ["hipMemcpy", "hipMemcpyAsync"])
+def test_rocprofiler_memcpy_device_kind_cannot_bypass_cross_endpoint_validation(operation):
+    device, document = _rocprof_async_fixture("Device")
+    tool = document["rocprofiler-sdk-tool"][0]
+    tool["strings"]["buffer_records"][0]["operations"][1] = operation
+    tool["buffer_records"]["hip_api"][1]["args"] = [
+        {"name": "kind", "value": "Device"},
+        {"name": "srcDevice", "value": "0"},
+        {"name": "dstDevice", "value": "0"},
+    ]
+    tool["buffer_records"]["memory_copy"][0]["src_agent_id"] = {"handle": 2}
+    with pytest.raises(ParityError, match="rocprofiler copy lacks a GPU direction"):
+        _parse_rocprof_activity(document, device, "test-host", "test-machine")
 
 
 @pytest.mark.parametrize("field", ["status", "retval"])
@@ -14812,6 +14952,24 @@ def _python_source_inventory_arguments(root, source):
     )
 
 
+def _python_offline_file_asset(path, url):
+    payload = f"payload:{url}\n".encode()
+    path.write_bytes(payload)
+    digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+    member = posixpath.basename(urlsplit(url).path)
+    return {
+        "path": str(path), "kind": "file", "digest": digest, "source_path": "fetch.py",
+        "members": [{"path": member, "type": "file", "digest": digest, "exports": [], "dynamic": []}],
+    }
+
+
+def _python_offline_assets(root, urls):
+    return {
+        url: _python_offline_file_asset(root / f"{index}-{posixpath.basename(urlsplit(url).path)}", url)
+        for index, url in enumerate(urls)
+    }
+
+
 @pytest.mark.parametrize("source,expected", [
     (
         "import requests\nmethod = 'https://example.invalid/actual.onnx'\n"
@@ -14857,22 +15015,94 @@ def test_http_known_url_source_requires_its_offline_payload(tmp_path):
         _source_inventory(**arguments)
 
 
-def test_http_generic_factory_stream_preserves_literal_method_url(tmp_path):
+def test_http_class_definition_expressions_require_offline_assets(tmp_path):
+    urls = [
+        "https://example.invalid/decorator",
+        "https://example.invalid/base",
+        "https://example.invalid/metaclass",
+        "https://example.invalid/keyword",
+        "https://example.invalid/body",
+    ]
     source = (
-        "import httpx\n"
-        "def make():\n    return httpx.Client()\n"
-        "class Config:\n    method = 'GET'\n"
-        "U = Config().method\n"
-        "bound = make().stream\n"
-        "bound(U, 'https://example.invalid/factory-stream.onnx')\n"
+        "import requests\n"
+        "@requests.get('https://example.invalid/decorator')\n"
+        "class C(requests.get('https://example.invalid/base'), metaclass=requests.get('https://example.invalid/metaclass'), option=requests.get('https://example.invalid/keyword')):\n"
+        "    value = requests.get('https://example.invalid/body')\n"
     )
-    _, downloads = _python_dynamic_inventory("factory_method_url.py", source)
+    _, downloads = _python_dynamic_inventory("class_expressions.py", source)
+    assert [download["url"] for download in downloads] == urls
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    with pytest.raises(ParityError, match="missing offline input asset for https://example.invalid/decorator"):
+        _source_inventory(**arguments)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, urls)
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{url}" for url in urls}
+
+
+def test_http_assignment_and_deletion_targets_require_offline_assets(tmp_path):
+    urls = [
+        "https://example.invalid/assign",
+        "https://example.invalid/subscript",
+        "https://example.invalid/index",
+        "https://example.invalid/delete",
+        "https://example.invalid/augmented",
+        "https://example.invalid/annotated",
+        "https://example.invalid/bare-annotated",
+    ]
+    source = (
+        "import requests\n"
+        "requests.get('https://example.invalid/assign').value = 1\n"
+        "requests.get('https://example.invalid/subscript')[requests.get('https://example.invalid/index')] = 1\n"
+        "del requests.get('https://example.invalid/delete').value\n"
+        "requests.get('https://example.invalid/augmented').value += 1\n"
+        "requests.get('https://example.invalid/annotated').value: int = 1\n"
+        "requests.get('https://example.invalid/bare-annotated').value: int\n"
+    )
+    _, downloads = _python_dynamic_inventory("target_expressions.py", source)
+    assert [download["url"] for download in downloads] == urls
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    with pytest.raises(ParityError, match="missing offline input asset for https://example.invalid/assign"):
+        _source_inventory(**arguments)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, urls)
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{url}" for url in urls}
+
+
+def test_http_unproven_factory_stream_preserves_both_url_positions(tmp_path):
+    first_url = "https://example.invalid/first.onnx"
+    second_url = "https://example.invalid/second.onnx"
+    source = f"def make(): pass\nmake().stream(U, '{second_url}')\n"
+    _, downloads = _python_dynamic_inventory("unproven_factory.py", source)
     assert [(download["url"], download["expression"]) for download in downloads] == [
-        ("https://example.invalid/factory-stream.onnx", "'https://example.invalid/factory-stream.onnx'"),
+        (second_url, repr(second_url)), (None, "U"),
     ]
     arguments = _python_source_inventory_arguments(tmp_path, source)
-    with pytest.raises(ParityError, match="missing offline input asset for https://example.invalid/factory-stream.onnx"):
+    with pytest.raises(ParityError, match=f"missing offline input asset for {second_url}"):
         _source_inventory(**arguments)
+    arguments["resolved_urls"] = {"fetch.py:U": first_url}
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, [first_url, second_url])
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{first_url}", f"release:fetch.py:{second_url}"}
+
+
+def test_http_factory_method_only_semantics_require_proven_httpx():
+    source = "import httpx\nhttpx.Client().stream(U, 'https://example.invalid/second.onnx')\n"
+    _, downloads = _python_dynamic_inventory("proven_httpx_stream.py", source)
+    assert [(download["url"], download["expression"]) for download in downloads] == [
+        ("https://example.invalid/second.onnx", "'https://example.invalid/second.onnx'"),
+    ]
+    optional = "def make(): pass\nmake().stream(U, timeout)\n"
+    _, downloads = _python_dynamic_inventory("unproven_factory_optional.py", optional)
+    assert [(download["url"], download["expression"]) for download in downloads] == [(None, "U")]
 
 
 def test_http_custom_url_first_factory_does_not_gain_method_semantics():
@@ -15051,6 +15281,59 @@ def test_http_loop_iterables_transfer_element_markers():
     ]
 
 
+def test_http_comprehension_iterables_require_client_assets_not_mapping_calls(tmp_path):
+    url = "https://example.invalid/comprehension.onnx"
+    source = f"import httpx\nvalues = [c.get('{url}') for c in [httpx.Client()]]\n"
+    _, downloads = _python_dynamic_inventory("comprehension_client.py", source)
+    assert [(download["url"], download["expression"]) for download in downloads] == [(url, repr(url))]
+    (tmp_path / "client").mkdir()
+    arguments = _python_source_inventory_arguments(tmp_path / "client", source)
+    with pytest.raises(ParityError, match=f"missing offline input asset for {url}"):
+        _source_inventory(**arguments)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path / "client", [url])
+    records = _source_inventory(**arguments)
+    assert any(record["category"] == "release" and record["origin"] == f"release:fetch.py:{url}" for record in records)
+
+    mapping_url = "https://example.invalid/mapping.onnx"
+    mapping = f"values = [client.get('{mapping_url}') for client in [{{}}]]\n"
+    _, downloads = _python_dynamic_inventory("comprehension_mapping.py", mapping)
+    assert downloads == []
+    (tmp_path / "mapping").mkdir()
+    arguments = _python_source_inventory_arguments(tmp_path / "mapping", mapping)
+    records = _source_inventory(**arguments)
+    assert not any(record["category"] == "release" and record["origin"] == f"release:fetch.py:{mapping_url}" for record in records)
+
+
+def test_http_sequence_unpacking_nested_rest_and_zero_iteration(tmp_path):
+    source = (
+        "import httpx, requests\n"
+        "c, other = [httpx.Client(), {}]\n"
+        "c.get(PAYLOAD_URL)\n"
+        "client, (mapping, *clients) = [httpx.Client(), [{}, requests.Session()]]\n"
+        "client.get(ROOT_URL)\n"
+        "mapping.get(MAPPING_URL)\n"
+        "clients[0].get(REST_URL)\n"
+        "client = httpx.Client()\n"
+        "values = [client.get(EMPTY_URL) for client in []]\n"
+        "client.get(AFTER_URL)\n"
+    )
+    _, downloads = _python_dynamic_inventory("sequence_unpacking.py", source)
+    assert [(download["url"], download["expression"]) for download in downloads] == [
+        (None, "PAYLOAD_URL"), (None, "ROOT_URL"), (None, "REST_URL"), (None, "EMPTY_URL"), (None, "AFTER_URL"),
+    ]
+
+    exact = "import httpx\nc, other = [httpx.Client(), {}]\nc.get(PAYLOAD_URL)\n"
+    (tmp_path / "ordinary").mkdir()
+    arguments = _python_source_inventory_arguments(tmp_path / "ordinary", exact)
+    with pytest.raises(ParityError, match="unresolved Python download URL for fetch.py:PAYLOAD_URL"):
+        _source_inventory(**arguments)
+    url = "https://example.invalid/unpacked.onnx"
+    arguments["resolved_urls"] = {"fetch.py:PAYLOAD_URL": url}
+    arguments["offline_assets"] = _python_offline_assets(tmp_path / "ordinary", [url])
+    records = _source_inventory(**arguments)
+    assert any(record["category"] == "release" and record["origin"] == f"release:fetch.py:{url}" for record in records)
+
+
 def test_http_builtin_non_http_classification_respects_shadowing():
     shadowed = (
         "import httpx\n"
@@ -15091,6 +15374,207 @@ def test_http_nested_mappings_and_possible_clients(tmp_path):
     }
     arguments = _python_source_inventory_arguments(tmp_path, "sessions = {'x': {}}\nvalue = sessions['x'].get('payload')\n")
     _source_inventory(**arguments)
+
+
+def test_http_mapping_alternatives_are_complete_and_hash_seed_stable(tmp_path):
+    first = "https://example.invalid/first.onnx"
+    second = "https://example.invalid/second.onnx"
+    source = (
+        "import requests\n"
+        f"first = {{'url': {first!r}}}\n"
+        f"second = {{'url': {second!r}}}\n"
+        "options = first if flag else second\n"
+        "requests.get(**{**options})\n"
+    )
+    expected = [[first, repr(first)], [second, repr(second)]]
+    _, downloads = _python_dynamic_inventory("mapping_alternatives.py", source)
+    assert [[download["url"], download["expression"]] for download in downloads] == expected
+
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    with pytest.raises(ParityError, match=f"missing offline input asset for {first}"):
+        _source_inventory(**arguments)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, [first])
+    with pytest.raises(ParityError, match=f"missing offline input asset for {second}"):
+        _source_inventory(**arguments)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, [first, second])
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{first}", f"release:fetch.py:{second}"}
+
+    probe = (
+        "import json\n"
+        "from scripts.validate_rocm_parity import _python_dynamic_inventory\n"
+        f"source = {source!r}\n"
+        "_, downloads = _python_dynamic_inventory('mapping_alternatives.py', source)\n"
+        "print(json.dumps([[download['url'], download['expression']] for download in downloads]))\n"
+    )
+    outputs = []
+    for seed in ("0", "1"):
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", probe],
+            cwd=Path(__file__).resolve().parents[2],
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": seed},
+            check=True, capture_output=True, text=True,
+        )
+        outputs.append(json.loads(result.stdout))
+    assert outputs == [expected, expected]
+
+
+def test_http_open_expansions_preserve_unknown_urls_and_receivers(tmp_path):
+    literal = "https://example.invalid/literal.onnx"
+    resolved = "https://example.invalid/resolved.onnx"
+    mapping = "https://example.invalid/mapping.onnx"
+    sequence = "https://example.invalid/sequence.onnx"
+    source = (
+        "import httpx\n"
+        "import requests\n"
+        f"options = {{'url': {literal!r}, **extra}}\n"
+        "requests.get(**options)\n"
+        "sessions = {'x': {}, **clients}\n"
+        "sessions['x'].get(MAPPING_URL)\n"
+        "c = [httpx.Client(), *extra_clients]\n"
+        "c[0].get(SEQUENCE_URL)\n"
+        f"explicit = {{**extra, 'url': {literal!r}}}\n"
+        "requests.get(**explicit)\n"
+    )
+    _, downloads = _python_dynamic_inventory("open_expansions.py", source)
+    assert [(download["url"], download["expression"]) for download in downloads] == [
+        (literal, repr(literal)),
+        (None, "**options"),
+        (None, "MAPPING_URL"),
+        (None, "SEQUENCE_URL"),
+        (literal, repr(literal)),
+    ]
+
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    with pytest.raises(ParityError, match=f"missing offline input asset for {literal}"):
+        _source_inventory(**arguments)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, [literal])
+    with pytest.raises(ParityError, match=r"unresolved Python download URL for fetch.py:\*\*options"):
+        _source_inventory(**arguments)
+    arguments["resolved_urls"] = {
+        "fetch.py:**options": resolved,
+        "fetch.py:MAPPING_URL": mapping,
+        "fetch.py:SEQUENCE_URL": sequence,
+    }
+    with pytest.raises(ParityError, match=f"missing offline input asset for {resolved}"):
+        _source_inventory(**arguments)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, [literal, resolved, mapping, sequence])
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{url}" for url in (literal, resolved, mapping, sequence)}
+
+
+def test_http_named_expressions_and_boolops_require_offline_assets(tmp_path):
+    walrus = "https://example.invalid/walrus.onnx"
+    boolean = "https://example.invalid/boolean.onnx"
+    direct = "https://example.invalid/direct-boolean.onnx"
+    zero_iteration = "https://example.invalid/zero-iteration.onnx"
+    short_circuit = "https://example.invalid/short-circuit.onnx"
+    conditional = "https://example.invalid/conditional.onnx"
+    source = (
+        "import httpx\n"
+        "if (c := httpx.Client()):\n"
+        f"    c.get({walrus!r})\n"
+        "c = existing or httpx.Client()\n"
+        f"c.get({boolean!r})\n"
+        f"(existing or httpx.Client()).get({direct!r})\n"
+        "c = None\n"
+        "values = [(c := httpx.Client()) for item in [0]]\n"
+        f"c.get({zero_iteration!r})\n"
+        "c = httpx.Client()\n"
+        "flag and (c := {})\n"
+        f"c.get({short_circuit!r})\n"
+        "(c := {}) if flag else None\n"
+        f"c.get({conditional!r})\n"
+        "if (client := {}):\n"
+        "    client.get(MAPPING_URL)\n"
+    )
+    _, downloads = _python_dynamic_inventory("named_and_boolean.py", source)
+    assert [download["url"] for download in downloads] == [walrus, boolean, direct, zero_iteration, short_circuit, conditional]
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    with pytest.raises(ParityError, match=f"missing offline input asset for {walrus}"):
+        _source_inventory(**arguments)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, [walrus, boolean, direct, zero_iteration, short_circuit, conditional])
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{url}" for url in (walrus, boolean, direct, zero_iteration, short_circuit, conditional)}
+
+
+def test_http_supported_star_imports_preserve_exports_and_existing_clients(tmp_path):
+    urls = [
+        "https://example.invalid/star-get.onnx",
+        "https://example.invalid/existing-client.onnx",
+        "https://example.invalid/star-client.onnx",
+    ]
+    source = (
+        "import httpx as hx\n"
+        "from requests import *\n"
+        f"get({urls[0]!r})\n"
+        "c = hx.Client()\n"
+        f"c.get({urls[1]!r})\n"
+        "from httpx import *\n"
+        "client = Client()\n"
+        f"client.get({urls[2]!r})\n"
+    )
+    _, downloads = _python_dynamic_inventory("star_imports.py", source)
+    assert [download["url"] for download in downloads] == urls
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    with pytest.raises(ParityError, match=f"missing offline input asset for {urls[0]}"):
+        _source_inventory(**arguments)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, urls)
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{url}" for url in urls}
+
+
+def test_http_syntactic_shortcuts_respect_known_non_http_receivers(tmp_path):
+    source = (
+        "requests = {}\n"
+        "session = requests.Session()\n"
+        "session.get('https://example.invalid/shadowed-constructor.onnx')\n"
+        "mapping = {}\n"
+        "mapping.urlopen('https://example.invalid/mapping-urlopen.onnx')\n"
+        "mapping.urlretrieve('https://example.invalid/mapping-urlretrieve.onnx')\n"
+        "urlopen = {}\n"
+        "urlopen('https://example.invalid/shadowed-urlopen.onnx')\n"
+    )
+    _, downloads = _python_dynamic_inventory("non_http_shortcuts.py", source)
+    assert downloads == []
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    records = _source_inventory(**arguments)
+    assert not any(
+        record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+        for record in records
+    )
+
+
+def test_http_aliased_call_result_does_not_retain_callable_marker(tmp_path):
+    first = "https://example.invalid/first.onnx"
+    response = "https://example.invalid/response-attribute.onnx"
+    source = (
+        "import requests\n"
+        "fetch = requests.get\n"
+        f"response = fetch({first!r})\n"
+        f"response.get({response!r})\n"
+    )
+    _, downloads = _python_dynamic_inventory("aliased_response.py", source)
+    assert [(download["url"], download["expression"]) for download in downloads] == [(first, repr(first))]
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, [first])
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{first}"}
 
 
 def test_http_aliases_reanalyze_module_and_converge_competing_writers():
