@@ -2401,7 +2401,11 @@ ordering conflicts with a filesystem mutation fails closed; this covers deferred
 open/exec/stat operations as well as unfinished mutations. Before spawning a
 traced method, the runner seals symlink targets and inode identities plus
 non-link directory paths for its working tree, executable/argument paths,
-target chains, and recursive tool/runtime search locations. Replay across confined mount
+target chains, and recursive tool/runtime search locations. Relative search
+entries anchor at the execution cwd, and symlinked directory targets are scanned
+with device/inode cycle protection without traversing virtual filesystems or
+unrelated root/home trees. Pathname metadata operations follow or preserve the
+final symlink according to their syscall flags. Replay across confined mount
 layouts uses that sealed state rather than the replay host's links. Replay never
 infers historical targets from final filesystem links; unknown live links fail
 closed. Components resolve in kernel order, following an
@@ -2515,10 +2519,11 @@ local config ID and ordered diff IDs equal that layout. `--pull=false` alone is
 not local-base or registry-confinement proof. The same proof covers external
 images named by `COPY --from` and `RUN --mount from=`. Dockerfile instructions
 are parsed case-insensitively as logical lines with token-preserving
-continuations and quote-aware heredoc boundaries. Stage aliases and targets are
+continuations and quote/arithmetic-aware heredoc boundaries. Delimiters support
+escapes, punctuation, and mixed quoting. Stage aliases and targets are
 case-insensitive. External-image expansion follows quoted and empty ARG defaults,
-the `-`, `:-`, `+`, and `:+` operators, stage-local declarations, and inherited
-stage arguments. Every effective buildx builder, including the implicit
+the `-`, `:-`, `+`, and `:+` operators, nested defaults, stage-local declarations,
+and inherited stage arguments. Every effective buildx builder, including the implicit
 default, must return its name and the local `docker` driver from a pre-build
 inspection. Validation binds that identity and output, and also matches an
 explicit `--builder` argument when supplied. Build records preserve `--target`;
@@ -2569,8 +2574,9 @@ groups, requested mounts, and requested devices for ordinary and
 driver/confinement runs. A default numeric host UID/GID identity carries its
 supplementary GPU/device groups explicitly. Captured `docker info` and buildx
 inspection executions use the authenticated physical Docker CLI `argv[0]` and
-digest, the launch/build parent execution, and the exact environment, including
-`DOCKER_CONTEXT`. Captured `docker info` stdout must match the recorded daemon
+digest, the launch/build parent execution, the exact cwd, and the exact
+environment, including relative `DOCKER_CONFIG` and `BUILDX_CONFIG` values.
+Captured `docker info` stdout must match the recorded daemon
 identity before remapping claims are trusted, and the runtime and detached
 inspection contain identical complete namespace snapshots.
 Directory mounts are recomputed with `_tree_identity` and applied with Docker
@@ -2642,12 +2648,14 @@ module aliases such as `rq.Session()` and `hx.Client()`, and synchronous or
 asynchronous context-manager assignments retain the client marker. Assigned
 function and bound-method aliases propagate the same marker through live
 lexical scopes. Functions and lambdas are analyzed after late bindings, with
-re-analysis when enclosing-binding versions change. Parameters and local
-assignments shadow outer clients; `global`/`nonlocal` writes update their proper
-enclosing bindings. Comprehension targets stay comprehension-local, loop-else
-bodies retain lexical parents, and methods and class-body lambdas skip every
-class namespace. `httpx.AsyncClient` is recognized in direct, aliased,
-constructor-bound, and async context forms.
+re-analysis of the module and active function when enclosing-binding versions
+change. Parameters, imports, and local assignments shadow outer clients;
+`global`/`nonlocal` writes update their proper enclosing bindings. Competing
+writers use finite conservative reaching-value unions rather than oscillating.
+Comprehension targets stay comprehension-local, loop-else bodies retain lexical
+parents, and methods and class-body lambdas skip every class namespace.
+`httpx.AsyncClient` is recognized in direct, aliased, constructor-bound, and
+async context forms.
 Reaching-definition analysis invalidates imports, deletions, repeated-loop
 bindings, and comprehension assignment expressions, and merges loop-else paths
 conservatively; comprehension-local targets do not leak. Ambiguous revisions

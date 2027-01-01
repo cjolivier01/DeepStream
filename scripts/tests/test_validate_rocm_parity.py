@@ -4996,6 +4996,45 @@ def test_unfinished_path_mutations_replay_or_fail_closed(tmp_path):
     assert result["outputs"] == [str(outside / "payload")]
 
 
+def test_unfinished_chdir_resumes_and_pending_metadata_fails_closed(tmp_path):
+    method = tmp_path / "method"
+    other = tmp_path / "other"
+    method.mkdir()
+    other.mkdir()
+    trace = tmp_path / "chdir.strace"
+    trace.write_text(
+        f'123 chdir("{other}" <unfinished ...>\n'
+        '123 <... chdir resumed>) = 0\n'
+        '123 openat(AT_FDCWD, "payload", O_RDONLY) = 3\n'
+    )
+    result = read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
+    assert result["inputs"] == [str(other / "payload")]
+    trace.write_text(
+        f'123 symlink("{other}", "{method / "alias"}") = 0\n'
+        f'123 truncate("{method / "alias" / "payload"}", 0 <unfinished ...>\n'
+        f'124 unlink("{method / "alias"}") = 0\n'
+    )
+    with pytest.raises(ValueError, match="interleaved unfinished filesystem mutation"):
+        read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
+
+
+def test_metadata_and_stat_follow_their_syscall_flags(tmp_path):
+    method = tmp_path / "method"
+    method.mkdir()
+    alias = method / "alias"
+    target = tmp_path / "outside"
+    trace = tmp_path / "metadata-flags.strace"
+    trace.write_text(
+        f'123 chmod("{alias}", 0644) = 0\n'
+        f'123 lchown("{alias}", 0, 0) = 0\n'
+        f'123 stat("{alias}", {{st_mode=S_IFREG|0644}}) = 0\n'
+        f'123 newfstatat(AT_FDCWD, "{alias}", {{st_mode=S_IFLNK|0777}}, AT_SYMLINK_NOFOLLOW) = 0\n'
+    )
+    result = read_activity_trace(trace, method, initial_symlinks={str(alias): str(target)}, initial_symlink_inodes={str(alias): [1, 2]})
+    assert result["mutations"] == [str(target), str(alias)]
+    assert result["metadata_inputs"] == [str(alias), str(target)]
+
+
 def test_exec_unshares_clone_files_descriptor_table(tmp_path):
     method = tmp_path / "method"
     method.mkdir()
@@ -5011,6 +5050,27 @@ def test_exec_unshares_clone_files_descriptor_table(tmp_path):
     )
     result = read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
     assert result["outputs"] == [str(outside / "payload")]
+
+
+def test_relative_and_linked_search_paths_are_sealed(tmp_path):
+    cwd = tmp_path / "search" / "cwd"
+    target = tmp_path / "outside" / "target"
+    other = tmp_path / "outside" / "other"
+    cwd.mkdir(parents=True)
+    target.mkdir(parents=True)
+    other.mkdir()
+    (other / "payload").write_text("payload\n")
+    (cwd.parent / "lib").symlink_to(target, target_is_directory=True)
+    (target / "nested-link").symlink_to(other, target_is_directory=True)
+    execution = execute(
+        ["/usr/bin/python3", "-c", "from pathlib import Path; print(Path('../lib/nested-link/payload').read_text())"],
+        cwd=cwd, evidence_root=tmp_path, execution_id="relative-search-paths",
+        acceptance_run_id="acceptance", parent_execution_id="driver",
+        environment={"PATH": "/usr/bin:/bin", "LD_LIBRARY_PATH": "../lib"}, activity_trace=True,
+    )
+    assert execution["exit_code"] == 0
+    result = _read_execution_activity(execution, cwd)
+    assert str(other / "payload") in result["inputs"]
 
 
 def test_openssl_python_activity_has_sealed_runtime_links(tmp_path):
@@ -10417,6 +10477,18 @@ def test_amd_oci_runner_revalidates_complete_runtime_evidence(tmp_path):
     forged_context["runtime_executions"]["info"] = wrong_context
     with pytest.raises(ParityError, match="Docker info environment mismatch"):
         _authenticated_docker_info(forged_context, "acceptance")
+    other_cwd = tmp_path / "other-cwd"
+    other_cwd.mkdir()
+    wrong_cwd = execute(
+        ["/usr/bin/docker", "info", "--format", "{{json .}}"],
+        cwd=other_cwd, evidence_root=tmp_path, execution_id="other-docker-cwd",
+        acceptance_run_id="acceptance", parent_execution_id=result["parent_execution_id"],
+        environment=launch_invocation["environment"], source_commit=COMMIT, source_tree_digest=DIGEST,
+    )
+    forged_cwd = copy.deepcopy(result)
+    forged_cwd["runtime_executions"]["info"] = wrong_cwd
+    with pytest.raises(ParityError, match="Docker info cwd mismatch"):
+        _authenticated_docker_info(forged_cwd, "acceptance")
     forged_info = copy.deepcopy(result)
     forged_info["runtime_identity"]["docker_info"]["SecurityOptions"] = ["name=userns", *forged_info["runtime_identity"]["docker_info"].get("SecurityOptions", [])]
     with pytest.raises(ParityError, match="Docker info identity/output mismatch"):
@@ -10607,6 +10679,17 @@ def test_buildx_and_classic_builder_commands_enforce_offline_identity(tmp_path):
     substituted_builder["runtime_executions"]["builder_inspect"] = wrong_inspection
     with pytest.raises(ParityError, match="buildx builder inspection executable identity mismatch"):
         _check_container_build_command(execution, substituted_builder)
+    other_cwd = tmp_path / "builder-cwd"
+    other_cwd.mkdir()
+    wrong_cwd = execute(
+        [str(docker_shim), "buildx", "inspect", "default"], cwd=other_cwd, evidence_root=tmp_path,
+        execution_id="other-builder-cwd", acceptance_run_id="acceptance", parent_execution_id="driver",
+        environment=execution["invocation"]["environment"], source_commit=COMMIT, source_tree_digest=DIGEST,
+    )
+    substituted_cwd = copy.deepcopy(build)
+    substituted_cwd["runtime_executions"]["builder_inspect"] = wrong_cwd
+    with pytest.raises(ParityError, match="buildx builder inspection cwd mismatch"):
+        _check_container_build_command(execution, substituted_cwd)
     with pytest.raises(ParityError, match="buildx builder argument mismatch"):
         _check_container_build_command(execution, {**build, "builder": "remote"})
     with pytest.raises(ParityError, match="buildx target argument mismatch"):
@@ -10732,6 +10815,15 @@ def test_docker_syntax_preserves_token_and_stage_identity():
     assert docker_stages(empty)[0]["image"] == "scratch"
     assert docker_stages(empty, {"BASE": ""})[0]["image"] == "scratch"
     assert docker_stages("ARG BASE=busybox\nFROM ${BASE:+scratch}\n")[0]["image"] == "scratch"
+    escaped = "FROM debian:12 AS first\nRUN <<" + "\\" + "EOF\nFROM scratch AS mam\nEOF\nFROM debian:12 AS final\nCOPY --from=mam /etc/hostname /hostname\n"
+    assert docker_external_image_references(escaped) == ["debian:12", "mam"]
+    punctuated = "FROM scratch\nRUN <<EOF.END\nFROM ignored\nEOF.END\nCOPY --from=busybox /a /b\n"
+    assert docker_external_image_references(punctuated) == ["busybox"]
+    arithmetic = "FROM debian:12\nRUN echo $((1<<2))\nRUN echo $[1<<2]\nCOPY --from=busybox /a /b\n"
+    assert docker_external_image_references(arithmetic) == ["debian:12", "busybox"]
+    nested = "ARG OTHER=debian:12\nARG BASE=\nFROM ${BASE:-$OTHER}\n"
+    assert docker_stages(nested, require_resolved=True)[0]["image"] == "debian:12"
+    assert docker_stages(nested.replace("$OTHER", "${OTHER}"), require_resolved=True)[0]["image"] == "debian:12"
 
 
 def test_classic_selective_copy_payload_does_not_require_dockerfile(tmp_path):
@@ -13041,6 +13133,49 @@ def test_http_aliases_follow_declared_bindings_and_control_flow():
         "https://example.invalid/while-else.bin",
     }
     assert len(downloads) == 9
+
+
+def test_http_aliases_reanalyze_module_and_converge_competing_writers():
+    source = (
+        "import httpx\n"
+        "c = None\n"
+        "def setup():\n"
+        "    global c\n"
+        "    c = httpx.Client()\n"
+        "setup()\n"
+        "c.get('https://example.invalid/module-setup.bin')\n"
+        "def outer():\n"
+        "    c = None\n"
+        "    def setup_inner():\n"
+        "        nonlocal c\n"
+        "        c = httpx.Client()\n"
+        "    setup_inner()\n"
+        "    c.get('https://example.invalid/active-nonlocal.bin')\n"
+        "def outer_import():\n"
+        "    import httpx as c\n"
+        "    def fetch():\n"
+        "        nonlocal c\n"
+        "        c.get('https://example.invalid/import-nonlocal.bin')\n"
+        "def outer_from_import():\n"
+        "    from httpx import get as c\n"
+        "    def fetch():\n"
+        "        nonlocal c\n"
+        "        c('https://example.invalid/from-import-nonlocal.bin')\n"
+        "def cleanup():\n"
+        "    global c\n"
+        "    c = None\n"
+        "def fetch():\n"
+        "    c.get('https://example.invalid/competing-writers.bin')\n"
+    )
+    _, downloads = _python_dynamic_inventory("module_reanalysis.py", source)
+    assert {download["url"] for download in downloads} == {
+        "https://example.invalid/module-setup.bin",
+        "https://example.invalid/active-nonlocal.bin",
+        "https://example.invalid/import-nonlocal.bin",
+        "https://example.invalid/from-import-nonlocal.bin",
+        "https://example.invalid/competing-writers.bin",
+    }
+    assert len(downloads) == 5
 
 
 def test_abbreviated_http_session_and_client_constructors_are_tracked():

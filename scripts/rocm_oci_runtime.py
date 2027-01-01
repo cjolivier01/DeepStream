@@ -328,7 +328,39 @@ def _docker_heredocs(declaration: str) -> list[tuple[str, bool]]:
     markers = []
     quote = None
     escaped = False
+    arithmetic_parentheses = 0
+    arithmetic_brackets = 0
     index = 0
+
+    def delimiter_word(cursor: int) -> tuple[str, int]:
+        characters = []
+        delimiter_quote = None
+        while cursor < len(declaration):
+            character = declaration[cursor]
+            if delimiter_quote is not None:
+                if character == delimiter_quote:
+                    delimiter_quote = None
+                else:
+                    characters.append(character)
+            elif character in {"'", '"'}:
+                delimiter_quote = character
+            elif character == "\\":
+                cursor += 1
+                if cursor >= len(declaration):
+                    raise ValueError("unterminated Docker heredoc delimiter")
+                characters.append(declaration[cursor])
+            elif character.isspace() or character in ";|&()<>":
+                break
+            else:
+                characters.append(character)
+            cursor += 1
+        if delimiter_quote is not None:
+            raise ValueError("unterminated Docker heredoc delimiter")
+        delimiter = "".join(characters)
+        if "$" in delimiter:
+            raise ValueError("dynamic Docker heredoc delimiters are unsupported")
+        return delimiter, cursor
+
     while index < len(declaration):
         character = declaration[index]
         if escaped:
@@ -348,6 +380,32 @@ def _docker_heredocs(declaration: str) -> list[tuple[str, bool]]:
             quote = character
             index += 1
             continue
+        if arithmetic_parentheses:
+            if declaration.startswith("$((", index):
+                arithmetic_parentheses += 2
+                index += 3
+                continue
+            if character == "(":
+                arithmetic_parentheses += 1
+            elif character == ")":
+                arithmetic_parentheses -= 1
+            index += 1
+            continue
+        if arithmetic_brackets:
+            if character == "[":
+                arithmetic_brackets += 1
+            elif character == "]":
+                arithmetic_brackets -= 1
+            index += 1
+            continue
+        if declaration.startswith("$((", index):
+            arithmetic_parentheses = 2
+            index += 3
+            continue
+        if declaration.startswith("$[", index):
+            arithmetic_brackets = 1
+            index += 2
+            continue
         if not declaration.startswith("<<", index):
             index += 1
             continue
@@ -356,20 +414,7 @@ def _docker_heredocs(declaration: str) -> list[tuple[str, bool]]:
         cursor += int(strip_tabs)
         while cursor < len(declaration) and declaration[cursor].isspace():
             cursor += 1
-        if cursor < len(declaration) and declaration[cursor] in {"'", '"'}:
-            delimiter_quote = declaration[cursor]
-            end = declaration.find(delimiter_quote, cursor + 1)
-            if end < 0:
-                raise ValueError("unterminated Docker heredoc delimiter")
-            delimiter = declaration[cursor + 1:end]
-            cursor = end + 1
-        else:
-            match = re.match(r"[A-Za-z0-9_]+", declaration[cursor:])
-            if match is None:
-                index += 2
-                continue
-            delimiter = match.group(0)
-            cursor += len(delimiter)
+        delimiter, cursor = delimiter_word(cursor)
         if delimiter:
             markers.append((delimiter, strip_tabs))
         index = cursor
@@ -451,7 +496,7 @@ def _docker_argument(declaration: str, current: dict[str, str | None], inherited
     return name, value
 
 
-def _docker_expand(value: str, arguments: Mapping[str, str | None], require_resolved: bool, label: str) -> str:
+def _docker_expand(value: str, arguments: Mapping[str, str | None], require_resolved: bool, label: str, depth: int = 0) -> str:
     def replacement(match: re.Match[str]) -> str:
         name = match.group(1) or match.group(4)
         operator, word = match.group(2), match.group(3)
@@ -470,7 +515,9 @@ def _docker_expand(value: str, arguments: Mapping[str, str | None], require_reso
 
     expanded = re.sub(r"\$\{([A-Za-z_]\w*)(?:(:-|:\+|-|\+)([^}]*))?\}|\$([A-Za-z_]\w*)", replacement, value)
     if require_resolved and re.search(r"\$\{?[A-Za-z_]", expanded):
-        raise ValueError(f"unresolved {label} expansion for {value}")
+        if depth >= 32:
+            raise ValueError(f"cyclic {label} expansion for {value}")
+        return _docker_expand(expanded, arguments, require_resolved, label, depth + 1)
     return expanded
 
 

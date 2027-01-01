@@ -1518,6 +1518,7 @@ def _authenticated_docker_info(runtime: dict[str, Any], acceptance_run_id: str) 
     _fail(invocation["executable_path"] == launch_invocation["executable_path"] and invocation["executable_digest"] == launch_invocation["executable_digest"], "Docker info executable identity mismatch")
     _fail(invocation["argv"] and invocation["argv"][0] == launch_invocation["argv"][0], "Docker info argv executable mismatch")
     _fail(invocation["environment"] == launch_invocation["environment"], "Docker info environment mismatch")
+    _fail(invocation["cwd"] == launch_invocation["cwd"], "Docker info cwd mismatch")
     _fail(invocation["argv"][1:] == ["info", "--format", "{{json .}}"], "Docker info invocation mismatch")
     observed = json.loads(Path(evidence["terminal"]["stdout_path"]).read_text())
     _fail(isinstance(observed, dict) and observed == identity.get("docker_info"), "Docker info identity/output mismatch")
@@ -4843,6 +4844,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             self.parent = parent
             self.module = self if parent is None else parent.module
             self.values = {}
+            self.deferred_values = {}
             self.version = 0
             self.local_names = set()
             self.global_names = set()
@@ -4853,6 +4855,30 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             while scope is not None:
                 yield scope
                 scope = scope.parent
+
+    class ReachingValues:
+        def __init__(self, values):
+            self.values = frozenset(values)
+
+        def __eq__(self, other):
+            return isinstance(other, ReachingValues) and self.values == other.values
+
+        def __hash__(self):
+            return hash(self.values)
+
+        def __repr__(self):
+            return f"ReachingValues({sorted(self.values, key=repr)!r})"
+
+    def reaching_values(*values):
+        possibilities = set()
+        for value in values:
+            if isinstance(value, ReachingValues):
+                possibilities.update(value.values)
+            else:
+                possibilities.add(value)
+        if len(possibilities) == 1:
+            return next(iter(possibilities))
+        return ReachingValues(possibilities)
 
     def scope_bindings(body):
         bindings = set()
@@ -4873,6 +4899,15 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             def visit_NamedExpr(self, node):
                 bindings.add(node.target.id)
                 self.visit(node.value)
+
+            def visit_Import(self, node):
+                for alias in node.names:
+                    bindings.add(alias.asname or alias.name.split(".", 1)[0])
+
+            def visit_ImportFrom(self, node):
+                for alias in node.names:
+                    if alias.name != "*":
+                        bindings.add(alias.asname or alias.name)
 
             def visit_FunctionDef(self, node):
                 bindings.add(node.name)
@@ -4941,14 +4976,16 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             while scope.kind == "comprehension":
                 scope = scope.parent
         if name in scope.global_names:
-            return scope.module
+            return scope.module, True
         if name in scope.nonlocal_names:
-            return nonlocal_scope(scope, name)
-        return scope
+            return nonlocal_scope(scope, name), True
+        return scope, False
 
     class ScopeState:
-        def __init__(self, scope, parent=None):
+        def __init__(self, scope, parent=None, record_deferred=False):
             self.scope = scope
+            self.owner = scope if parent is None else parent.owner
+            self.record_deferred = record_deferred if parent is None else parent.record_deferred
             self.values = {
                 scope: {name: None for name in scope.local_names} if scope.kind == "function" else {},
             }
@@ -4961,19 +4998,31 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         def fork(self):
             scope = object.__new__(ScopeState)
             scope.scope = self.scope
+            scope.owner = self.owner
+            scope.record_deferred = self.record_deferred
             scope.values = {parent: dict(values) for parent, values in self.values.items()}
             return scope
+
+        def read_value(self, scope, name, values, default):
+            present = name in values or scope.kind == "function" and name in scope.local_names
+            if not present and name not in scope.deferred_values:
+                return default
+            value = values.get(name) if present else None
+            if name in scope.deferred_values:
+                return reaching_values(value, scope.deferred_values[name]) if present else scope.deferred_values[name]
+            return value
 
         def get(self, name, default=None):
             scope = self.scope
             while scope is not None:
                 if name in scope.global_names:
-                    return self.values.get(scope.module, {}).get(name, default)
+                    return self.read_value(scope.module, name, self.values.get(scope.module, {}), default)
                 if name in scope.nonlocal_names:
-                    return self.values.get(nonlocal_scope(scope, name), {}).get(name, default)
+                    parent = nonlocal_scope(scope, name)
+                    return self.read_value(parent, name, self.values.get(parent, {}), default)
                 values = self.values.get(scope, {})
-                if name in values or scope.kind == "function" and name in scope.local_names:
-                    return values.get(name, default)
+                if name in values or name in scope.deferred_values or scope.kind == "function" and name in scope.local_names:
+                    return self.read_value(scope, name, values, default)
                 scope = scope.parent
             return default
 
@@ -4995,10 +5044,15 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return iter(self.values[self.scope])
 
         def set(self, name, value, named_expression=False):
-            scope = assignment_scope(self.scope, name, named_expression)
+            scope, declared = assignment_scope(self.scope, name, named_expression)
             if scope not in self.values:
                 self.values[scope] = dict(scope.values)
             self.values[scope][name] = value
+            if self.record_deferred and declared and scope != self.owner:
+                if name in scope.deferred_values:
+                    scope.deferred_values[name] = reaching_values(scope.deferred_values[name], value)
+                else:
+                    scope.deferred_values[name] = value
 
         def adopt_shared(self, other):
             for scope, values in other.values.items():
@@ -5007,8 +5061,11 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
 
         def commit(self):
             for scope, values in self.values.items():
-                if scope.values != values:
-                    scope.values = dict(values)
+                merged = dict(scope.values)
+                for name, value in values.items():
+                    merged[name] = reaching_values(merged[name], value) if name in merged else value
+                if scope.values != merged:
+                    scope.values = merged
                     scope.version += 1
 
     def copy_scope(constants):
@@ -5020,7 +5077,10 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             values = constants.values[parent]
             for key in keys:
                 candidates = [scope.values.get(parent, {}).get(key) for scope in scopes]
-                values[key] = candidates[0] if all(value == candidates[0] for value in candidates[1:]) else None
+                values[key] = reaching_values(*candidates)
+
+    def dependency_versions(scope):
+        return {parent: parent.version for parent in (scope, *scope.ancestors())}
 
     def defer_function(node, parent):
         if node in deferred:
@@ -5030,13 +5090,19 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         deferred[node] = {"scope": scope, "versions": {}}
         pending[node] = None
 
+    def reaching_http_marker(value):
+        if isinstance(value, ReachingValues):
+            markers = [candidate for candidate in value.values if isinstance(candidate, tuple) and len(candidate) == 3 and candidate[0] == "http-alias"]
+            return min(markers, key=repr) if markers else None
+        if isinstance(value, tuple) and len(value) == 3 and value[0] == "http-alias":
+            return value
+        return None
+
     def http_marker(node: python_ast.AST, constants: ScopeState) -> tuple[str, str] | None:
         if not isinstance(node, python_ast.Name):
             return None
-        value = constants.get(node.id)
-        if isinstance(value, tuple) and len(value) == 3 and value[0] == "http-alias":
-            return value[1], value[2]
-        return None
+        marker = reaching_http_marker(constants.get(node.id))
+        return (marker[1], marker[2]) if marker is not None else None
 
     def http_call(node: python_ast.Call, constants: ScopeState) -> tuple[bool, str]:
         name = python_ast.unparse(node.func)
@@ -5065,12 +5131,12 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if name in {"requests.Session", "requests.sessions.Session", "httpx.Client", "httpx.AsyncClient", "urllib.request.Session"}:
             return "http-alias", name, ""
         if isinstance(node.func, python_ast.Name):
-            marker = constants.get(node.func.id)
-            if isinstance(marker, tuple) and len(marker) == 3 and marker[0] == "http-alias":
+            marker = reaching_http_marker(constants.get(node.func.id))
+            if marker is not None:
                 return marker
         elif isinstance(node.func, python_ast.Attribute) and isinstance(node.func.value, python_ast.Name):
-            marker = constants.get(node.func.value.id)
-            if isinstance(marker, tuple) and len(marker) == 3 and marker[0] == "http-alias":
+            marker = reaching_http_marker(constants.get(node.func.value.id))
+            if marker is not None:
                 module, attribute = marker[1], marker[2]
                 canonical = f"{module}.{attribute + '.' if attribute else ''}{node.func.attr}"
                 if canonical in {"requests.Session", "requests.sessions.Session", "httpx.Client", "httpx.AsyncClient", "urllib.request.Session"}:
@@ -5079,9 +5145,9 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
 
     def http_attribute(node: python_ast.AST, constants: ScopeState) -> tuple[str, str] | None:
         if isinstance(node, python_ast.Name):
-            value = constants.get(node.id)
-            if isinstance(value, tuple) and len(value) == 3 and value[0] == "http-alias":
-                return value[1], value[2]
+            marker = reaching_http_marker(constants.get(node.id))
+            if marker is not None:
+                return marker[1], marker[2]
         elif isinstance(node, python_ast.Call):
             constructor = http_constructor(node, constants)
             if constructor is not None:
@@ -5098,8 +5164,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if constructor is not None:
             return constructor
         if isinstance(node, python_ast.Name):
-            marker = constants.get(node.id)
-            if isinstance(marker, tuple) and len(marker) == 3 and marker[0] == "http-alias":
+            marker = reaching_http_marker(constants.get(node.id))
+            if marker is not None:
                 return marker
         elif isinstance(node, python_ast.Attribute) and node.attr in {"get", "post", "put", "patch", "delete", "head", "options", "request", "download", "urlretrieve", "urlopen"}:
             marker = http_attribute(node.value, constants)
@@ -5346,25 +5412,27 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
     module_state = ScopeState(module)
     process(tree.body, module_state)
     module_state.commit()
+    deferred[tree] = {"scope": module, "versions": dependency_versions(module)}
     analyses = 0
     while pending:
         node = next(iter(pending))
         pending.pop(node)
         task = deferred[node]
         scope = task["scope"]
-        constants = ScopeState(scope)
-        if isinstance(node, (python_ast.FunctionDef, python_ast.AsyncFunctionDef)):
+        task["versions"] = dependency_versions(scope)
+        constants = ScopeState(scope, record_deferred=True)
+        if isinstance(node, (python_ast.Module, python_ast.FunctionDef, python_ast.AsyncFunctionDef)):
             process(node.body, constants)
         else:
             visit_expression(node.body, constants)
         constants.commit()
-        task["versions"] = {parent: parent.version for parent in scope.ancestors()}
         analyses += 1
         _fail(analyses <= max(1024, (len(deferred) + 1) ** 2), f"deferred Python scope analysis did not converge for {path}")
         for candidate_node, candidate in deferred.items():
-            if candidate is task or candidate_node in pending:
+            if candidate_node in pending:
                 continue
-            if any(candidate["versions"].get(parent, -1) != parent.version for parent in candidate["scope"].ancestors()):
+            candidate_scope = candidate["scope"]
+            if any(candidate["versions"].get(parent, -1) != parent.version for parent in (candidate_scope, *candidate_scope.ancestors())):
                 pending[candidate_node] = None
     loads = sorted(load_results.values(), key=lambda item: item[0])
     downloads = sorted(download_results.values(), key=lambda item: item["offset"])
@@ -6654,6 +6722,7 @@ def _check_container_build_command(build_execution: dict[str, Any], build: dict[
         _fail(builder_invocation["executable_path"] == identity["docker_cli_path"] and builder_invocation["executable_digest"] == identity["docker_cli_digest"], f"buildx builder inspection executable identity mismatch for {label}")
         _fail(builder_invocation["argv"] and builder_invocation["argv"][0] == invocation["argv"][0], f"buildx builder inspection argv executable mismatch for {label}")
         _fail(builder_invocation["environment"] == invocation["environment"], f"buildx builder inspection environment mismatch for {label}")
+        _fail(builder_invocation["cwd"] == invocation["cwd"], f"buildx builder inspection cwd mismatch for {label}")
         _fail(builder_invocation["argv"][1:] == ["buildx", "inspect", *expected_builder], f"buildx builder inspection argv mismatch for {label}")
         _fail(builder_evidence["terminal"]["ended_monotonic_ns"] <= build_execution["invocation"]["started_monotonic_ns"], f"buildx builder proof is not pre-build for {label}")
         builder_output = Path(builder_evidence["terminal"]["stdout_path"]).read_text()

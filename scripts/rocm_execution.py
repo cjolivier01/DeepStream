@@ -166,16 +166,38 @@ def _activity_symlink_snapshot(cwd: Path, additional_paths: Iterable[Path] = (),
             current = capture_chain(replacement, active | {str(path)})
         return current
 
+    scanned_directories: set[tuple[int, int]] = set()
+    allowed_home_roots = {cwd.resolve(strict=False)}
+
     def scan(directory: Path) -> None:
         try:
+            directory = directory.resolve(strict=True)
+            details = directory.stat()
+            identity = details.st_dev, details.st_ino
+            if identity in scanned_directories:
+                return
+            scanned_directories.add(identity)
             entries = os.scandir(directory)
-        except (FileNotFoundError, PermissionError):
+        except (OSError, RuntimeError):
             return
         with entries:
             for entry in entries:
                 path = Path(entry.path)
                 if entry.is_symlink():
-                    capture(path)
+                    target = capture(path)
+                    if target is not None:
+                        replacement = Path(target)
+                        if not replacement.is_absolute():
+                            replacement = path.parent / replacement
+                        try:
+                            resolved = replacement.resolve(strict=False)
+                        except (OSError, RuntimeError):
+                            continue
+                        if resolved == Path("/") or any(resolved.is_relative_to(root) for root in ("/proc", "/sys", "/dev")):
+                            continue
+                        if resolved.is_relative_to("/home") and not any(resolved.is_relative_to(root) for root in allowed_home_roots):
+                            continue
+                        scan(resolved)
                 elif entry.is_dir(follow_symlinks=False):
                     non_symlinks.add(str(path))
                     scan(path)
@@ -194,6 +216,10 @@ def _activity_symlink_snapshot(cwd: Path, additional_paths: Iterable[Path] = (),
     for value in dict.fromkeys([*system_directories, *search_paths]):
         directory = Path(value)
         capture_chain(directory)
+        try:
+            allowed_home_roots.add(directory.resolve(strict=False))
+        except (OSError, RuntimeError):
+            pass
         scan(directory)
     index = 0
     while index < len(target_chains):
@@ -283,9 +309,13 @@ def execute(
                 for directory in environment.get("PATH", os.defpath).split(os.pathsep)
             )
         snapshot_paths.extend(Path(argument) for argument in arguments[1:] if Path(argument).is_absolute() and os.path.lexists(argument))
-        search_paths = [Path(environment[name]) for name in ("ROCM_PATH", "CUDA_PATH", "DEPS_ROOT") if environment.get(name) and Path(environment[name]).is_absolute()]
+        def rooted_search_path(value: str) -> Path:
+            candidate = Path(value)
+            return candidate if candidate.is_absolute() else cwd / candidate
+
+        search_paths = [rooted_search_path(environment[name]) for name in ("ROCM_PATH", "CUDA_PATH", "DEPS_ROOT") if environment.get(name)]
         for name in ("PATH", "LD_LIBRARY_PATH", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "PKG_CONFIG_PATH"):
-            search_paths.extend(Path(value) for value in environment.get(name, "").split(os.pathsep) if value and Path(value).is_absolute())
+            search_paths.extend(rooted_search_path(value) for value in environment.get(name, "").split(os.pathsep) if value)
         symlinks, symlink_inodes, non_symlinks = _activity_symlink_snapshot(cwd, snapshot_paths, search_paths)
         trace = {
             "schema": "deepstream-rocm-activity-trace-v1",
@@ -560,9 +590,9 @@ def read_activity_trace(
                 candidate = working_directories[pid]["cwd"] / candidate
         return resolve_filesystem_path(candidate, preserve_final)
 
-    def mutate(pid: str, value: str, dirfd: str = "AT_FDCWD") -> str:
+    def mutate(pid: str, value: str, dirfd: str = "AT_FDCWD", follow_final: bool = False) -> str:
         nonlocal ordinal
-        filename = resolve(pid, value, dirfd, preserve_final=True)
+        filename = resolve(pid, value, dirfd, preserve_final=not follow_final)
         if filename not in mutations:
             mutations[filename] = ordinal
             ordinal += 1
@@ -672,11 +702,11 @@ def read_activity_trace(
         "link", "linkat", "symlink", "symlinkat", "unlink", "unlinkat", "rmdir",
         "mkdir", "mkdirat", "mknod", "mknodat", "fchmod", "fchown", "ftruncate",
         "futimens", "chmod", "chown", "lchown", "truncate", "fchmodat", "fchownat",
-        "utimensat", "utimes", "setxattr", "lsetxattr", "removexattr", "lremovexattr",
-        "stat", "lstat", "newfstatat", "fstatat64", "statx", *process_syscalls,
+        "utimensat", "utimes", "utime", "setxattr", "lsetxattr", "removexattr", "lremovexattr",
+        "stat", "lstat", "newfstatat", "fstatat64", "statx", "fchmodat2", *process_syscalls,
     }
-    path_mutations = {"chdir", "fchdir", "rename", "renameat", "renameat2", "link", "linkat", "symlink", "symlinkat", "unlink", "unlinkat", "rmdir", "mkdir", "mkdirat", "mknod", "mknodat"}
-    path_resolution = {"open", "openat", "openat2", "creat", "execve", "execveat", "stat", "lstat", "newfstatat", "fstatat64", "statx", "chdir", "fchdir"}
+    path_mutations = {"chdir", "fchdir", "rename", "renameat", "renameat2", "link", "linkat", "symlink", "symlinkat", "unlink", "unlinkat", "rmdir", "mkdir", "mkdirat", "mknod", "mknodat", "utime", "fchmodat2"}
+    path_resolution = {"open", "openat", "openat2", "creat", "execve", "execveat", "stat", "lstat", "newfstatat", "fstatat64", "statx", "chdir", "fchdir", "truncate", "chmod", "chown", "lchown", "fchmodat", "fchmodat2", "fchownat", "utimensat", "utimes", "utime", "setxattr", "lsetxattr", "removexattr", "lremovexattr"}
     for line in Path(path).read_text().splitlines():
         pid_prefix = re.match(r"^\[pid\s+(\d+)\]\s+(.+)$", line)
         if pid_prefix is not None:
@@ -687,7 +717,11 @@ def read_activity_trace(
             if resumed_key is None or (resumed_key.group(1), resumed_key.group(2)) not in blocked:
                 raise ValueError("interleaved unfinished filesystem mutation has ambiguous path state")
         operation = re.match(r"^\d+\s+(?:<\.\.\.\s+)?([A-Za-z0-9_]+)", line)
-        if operation is not None and operation.group(1) in path_mutations and any(key[1] in path_resolution for key in pending):
+        pending_resolution = {key for key in pending if key[1] in path_resolution}
+        resumed_operation = re.match(r"^(\d+)\s+<\.\.\.\s+([A-Za-z0-9_]+)\s+resumed>", line)
+        if resumed_operation is not None:
+            pending_resolution.discard((resumed_operation.group(1), resumed_operation.group(2)))
+        if operation is not None and operation.group(1) in path_mutations and pending_resolution:
             raise ValueError("interleaved unfinished filesystem mutation has ambiguous path state")
         unfinished = re.match(r"^(\d+)\s+([A-Za-z0-9_]+)\((.*)\s+<unfinished \.\.\.>$", line)
         if unfinished is not None:
@@ -777,9 +811,11 @@ def read_activity_trace(
         if syscall in {"fchmod", "fchown", "ftruncate", "futimens"}:
             mutate_descriptor(pid, arguments.split(",", 1)[0].strip())
             continue
-        if syscall in {"chmod", "chown", "lchown", "truncate", "fchmodat", "fchownat", "utimensat", "utimes", "unlink", "unlinkat", "rmdir", "mkdir", "mkdirat", "mknod", "mknodat", "setxattr", "lsetxattr", "removexattr", "lremovexattr"} and strings:
-            dirfd = arguments.split(",", 1)[0].strip() if syscall in {"fchmodat", "fchownat", "utimensat", "unlinkat", "mkdirat", "mknodat"} else "AT_FDCWD"
-            filename = mutate(pid, _trace_string(strings[0]), dirfd)
+        if syscall in {"chmod", "chown", "lchown", "truncate", "fchmodat", "fchmodat2", "fchownat", "utimensat", "utimes", "utime", "unlink", "unlinkat", "rmdir", "mkdir", "mkdirat", "mknod", "mknodat", "setxattr", "lsetxattr", "removexattr", "lremovexattr"} and strings:
+            dirfd = arguments.split(",", 1)[0].strip() if syscall in {"fchmodat", "fchmodat2", "fchownat", "utimensat", "unlinkat", "mkdirat", "mknodat"} else "AT_FDCWD"
+            flags = arguments[arguments.rfind('"') + 1:]
+            follow_final = syscall in {"chmod", "chown", "truncate", "utime", "utimes", "setxattr", "removexattr"} or (syscall in {"fchmodat", "fchmodat2", "fchownat", "utimensat"} and "AT_SYMLINK_NOFOLLOW" not in flags)
+            filename = mutate(pid, _trace_string(strings[0]), dirfd, follow_final=follow_final)
             if syscall in {"unlink", "unlinkat", "rmdir"}:
                 path_state[filename] = None
                 path_identities[filename] = None
@@ -793,7 +829,8 @@ def read_activity_trace(
             continue
         if syscall in {"stat", "lstat", "newfstatat", "fstatat64", "statx"} and strings:
             dirfd = arguments.split(",", 1)[0].strip() if syscall in {"newfstatat", "fstatat64", "statx"} else "AT_FDCWD"
-            filename = resolve(pid, _trace_string(strings[0]), dirfd)
+            flags = arguments[arguments.rfind('"') + 1:]
+            filename = resolve(pid, _trace_string(strings[0]), dirfd, preserve_final=syscall == "lstat" or "AT_SYMLINK_NOFOLLOW" in flags)
             if filename not in reads and filename not in directories and not Path(filename).is_dir():
                 metadata_inputs[filename] = ordinal
                 ordinal += 1
@@ -842,8 +879,8 @@ def read_activity_trace(
             continue
         path_index = 0
         dirfd = arguments.split(",", 1)[0].strip() if syscall in {"openat", "openat2"} else "AT_FDCWD"
-        filename = resolve(pid, _trace_string(strings[path_index]), dirfd)
         flags = "O_WRONLY|O_CREAT|O_TRUNC" if syscall == "creat" else arguments[arguments.rfind('"') + 1:]
+        filename = resolve(pid, _trace_string(strings[path_index]), dirfd, preserve_final="O_NOFOLLOW" in flags)
         directory_descriptor = "O_DIRECTORY" in flags or filename in directories
         descriptor_tables[pid][returned_descriptor(result)] = {
             "path": filename, "cloexec": "O_CLOEXEC" in flags, "directory": directory_descriptor,
