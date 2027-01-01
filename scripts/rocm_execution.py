@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -111,6 +112,98 @@ def _terminate_observed_process(process: subprocess.Popen) -> None:
         process.wait()
 
 
+def _activity_symlink_snapshot(cwd: Path, additional_paths: Iterable[Path] = ()) -> tuple[dict[str, str], dict[str, list[int]], list[str]]:
+    symlinks: dict[str, str] = {}
+    symlink_inodes: dict[str, list[int]] = {}
+    non_symlinks: set[str] = set()
+    target_chains: list[tuple[Path, str]] = []
+
+    def capture(path: Path) -> str | None:
+        try:
+            metadata = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISLNK(metadata.st_mode):
+            return None
+        target = os.readlink(path)
+        confirmed = path.lstat()
+        identity = [metadata.st_dev, metadata.st_ino]
+        if not stat.S_ISLNK(confirmed.st_mode) or identity != [confirmed.st_dev, confirmed.st_ino]:
+            raise ValueError(f"symlink changed during activity snapshot: {path}")
+        key = str(path)
+        if key in symlinks and (symlinks[key] != target or symlink_inodes[key] != identity):
+            raise ValueError(f"symlink changed during activity snapshot: {path}")
+        if key not in symlinks:
+            target_chains.append((path, target))
+        symlinks[key] = target
+        symlink_inodes[key] = identity
+        return target
+
+    def capture_chain(candidate: Path, active: frozenset[str] = frozenset()) -> Path:
+        current = Path(candidate.anchor)
+        for part in candidate.parts[1:]:
+            if part == "..":
+                current = current.parent
+                continue
+            path = current / part
+            if str(path) in active:
+                return path
+            target = capture(path)
+            if target is None:
+                if path.is_dir():
+                    non_symlinks.add(str(path))
+                current = path
+                continue
+            replacement = Path(target)
+            if not replacement.is_absolute():
+                replacement = path.parent / replacement
+            current = capture_chain(replacement, active | {str(path)})
+        return current
+
+    def scan(directory: Path) -> None:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                target = capture(path)
+                if target is None and entry.is_dir(follow_symlinks=False):
+                    non_symlinks.add(str(path))
+                    scan(path)
+
+    capture_chain(cwd)
+    scan(cwd)
+    for candidate in additional_paths:
+        capture_chain(candidate)
+    system_directories = (
+        "/bin", "/sbin", "/lib", "/lib64", "/usr/bin", "/usr/sbin", "/usr/lib",
+        "/usr/lib64", "/usr/local/bin", "/usr/local/sbin", "/usr/local/lib", "/etc", "/etc/alternatives",
+        "/usr/share/locale", "/usr/share/zoneinfo",
+        *(str(path) for root in (Path("/lib"), Path("/usr/lib")) for path in root.glob("*-linux-gnu*") if path.is_dir()),
+        *(str(path) for root in (Path("/usr/lib"), Path("/usr/local/lib")) for path in root.glob("python3*") if path.is_dir()),
+    )
+    for value in system_directories:
+        directory = Path(value)
+        capture_chain(directory)
+        try:
+            entries = os.scandir(directory)
+        except FileNotFoundError:
+            continue
+        with entries:
+            for entry in entries:
+                path = Path(entry.path)
+                target = capture(path)
+                if target is None and entry.is_dir(follow_symlinks=False):
+                    non_symlinks.add(str(path))
+    index = 0
+    while index < len(target_chains):
+        path, target = target_chains[index]
+        index += 1
+        replacement = Path(target)
+        if not replacement.is_absolute():
+            replacement = path.parent / replacement
+        capture_chain(replacement)
+    return symlinks, symlink_inodes, sorted(non_symlinks)
+
+
 def execute(
     argv: Iterable[str],
     *,
@@ -178,12 +271,26 @@ def execute(
             str(tracer), "-f", "-qq", "-s", "4096", "-e", "trace=%file,process",
             "-o", str(trace_path), "--", *arguments,
         ]
+        snapshot_paths = [executable_path, tracer]
+        if "/" in arguments[0]:
+            invoked = Path(arguments[0])
+            snapshot_paths.append(invoked if invoked.is_absolute() else cwd / invoked)
+        else:
+            snapshot_paths.extend(
+                Path(directory or ".") / arguments[0] if Path(directory or ".").is_absolute() else cwd / (directory or ".") / arguments[0]
+                for directory in environment.get("PATH", os.defpath).split(os.pathsep)
+            )
+        snapshot_paths.extend(Path(argument) for argument in arguments[1:] if Path(argument).is_absolute() and os.path.lexists(argument))
+        symlinks, symlink_inodes, non_symlinks = _activity_symlink_snapshot(cwd, snapshot_paths)
         trace = {
             "schema": "deepstream-rocm-activity-trace-v1",
             "tool_path": str(tracer),
             "tool_digest": file_digest(tracer),
             "path": str(trace_path),
             "argv": trace_arguments,
+            "symlinks": symlinks,
+            "symlink_inodes": symlink_inodes,
+            "non_symlinks": non_symlinks,
         }
         launch_arguments = trace_arguments
         launch_executable = tracer
@@ -323,7 +430,14 @@ def _trace_string(value: str) -> str:
     return decoded
 
 
-def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | None = None) -> dict[str, list[str]]:
+def read_activity_trace(
+    path: Path,
+    cwd: Path,
+    preexisting_paths: set[str] | None = None,
+    initial_symlinks: dict[str, str] | None = None,
+    initial_symlink_inodes: dict[str, Any] | None = None,
+    initial_non_symlinks: Iterable[str] | None = None,
+) -> dict[str, list[str]]:
     initial_cwd = Path(cwd).resolve(strict=True)
     working_directories: dict[str, dict[str, Path | None]] = {}
     descriptor_tables: dict[str, dict[int, dict[str, Any]]] = {}
@@ -336,7 +450,18 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
     first_write: set[str] = set()
     directories: set[str] = set()
     executions: dict[str, int] = {}
-    path_state: dict[str, str | None] = {}
+    sealed_symlinks = initial_symlinks is not None or initial_symlink_inodes is not None or initial_non_symlinks is not None
+    non_symlinks = set(initial_non_symlinks or ())
+    path_state: dict[str, str | None] = {filename: None for filename in non_symlinks}
+    path_state.update(initial_symlinks or {})
+    path_identities: dict[str, Any] = {}
+    for filename, value in (initial_symlink_inodes or {}).items():
+        if isinstance(value, dict):
+            value = (value["device"], value["inode"])
+        device, inode = value
+        path_identities[filename] = (int(device), int(inode))
+    if any(not Path(filename).is_absolute() for filename in [*path_state, *path_identities, *non_symlinks]):
+        raise ValueError("initial activity symlink paths must be absolute")
     untracked = object()
     ordinal = 0
 
@@ -351,33 +476,57 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
         except OSError:
             return None
 
-    def resolve_filesystem_path(candidate: Path, preserve_final: bool, active: set[str] | None = None) -> str:
-        normalized = Path(os.path.normpath(str(candidate)))
-        current = Path(normalized.anchor)
-        parts = normalized.parts[1:]
-        active = set() if active is None else active
+    def current_symlink_identity(path: Path | str) -> tuple[int, int] | None:
+        try:
+            metadata = os.lstat(path)
+        except OSError:
+            return None
+        if not stat.S_ISLNK(metadata.st_mode):
+            return None
+        return metadata.st_dev, metadata.st_ino
 
-        def visit(path: Path) -> Path:
-            target = path_state.get(str(path), untracked)
-            if target is untracked:
-                target = current_symlink_target(path)
+    def symlink_target(path: Path, final_path: Path | None = None) -> str | None:
+        target = path_state.get(str(path), untracked)
+        if target is not untracked:
+            return target
+        if sealed_symlinks:
+            for candidate in (path, final_path):
+                if candidate is None or str(candidate) in path_state:
+                    continue
+                try:
+                    metadata = candidate.lstat()
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(metadata.st_mode):
+                    raise ValueError(f"unsealed symlink state in activity trace: {candidate}")
+            return None
+        return current_symlink_target(final_path if final_path is not None else path)
+
+    def resolve_filesystem_path(candidate: Path, preserve_final: bool, active: set[str] | None = None) -> str:
+        current = Path(candidate.anchor)
+        parts = candidate.parts[1:]
+        active = set() if active is None else active
+        for index, part in enumerate(parts):
+            if part == "..":
+                current = current.parent
+                continue
+            if preserve_final and index == len(parts) - 1:
+                return str(current / part)
+            path = current / part
+            target = symlink_target(path)
             if target is None:
-                return path
+                current = path
+                continue
+            if str(path) in active:
+                raise ValueError(f"cyclic symlink state in activity trace: {path}")
             replacement = Path(target)
             if not replacement.is_absolute():
                 replacement = path.parent / replacement
-            replacement = Path(os.path.normpath(str(replacement)))
-            if str(replacement) in active:
-                raise ValueError(f"cyclic symlink state in activity trace: {path}")
-            active.add(str(replacement))
-            resolved = resolve_filesystem_path(replacement, False, active)
-            active.remove(str(replacement))
-            return Path(resolved)
-
-        for index, part in enumerate(parts):
-            if preserve_final and index == len(parts) - 1:
-                return str(current / part)
-            current = visit(current / part)
+            active.add(str(path))
+            try:
+                current = Path(resolve_filesystem_path(replacement, False, active))
+            finally:
+                active.remove(str(path))
         return str(current)
 
     def resolve(pid: str, value: str, dirfd: str = "AT_FDCWD", preserve_final: bool = False) -> str:
@@ -385,16 +534,19 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
         if not candidate.is_absolute():
             if dirfd != "AT_FDCWD":
                 descriptor_path = None
+                descriptor = None
                 descriptor_match = re.fullmatch(r"(\d+)(?:<([^>]+)>)?", dirfd)
                 if descriptor_match and descriptor_match.group(2):
-                    descriptor_path = descriptor_match.group(2)
+                    descriptor = descriptor_tables[pid].get(int(descriptor_match.group(1)))
+                    descriptor_path = None if descriptor is not None and descriptor["path"] is None else descriptor_match.group(2)
                 elif descriptor_match:
                     descriptor = descriptor_tables[pid].get(int(descriptor_match.group(1)))
                     descriptor_path = descriptor["path"] if descriptor is not None else None
                 if descriptor_path is None:
                     raise ValueError(f"unresolved dirfd path in activity trace: {dirfd} {value}")
                 base = Path(descriptor_path)
-                if str(base) not in directories and not base.is_dir():
+                directory_descriptor = descriptor is not None and descriptor.get("directory", False)
+                if not directory_descriptor and str(base) not in directories and not base.is_dir():
                     base = base.parent
                 candidate = base / candidate
             else:
@@ -426,31 +578,58 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
         def contained(root: str, value: str) -> bool:
             return value == root or value.startswith(root + "/")
 
-        def subtree(root: str) -> dict[str, str | None]:
-            return {key: value for key, value in path_state.items() if contained(root, key)}
+        def subtree(mapping: dict[str, Any], root: str) -> dict[str, Any]:
+            return {key: value for key, value in mapping.items() if contained(root, key)}
 
-        source_entries = subtree(source)
-        destination_entries = subtree(destination)
-        source_target = source_entries.get(source, untracked)
-        destination_target = destination_entries.get(destination, untracked)
-        if source_target is untracked:
-            source_target = current_symlink_target(destination)
-        if exchange and destination_target is untracked:
-            destination_target = current_symlink_target(source)
-        for key in [*source_entries, *destination_entries]:
-            path_state.pop(key, None)
+        source_entries = subtree(path_state, source)
+        destination_entries = subtree(path_state, destination)
+        source_identity_entries = subtree(path_identities, source)
+        destination_identity_entries = subtree(path_identities, destination)
+        source_target = symlink_target(Path(source), Path(destination))
+        source_identity = path_identities.get(source, untracked)
+        destination_identity = path_identities.get(destination, untracked)
+        if not sealed_symlinks:
+            if source_identity is untracked:
+                source_identity = current_symlink_identity(source)
+                if source_identity is None:
+                    source_identity = current_symlink_identity(destination)
+            if destination_identity is untracked:
+                if exchange:
+                    destination_identity = current_symlink_identity(source)
+                elif current_symlink_identity(source) is not None:
+                    destination_identity = current_symlink_identity(destination)
+        if source_identity is not untracked and source_identity is not None and source_identity == destination_identity:
+            return
+        destination_target = path_state.get(destination, untracked)
+        if sealed_symlinks and source_target is not None and destination_target not in {untracked, None} and (
+            source_identity is untracked or source_identity is None or destination_identity is untracked or destination_identity is None
+        ):
+            raise ValueError(f"cannot establish symlink inode identities for rename: {source} {destination}")
+        if source_identity is untracked:
+            source_identity = None
+        if destination_identity is untracked:
+            destination_identity = None
+        if exchange:
+            destination_target = symlink_target(Path(destination), Path(source))
+        for mapping in (path_state, path_identities):
+            for key in list(mapping):
+                if contained(source, key) or contained(destination, key):
+                    mapping.pop(key)
 
-        def restore(root: str, previous: str, entries: dict[str, str | None], target: str | None) -> None:
+        def restore(mapping: dict[str, Any], root: str, previous: str, entries: dict[str, Any], target: Any) -> None:
             for key, value in entries.items():
                 if key != previous:
-                    path_state[root + key[len(previous):]] = value
-            path_state[root] = target
+                    mapping[root + key[len(previous):]] = value
+            mapping[root] = target
 
-        restore(destination, source, source_entries, source_target)
+        restore(path_state, destination, source, source_entries, source_target)
+        restore(path_identities, destination, source, source_identity_entries, source_identity)
         if exchange:
-            restore(source, destination, destination_entries, destination_target)
+            restore(path_state, source, destination, destination_entries, destination_target)
+            restore(path_identities, source, destination, destination_identity_entries, destination_identity)
         else:
             path_state[source] = None
+            path_identities[source] = None
 
         def rebase(value: str) -> str | None:
             if contained(source, value):
@@ -462,8 +641,12 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
         for context in {id(context): context for context in working_directories.values()}.values():
             if context["cwd"] is not None:
                 context["cwd"] = Path(rebased) if (rebased := rebase(str(context["cwd"]))) is not None else None
+        rebased_entries = set()
         for table in {id(table): table for table in descriptor_tables.values()}.values():
             for entry in table.values():
+                if id(entry) in rebased_entries:
+                    continue
+                rebased_entries.add(id(entry))
                 if entry["path"] is not None:
                     entry["path"] = rebase(entry["path"])
         for values in (directories, owned_temporary):
@@ -478,11 +661,25 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
         return int(match.group(1))
 
     process_syscalls = {"fork", "vfork", "clone", "clone3"}
-    pending_syscalls = {"execve", "execveat", "open", "openat", "openat2", "creat", "chdir", "fchdir", "close", "dup", "dup2", "dup3", "fcntl", *process_syscalls}
+    pending_syscalls = {
+        "execve", "execveat", "open", "openat", "openat2", "creat", "chdir", "fchdir",
+        "close", "dup", "dup2", "dup3", "fcntl", "rename", "renameat", "renameat2",
+        "link", "linkat", "symlink", "symlinkat", "unlink", "unlinkat", "rmdir",
+        "mkdir", "mkdirat", "mknod", "mknodat", "fchmod", "fchown", "ftruncate",
+        "futimens", "chmod", "chown", "lchown", "truncate", "fchmodat", "fchownat",
+        "utimensat", "utimes", "setxattr", "lsetxattr", "removexattr", "lremovexattr",
+        "stat", "lstat", "newfstatat", "fstatat64", "statx", *process_syscalls,
+    }
+    path_mutations = {"chdir", "fchdir", "rename", "renameat", "renameat2", "link", "linkat", "symlink", "symlinkat", "unlink", "unlinkat", "rmdir", "mkdir", "mkdirat", "mknod", "mknodat"}
     for line in Path(path).read_text().splitlines():
         pid_prefix = re.match(r"^\[pid\s+(\d+)\]\s+(.+)$", line)
         if pid_prefix is not None:
             line = f"{pid_prefix.group(1)} {pid_prefix.group(2)}"
+        blocked = {key for key in pending if key[1] in path_mutations}
+        if blocked:
+            resumed_key = re.match(r"^(\d+)\s+<\.\.\.\s+([A-Za-z0-9_]+)\s+resumed>", line)
+            if resumed_key is None or (resumed_key.group(1), resumed_key.group(2)) not in blocked:
+                raise ValueError("interleaved unfinished filesystem mutation has ambiguous path state")
         unfinished = re.match(r"^(\d+)\s+([A-Za-z0-9_]+)\((.*)\s+<unfinished \.\.\.>$", line)
         if unfinished is not None:
             pid, syscall, arguments = unfinished.groups()
@@ -521,6 +718,7 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
         if syscall in {"execve", "execveat"} and strings:
             dirfd = arguments.split(",", 1)[0].strip() if syscall == "execveat" else "AT_FDCWD"
             executable = resolve(pid, _trace_string(strings[0]), dirfd)
+            descriptor_tables[pid] = dict(descriptor_tables[pid])
             for number, entry in list(descriptor_tables[pid].items()):
                 if entry["cloexec"]:
                     del descriptor_tables[pid][number]
@@ -551,15 +749,21 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
                 if syscall.startswith("rename"):
                     update_location_state(source, destination, "RENAME_EXCHANGE" in flags)
                 else:
-                    target = None if "AT_SYMLINK_FOLLOW" in flags else path_state.get(source, untracked)
-                    if target is untracked:
-                        target = current_symlink_target(source)
+                    follow = "AT_SYMLINK_FOLLOW" in flags
+                    target = None if follow else symlink_target(Path(source))
+                    identity = None if follow else path_identities.get(source, untracked)
+                    if identity is untracked:
+                        identity = None if sealed_symlinks else current_symlink_identity(source)
+                    if sealed_symlinks and target is not None and identity is None:
+                        raise ValueError(f"missing sealed symlink inode identity for link: {source}")
                     path_state[destination] = target
+                    path_identities[destination] = identity
             continue
         if syscall in {"symlink", "symlinkat"} and strings:
             dirfd = arguments.split(",")[1].strip() if syscall == "symlinkat" else "AT_FDCWD"
             link_path = mutate(pid, _trace_string(strings[-1]), dirfd)
             path_state[link_path] = _trace_string(strings[0])
+            path_identities[link_path] = object()
             continue
         if syscall in {"fchmod", "fchown", "ftruncate", "futimens"}:
             mutate_descriptor(pid, arguments.split(",", 1)[0].strip())
@@ -569,9 +773,14 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
             filename = mutate(pid, _trace_string(strings[0]), dirfd)
             if syscall in {"unlink", "unlinkat", "rmdir"}:
                 path_state[filename] = None
+                path_identities[filename] = None
+            if syscall == "rmdir":
+                directories.discard(filename)
+            if syscall in {"mkdir", "mkdirat", "mknod", "mknodat"}:
+                path_state[filename] = None
+                path_identities[filename] = None
             if syscall in {"mkdir", "mkdirat"}:
                 directories.add(filename)
-                path_state[filename] = None
             continue
         if syscall in {"stat", "lstat", "newfstatat", "fstatat64", "statx"} and strings:
             dirfd = arguments.split(",", 1)[0].strip() if syscall in {"newfstatat", "fstatat64", "statx"} else "AT_FDCWD"
@@ -592,6 +801,7 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
             descriptor_tables[pid][result_number] = {
                 "path": entry["path"],
                 "cloexec": syscall == "dup3" and len(fields) > 2 and "O_CLOEXEC" in fields[2],
+                "directory": entry.get("directory", False),
             }
             continue
         if syscall == "fcntl":
@@ -607,7 +817,9 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
             if entry is None:
                 raise ValueError(f"unresolved descriptor fcntl for PID {pid}: {arguments}")
             if command in {"F_DUPFD", "F_DUPFD_CLOEXEC"}:
-                descriptor_tables[pid][returned_descriptor(result)] = {"path": entry["path"], "cloexec": command == "F_DUPFD_CLOEXEC"}
+                descriptor_tables[pid][returned_descriptor(result)] = {
+                    "path": entry["path"], "cloexec": command == "F_DUPFD_CLOEXEC", "directory": entry.get("directory", False),
+                }
             elif command == "F_SETFD":
                 descriptor_tables[pid][number] = {**entry, "cloexec": "FD_CLOEXEC" in arguments}
             continue
@@ -623,7 +835,10 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
         dirfd = arguments.split(",", 1)[0].strip() if syscall in {"openat", "openat2"} else "AT_FDCWD"
         filename = resolve(pid, _trace_string(strings[path_index]), dirfd)
         flags = "O_WRONLY|O_CREAT|O_TRUNC" if syscall == "creat" else arguments[arguments.rfind('"') + 1:]
-        descriptor_tables[pid][returned_descriptor(result)] = {"path": filename, "cloexec": "O_CLOEXEC" in flags}
+        directory_descriptor = "O_DIRECTORY" in flags or filename in directories
+        descriptor_tables[pid][returned_descriptor(result)] = {
+            "path": filename, "cloexec": "O_CLOEXEC" in flags, "directory": directory_descriptor,
+        }
         if "O_DIRECTORY" in flags:
             directories.add(filename)
         writing = any(flag in flags for flag in ("O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC"))

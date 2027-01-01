@@ -98,6 +98,7 @@ def main():
         "execution_id": spec["execution_id"],
         "run_id": spec["run_id"],
         "acceptance_run_id": spec["acceptance_run_id"],
+        "process_id": os.getpid(),
         "time_namespace": time_namespace,
         "started_monotonic_ns": started,
         "ended_monotonic_ns": ended,

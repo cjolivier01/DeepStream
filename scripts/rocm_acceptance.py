@@ -124,8 +124,8 @@ def _validate_compilation_method(method: dict[str, Any], environment: dict[str, 
         _validate_auxiliary_operation(method)
 
 
-def _activity_inputs(trace_path: Path, cwd: Path, argv: list[str], preexisting_paths: set[str] | None = None) -> tuple[dict[str, list[str]], set[str], set[str]]:
-    closure = read_activity_trace(trace_path, cwd, preexisting_paths)
+def _activity_inputs(trace_path: Path, cwd: Path, argv: list[str], preexisting_paths: set[str] | None = None, initial_symlinks: dict[str, str] | None = None, initial_symlink_inodes: dict[str, list[int]] | None = None, initial_non_symlinks: list[str] | None = None) -> tuple[dict[str, list[str]], set[str], set[str]]:
+    closure = read_activity_trace(trace_path, cwd, preexisting_paths, initial_symlinks, initial_symlink_inodes, initial_non_symlinks)
     trusted_roots = ("/bin", "/sbin", "/lib", "/lib64", "/usr", "/etc", "/proc", "/sys", "/dev")
     inputs = {
         value for value in closure["inputs"]
@@ -233,7 +233,8 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
         )
         invocation = evidence["invocation"]
         preexisting_paths = {str(root / entry["path"]) for entry in before}
-        closure, activity_inputs, activity_metadata_inputs = _activity_inputs(Path(invocation["activity_trace"]["path"]), Path(invocation["cwd"]), invocation["argv"], preexisting_paths)
+        activity = invocation["activity_trace"]
+        closure, activity_inputs, activity_metadata_inputs = _activity_inputs(Path(activity["path"]), Path(invocation["cwd"]), invocation["argv"], preexisting_paths, activity["symlinks"], activity["symlink_inodes"], activity["non_symlinks"])
         for value in [*closure["outputs"], *closure["mutations"]]:
             candidate = Path(value)
             if dependency_file is not None and candidate.resolve(strict=False) == dependency_file.resolve(strict=False):

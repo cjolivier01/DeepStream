@@ -324,34 +324,103 @@ def _image_reference_annotations(inspection: dict[str, Any]) -> list[str]:
     return inspection["image_reference_annotations"]
 
 
+def docker_logical_instructions(text: str) -> list[tuple[int, str, str]]:
+    instructions = []
+    pending = None
+    heredocs = []
+    escape = "\\"
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        line_offset = offset
+        offset += len(line)
+        content = line.rstrip("\r\n")
+        if heredocs:
+            delimiter, strip_tabs = heredocs[0]
+            candidate = content.lstrip("\t") if strip_tabs else content
+            if candidate == delimiter:
+                heredocs.pop(0)
+            continue
+        stripped = content.strip()
+        continuing = pending is not None
+        if pending is None:
+            if not stripped:
+                continue
+            directive = re.fullmatch(r"(?i)#\s*escape\s*=\s*([\\`])", stripped)
+            if directive is not None:
+                escape = directive.group(1)
+                continue
+            if stripped.startswith("#"):
+                continue
+            match = re.fullmatch(r"([A-Za-z]+)(?:\s+(.*))?", stripped)
+            if match is None:
+                continue
+            instruction = match.group(1).upper()
+            declaration = match.group(2) or ""
+            start = line_offset + len(content) - len(content.lstrip())
+        else:
+            start, instruction, declaration = pending
+            if not stripped or stripped.startswith("#"):
+                continue
+        trailing = len(stripped) - len(stripped.rstrip(escape))
+        if trailing % 2:
+            fragment = stripped if continuing else declaration
+            declaration = f"{declaration} {fragment[:-1].rstrip()}".strip() if continuing else fragment[:-1].rstrip()
+            pending = start, instruction, declaration
+            continue
+        declaration = f"{declaration} {stripped}".strip() if pending is not None else declaration
+        pending = None
+        instructions.append((start, instruction, declaration))
+        if instruction in {"COPY", "RUN"}:
+            for match in re.finditer(r"<<(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z0-9_]+))", declaration):
+                heredocs.append((match.group(2) or match.group(3) or match.group(4), bool(match.group(1))))
+    if pending is not None or heredocs:
+        raise ValueError("unterminated Docker continuation or heredoc")
+    return instructions
+
+
+def _docker_argument(declaration: str, current: dict[str, str | None], inherited: dict[str, str | None], build_args: Mapping[str, str]) -> tuple[str, str | None]:
+    name, separator, default = declaration.split()[0].partition("=")
+    if re.fullmatch(r"[A-Za-z_]\w*", name) is None or (separator and not default):
+        raise ValueError(f"unsupported ARG declaration: {declaration!r}")
+    if name in build_args:
+        value = build_args[name]
+    elif separator:
+        value = default
+    elif name in current:
+        value = current[name]
+    else:
+        value = inherited.get(name)
+    return name, value
+
+
 def docker_stages(text: str, build_args: Mapping[str, str] | None = None, require_resolved: bool = False) -> list[dict[str, Any]]:
+    build_args = build_args or {}
     global_arguments: dict[str, str | None] = {}
+    stage_arguments: dict[str, str | None] = {}
     stages = []
     aliases = {}
-    for match in re.finditer(r"(?m)^\s*(ARG|FROM)\s+(.+)$", text):
-        instruction, declaration = match.group(1), match.group(2)
+    for offset, instruction, declaration in docker_logical_instructions(text):
         if instruction == "ARG":
-            if stages:
-                continue
-            name, separator, default = declaration.split()[0].partition("=")
-            name = name.strip()
-            if re.fullmatch(r"[A-Za-z_]\w*", name) is None or (separator and not default):
-                raise ValueError(f"unsupported ARG declaration in {match.group(0)!r}")
-            global_arguments[name] = default if separator else global_arguments.get(name)
+            target = global_arguments if not stages else stage_arguments
+            inherited = {} if not stages else global_arguments
+            name, value = _docker_argument(declaration, target, inherited, build_args)
+            target[name] = value
+            continue
+        if instruction != "FROM":
             continue
         tokens = declaration.split()
         while tokens and tokens[0].startswith("--"):
             flag = tokens.pop(0)
             if not (flag.startswith("--platform=") or flag == "--platform"):
-                raise ValueError(f"unsupported FROM flag in {match.group(0)!r}")
+                raise ValueError(f"unsupported FROM flag at offset {offset}")
             if flag == "--platform":
                 if not tokens:
-                    raise ValueError(f"missing FROM platform value in {match.group(0)!r}")
+                    raise ValueError(f"missing FROM platform value at offset {offset}")
                 tokens.pop(0)
         if not tokens:
-            continue
+            raise ValueError(f"missing FROM image at offset {offset}")
 
-        arguments = {**global_arguments, **(build_args or {})}
+        arguments = {**global_arguments, **build_args}
 
         def expand(found: re.Match[str]) -> str:
             name, fallback = found.group(1) or found.group(3), found.group(2)
@@ -367,7 +436,9 @@ def docker_stages(text: str, build_args: Mapping[str, str] | None = None, requir
         if require_resolved and re.search(r"\$\{?[A-Za-z_]", image):
             raise ValueError(f"unresolved FROM expansion for {tokens[0]}")
         alias = tokens[2] if len(tokens) >= 3 and tokens[1].upper() == "AS" else None
-        stage = {"offset": match.start(), "image": image, "alias": alias, "base": aliases.get(image)}
+        base = aliases.get(image)
+        stage_arguments = dict(base["final_arguments"]) if base is not None else {}
+        stage = {"offset": offset, "image": image, "alias": alias, "base": base, "arguments": dict(stage_arguments), "final_arguments": stage_arguments}
         stages.append(stage)
         if alias:
             aliases[alias] = stage
@@ -375,13 +446,13 @@ def docker_stages(text: str, build_args: Mapping[str, str] | None = None, requir
 
 
 def docker_external_image_references(text: str, build_args: Mapping[str, str] | None = None) -> list[str]:
+    build_args = build_args or {}
     stages = docker_stages(text, build_args, require_resolved=True)
+    stages_by_offset = {stage["offset"]: stage for stage in stages}
     references = [stage["image"] for stage in stages if stage["base"] is None and stage["image"] != "scratch"]
-    aliases = {stage["alias"] for stage in stages if stage["alias"]}
     global_arguments: dict[str, str | None] = {}
-    for match in re.finditer(r"(?m)^\s*ARG\s+([A-Za-z_]\w*)(?:=([^\s#]+))?", text.split("FROM", 1)[0]):
-        global_arguments[match.group(1)] = match.group(2)
-    arguments = {**global_arguments, **(build_args or {})}
+    arguments: dict[str, str | None] = {}
+    operands = []
 
     def expand(value: str) -> str:
         def replacement(match: re.Match[str]) -> str:
@@ -396,19 +467,47 @@ def docker_external_image_references(text: str, build_args: Mapping[str, str] | 
             raise ValueError(f"unresolved external image expansion for {value}")
         return expanded
 
-    operands = []
-    for match in re.finditer(r"(?m)^\s*(?:COPY|RUN)\s+(.+)$", text):
-        declaration = match.group(1)
-        for flag in re.finditer(r"--from(?:=|\s+)([^\s]+)", declaration):
-            operands.append(flag.group(1))
-        for mount in re.finditer(r"--mount(?:=|\s+)([^\s]+)", declaration):
-            for option in mount.group(1).split(","):
-                if option.startswith("from="):
-                    operands.append(option.removeprefix("from="))
-    for operand in operands:
+    for offset, instruction, declaration in docker_logical_instructions(text):
+        if instruction == "FROM":
+            arguments = dict(stages_by_offset[offset]["arguments"])
+            continue
+        if instruction == "ARG":
+            target = global_arguments if not stages or offset < stages[0]["offset"] else arguments
+            inherited = {} if target is global_arguments else global_arguments
+            name, value = _docker_argument(declaration, target, inherited, build_args)
+            target[name] = value
+            continue
+        if instruction not in {"COPY", "RUN"}:
+            continue
+        try:
+            tokens = shlex.split(declaration, posix=True)
+        except ValueError as error:
+            raise ValueError(f"invalid {instruction} declaration at offset {offset}") from error
+        index = 0
+        while index < len(tokens) and tokens[index].startswith("--"):
+            flag, separator, value = tokens[index].partition("=")
+            if not separator and flag in {"--from", "--mount"}:
+                index += 1
+                if index >= len(tokens):
+                    raise ValueError(f"missing {flag} value at offset {offset}")
+                value = tokens[index]
+            if instruction == "COPY" and flag == "--from":
+                operands.append((offset, value))
+            if instruction == "RUN" and flag == "--mount":
+                for option in value.split(","):
+                    if option.startswith("from="):
+                        operands.append((offset, option.removeprefix("from=")))
+            index += 1
+    for offset, operand in operands:
         image = expand(operand)
-        if image not in aliases and not image.isdigit() and image != "scratch":
-            references.append(image)
+        previous = [stage for stage in stages if stage["offset"] < offset]
+        if any(stage["alias"] == image for stage in previous) or image == "scratch":
+            continue
+        if image.isdigit():
+            if int(image) < len(previous):
+                continue
+            raise ValueError(f"unknown numeric Docker stage reference: {image}")
+        references.append(image)
     return list(dict.fromkeys(references))
 
 
@@ -504,7 +603,7 @@ def _prove_local_base_layouts(
 def _verify_local_builder(
     *,
     docker: str,
-    builder: str,
+    builder: str | None,
     cwd: Path,
     evidence_root: Path,
     execution_id: str,
@@ -514,9 +613,11 @@ def _verify_local_builder(
     runtime_identity: dict[str, Any],
     source_commit: str | None,
     source_tree_digest: str | None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], str]:
+    if builder is not None and not builder:
+        raise ValueError("buildx builder must be nonempty")
     execution, _, output, _ = _invoke(
-        [docker, "buildx", "inspect", builder],
+        [docker, "buildx", "inspect", *([builder] if builder is not None else [])],
         cwd=cwd,
         evidence_root=evidence_root,
         execution_id=f"{execution_id}-builder-inspect",
@@ -528,9 +629,13 @@ def _verify_local_builder(
         runtime_identity=runtime_identity,
         require_success=True,
     )
-    if re.search(r"(?m)^Driver:\s*docker\s*$", output.decode("utf-8", errors="strict")) is None:
-        raise ValueError(f"buildx builder {builder} does not use the verified local docker driver")
-    return execution
+    inspection = output.decode("utf-8", errors="strict")
+    name = re.search(r"(?m)^Name:\s*(\S+)\s*$", inspection)
+    if name is None:
+        raise ValueError("buildx inspection did not identify the effective builder")
+    if re.search(r"(?m)^Driver:\s*docker\s*$", inspection) is None:
+        raise ValueError(f"buildx builder {name.group(1)} does not use the verified local docker driver")
+    return execution, name.group(1)
 
 
 def build_image(
@@ -581,20 +686,20 @@ def build_image(
         source_commit=source_commit,
         source_tree_digest=source_tree_digest,
     )
-    if builder is not None:
-        runtime_executions["builder_inspect"] = _verify_local_builder(
-            docker=docker,
-            builder=builder,
-            cwd=cwd,
-            evidence_root=evidence_root,
-            execution_id=execution_id,
-            acceptance_run_id=acceptance_run_id,
-            parent_execution_id=parent_execution_id,
-            environment=environment_map,
-            runtime_identity=runtime_identity,
-            source_commit=source_commit,
-            source_tree_digest=source_tree_digest,
-        )
+    builder_execution, effective_builder = _verify_local_builder(
+        docker=docker,
+        builder=builder,
+        cwd=cwd,
+        evidence_root=evidence_root,
+        execution_id=execution_id,
+        acceptance_run_id=acceptance_run_id,
+        parent_execution_id=parent_execution_id,
+        environment=environment_map,
+        runtime_identity=runtime_identity,
+        source_commit=source_commit,
+        source_tree_digest=source_tree_digest,
+    )
+    runtime_executions["builder_inspect"] = builder_execution
     local_base_inputs, base_executions = _prove_local_base_layouts(
         definition=definition,
         build_args=build_args,
@@ -688,7 +793,8 @@ def build_image(
         "runtime_executions": runtime_executions,
         "runtime_identity": runtime_identity,
         "builder": builder,
-        "builder_driver": "docker" if builder is not None else None,
+        "effective_builder": effective_builder,
+        "builder_driver": "docker",
         "build_args": dict(sorted((build_args or {}).items())),
         "target": target,
         "target_stage": target_stage,
@@ -916,7 +1022,7 @@ def _docker_userns_remapping(docker_info: Mapping[str, Any]) -> bool:
 
 
 def _verify_userns_confinement(host: Mapping[str, Any], evidence: Mapping[str, Any] | None, daemon_remapping: bool, container_user: str = "") -> None:
-    if str(host.get("UsernsMode") or ""):
+    if str(host.get("UsernsMode") or "").strip():
         return
     namespaces = (evidence or {}).get("proc_namespaces") or {}
     actual = namespaces.get("user")
@@ -925,7 +1031,8 @@ def _verify_userns_confinement(host: Mapping[str, Any], evidence: Mapping[str, A
         return
     if daemon_remapping:
         return
-    if container_user and container_user not in {"0", "0:0", "root", "root:root"}:
+    user = container_user.split(":", 1)[0]
+    if re.fullmatch(r"[0-9]+", user) is not None and int(user) > 0:
         return
     if not actual or not host_namespace:
         raise ValueError("default Docker user namespace lacks actual namespace evidence")
@@ -1761,6 +1868,9 @@ def _run_container(
     effective_user = user if user is not None else image_config.get("User") or f"{os.getuid()}:{os.getgid()}"
     if not isinstance(effective_user, str) or "\0" in effective_user:
         raise ValueError("invalid container user")
+    effective_groups = []
+    if user is None and not image_config.get("User"):
+        effective_groups = list(dict.fromkeys(str(group) for group in [os.getgid(), *os.getgroups()]))
 
     container_name = f"rocm-evidence-{_slug(execution_id)}-{uuid.uuid4().hex[:16]}"
     cidfile = evidence_root / f"{hashlib.sha256(execution_id.encode()).hexdigest()[:24]}.cid"
@@ -1787,6 +1897,8 @@ def _run_container(
         argv.extend(["--workdir", effective_working_dir])
     if effective_user:
         argv.extend(["--user", effective_user])
+    for group in effective_groups:
+        argv.extend(["--group-add", group])
     launch_image_index = len(argv)
     argv.append(local_config_digest)
     if command_arguments is not None:
@@ -1869,6 +1981,7 @@ def _run_container(
     actual_environment = effective_environment
     actual_working_dir = effective_working_dir
     actual_user = effective_user
+    actual_groups = effective_groups
     actual_mounts: Any = normalized_mounts
     actual_devices: Any = devices
     if inspection is not None:
@@ -1882,6 +1995,9 @@ def _run_container(
         actual_environment = _image_environment(inspected_config)
         actual_working_dir = inspected_config.get("WorkingDir") or "/"
         actual_user = inspected_config.get("User") or ""
+        actual_groups = (inspection.get("HostConfig") or {}).get("GroupAdd") or []
+        if actual_groups != effective_groups:
+            raise ValueError(f"inspected container supplementary groups differ from the selected identity: {actual_groups} != {effective_groups}")
         actual_mounts = inspection.get("Mounts") or []
         actual_devices = (inspection.get("HostConfig") or {}).get("Devices") or []
         actual_by_target = {
@@ -1955,6 +2071,7 @@ def _run_container(
         "container_environment": dict(sorted(actual_environment.items())),
         "container_working_dir": actual_working_dir,
         "container_user": actual_user,
+        "container_groups": actual_groups,
         "requested_mounts": normalized_mounts,
         "actual_mounts": actual_mounts,
         "devices": devices,

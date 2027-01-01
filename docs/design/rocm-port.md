@@ -2396,11 +2396,21 @@ digest-bound `strace` activity envelope, including descendant executable
 identities and actual read-before-write inputs. Real `strace -f` output may use
 bare numeric PIDs or `[pid N]` prefixes; both forms are normalized before
 matching complete, unfinished, and resumed syscalls so descendant exec/read/
-mutation evidence is complete. Process creation carries cwd
+mutation evidence is complete. An unfinished path mutation with intervening
+activity has ambiguous filesystem ordering and fails closed. Before spawning a
+traced method, the runner seals symlink targets and inode identities plus
+non-link directory paths for its working tree, executable/argument paths,
+target chains, and tool/runtime search locations. Replay across confined mount
+layouts uses that sealed state rather than the replay host's links. Replay never
+infers historical targets from final filesystem links; unknown live links fail
+closed. Components resolve in kernel order, following an
+intermediate symlink before applying `..`, and same-inode symlink hard-link
+renames preserve both names. Process creation carries cwd
 ancestry across `fork`/`vfork`/`clone`/`clone3`; `CLONE_FS` shares subsequent
 cwd changes, other children receive a copy, and unknown relative ancestry fails
 closed. Descriptor tables are copied across process creation and shared for
-`CLONE_FILES`; `dup`/`dup2`/`dup3`, descriptor duplication `fcntl`, `close`, and
+`CLONE_FILES`; successful exec unshares that table before close-on-exec handling.
+`dup`/`dup2`/`dup3`, descriptor duplication `fcntl`, `close`, and
 `O_CLOEXEC`/`FD_CLOEXEC` close-on-exec transitions update that state. Content
 reads are distinct from metadata-only `stat` dependencies:
 builders require content consumption, while chmod/link operations may declare
@@ -2500,15 +2510,20 @@ annotations fail. Every non-scratch external stage base requires a sealed local
 OCI layout and a pre-build `docker image inspect` proving that the daemon's
 local config ID and ordered diff IDs equal that layout. `--pull=false` alone is
 not local-base or registry-confinement proof. The same proof covers external
-images named by `COPY --from` and `RUN --mount from=`. Named buildx builders
-must return the local `docker` driver from a pre-build inspection, and validation
-matches the exact `--builder` argument and driver output. Build records preserve
-`--target`; provenance resolves that selected stage and its ancestor chain rather
-than always following the Dockerfile's final stage. Build arguments are preserved
-and matched to the invocation, and every `FROM` expansion resolves to a recorded
-base selection or fails. ARG processing is sequential and distinguishes global,
-stage-local, and command-line values, so a later stage-local default cannot
-retroactively change an earlier base. Source inventory retains the unexpanded
+images named by `COPY --from` and `RUN --mount from=`. Dockerfile instructions
+are parsed case-insensitively as logical lines with continuations and heredoc
+boundaries; external-image expansion follows stage-local ARG declarations and
+inherited stage arguments. Every effective buildx builder, including the implicit
+default, must return its name and the local `docker` driver from a pre-build
+inspection. Validation binds that identity and output, and also matches an
+explicit `--builder` argument when supplied. Build records preserve `--target`;
+provenance resolves that selected stage and its ancestor chain rather than always
+following the Dockerfile's final stage, and validation recomputes and compares
+the recorded chain. Build arguments are preserved and matched to the invocation,
+and every `FROM` expansion resolves to a recorded base selection or fails. ARG
+processing is sequential and distinguishes global, stage-local, and command-line
+values, so a later stage-local default cannot retroactively change an earlier
+base. Source inventory retains the unexpanded
 base declaration and reference digest. When build arguments change that
 selection, `resolved_base_inventory_id`, `resolved_base_origin`, and
 `resolved_base_reference_digest` explicitly bind the resolved physical base;
@@ -2544,8 +2559,12 @@ not only registered container-image runs. Daemon `Image` and `Id` must equal
 the selected config digest and inspected container ID, the launch image argument
 must be that config digest, and the cidfile must contain the same container ID.
 Launch invocation, outer runtime, and daemon inspection must agree exactly on
-command and command string, environment, working directory, user, requested
-mounts, and requested devices for ordinary and driver/confinement runs.
+command and command string, environment, working directory, user, supplementary
+groups, requested mounts, and requested devices for ordinary and
+driver/confinement runs. A default numeric host UID/GID identity carries its
+supplementary GPU/device groups explicitly. Captured `docker info` stdout must
+match the recorded daemon identity before remapping claims are trusted, and the
+runtime and detached inspection contain identical complete namespace snapshots.
 Directory mounts are recomputed with `_tree_identity` and applied with Docker
 directory-shadowing semantics before closure resolution. Every mounted ELF,
 including disconnected and cross-mount cycles, is inspected at its target-relative path; native inputs must be read-only and stale, shadowed, mutated, or unrecorded providers fail.
@@ -2558,8 +2577,9 @@ mount, capability, privilege, and backend-appropriate AMD/NVIDIA device state
 from them. PID/IPC/UTS/user/cgroup modes must be private rather than host or
 joined namespaces. Empty/default `UsernsMode` additionally requires a
 container `/proc/<pid>/ns/user` identity distinct from the host, authenticated
-Docker daemon user-namespace remapping, or an observed non-root workload with
-all capabilities dropped; missing evidence and root workloads fail.
+Docker daemon user-namespace remapping, or a numeric nonzero-UID workload with
+all capabilities dropped; missing evidence, named users without namespace
+proof, and every numeric or named UID-zero spelling fail.
 `seccomp=unconfined` fails both runtime inspection and ledger
 revalidation. A component-local compile or hand-written ledger cannot
 satisfy full parity. Generated absolute file references require manifest
@@ -2612,9 +2632,12 @@ Constructor assignments such as `s = requests.Session()` and
 assignments receive the same tracking. Constructor attributes resolve through
 module aliases such as `rq.Session()` and `hx.Client()`, and synchronous or
 asynchronous context-manager assignments retain the client marker. Assigned
-function and bound-method aliases propagate the same marker through function
-scopes, and `httpx.AsyncClient` is recognized in direct, aliased, and async
-context forms.
+function and bound-method aliases propagate the same marker through live
+lexical scopes. Function bodies resolve late-bound globals and closures after
+the enclosing scope, while parameters and local assignments shadow outer
+clients; `global`/`nonlocal` declarations retain their enclosing bindings.
+Class methods skip class-local namespaces, and `httpx.AsyncClient` is recognized
+in direct, aliased, constructor-bound, and async context forms.
 Reaching-definition analysis invalidates imports, deletions, repeated-loop
 bindings, and comprehension assignment expressions, and merges loop-else paths
 conservatively; comprehension-local targets do not leak. Ambiguous revisions
@@ -2773,9 +2796,11 @@ Then run the complete ledger, including:
   overlap. These executions join the global census and executable allowlist. The
   common barrier must precede both coordinator-observed starts. Each worker's
   validated evaluation platform must match that authenticated clock domain.
-  Each raw workload records and validates `/proc/self/ns/time`, and the session
-  binds that measured process identity rather than only the runner's namespace.
-  Both workers must share that Linux time namespace before their raw monotonic
+  Each raw workload records its PID and `/proc/self/ns/time`; both must match
+  the runner-captured worker terminal PID and `/proc/<pid>/ns/time` identity,
+  and the session binds that same PID and namespace. Self-reported namespaces
+  without matching execution evidence fail. Both workers must share that Linux
+  time namespace before their raw monotonic
   intervals can be compared. Within that domain, the digest-bound raw workload
   `started_monotonic_ns`/`ended_monotonic_ns` intervals must have strictly
   positive overlap; delayed coordinator completion observations cannot extend

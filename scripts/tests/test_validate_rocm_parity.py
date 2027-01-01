@@ -68,6 +68,7 @@ from scripts.validate_rocm_parity import (
     _container_base_selection,
     _check_allowed_executable,
     _check_oci_runtime_evidence,
+    _authenticated_docker_info,
     _check_oci_execution_aliases,
     _check_oci_launch_state,
     _check_host_driver_confinement_record,
@@ -1226,6 +1227,7 @@ def _refresh_stress_sessions(data):
                 "coordinator_started_wall_ns": observation["started_wall_ns"],
                 "coordinator_ended_wall_ns": observation["ended_wall_ns"],
                 "coordinator_process_id": observation["process_id"],
+                "process_id": raw.get("process_id"),
                 "time_namespace": raw.get("time_namespace"),
                 "coordinator_ready_execution": observation["ready_execution"],
                 "coordinator_spawn_execution": observation["spawn_execution"],
@@ -1296,6 +1298,7 @@ def _refresh_stress_evidence(data):
                 "run_id": run["run_id"],
                 "acceptance_run_id": run["acceptance_run_id"],
                 "session_id": _stress_session_id(data, run),
+                "process_id": terminal["process_id"],
                 "time_namespace": terminal["process_namespaces"].get("time"),
                 "started_monotonic_ns": invocation["started_monotonic_ns"],
                 "ended_monotonic_ns": terminal["ended_monotonic_ns"],
@@ -4915,12 +4918,101 @@ def test_activity_trace_propagates_cwd_across_fork_and_clone_fs(tmp_path):
     assert result["inputs"] == sorted([str(sealed / "payload.s"), str(other / "payload.s")])
 
 
+def _read_execution_activity(execution, cwd):
+    invocation = json.loads(Path(execution["invocation_path"]).read_text())
+    activity = invocation["activity_trace"]
+    return read_activity_trace(Path(activity["path"]), cwd, initial_symlinks=activity["symlinks"], initial_symlink_inodes=activity["symlink_inodes"], initial_non_symlinks=activity["non_symlinks"])
+
+
+@pytest.mark.parametrize("mode", ["parent", "replacement", "hardlink"])
+def test_preexisting_symlink_history_is_sealed(tmp_path, mode):
+    method = tmp_path / mode / "method"
+    outside = tmp_path / mode / "outside"
+    method.mkdir(parents=True)
+    outside.mkdir()
+    alias = method / "alias"
+    hard = method / "hard"
+    if mode == "parent":
+        (outside / "inner").mkdir()
+    alias.symlink_to(outside / "inner" if mode == "parent" else outside, target_is_directory=True)
+    if mode == "parent":
+        script = f"from pathlib import Path; Path({str(alias / '..' / 'payload')!r}).write_text('payload'); Path({str(alias)!r}).unlink()"
+    elif mode == "replacement":
+        script = (
+            f"from pathlib import Path; Path({str(alias / 'payload')!r}).write_text('payload'); "
+            f"Path({str(alias)!r}).unlink(); Path({str(alias)!r}).symlink_to({str(method)!r})"
+        )
+    else:
+        os.link(alias, hard, follow_symlinks=False)
+        script = (
+            "import os; "
+            f"os.rename({str(alias)!r}, {str(hard)!r}); "
+            f"open({str(alias / 'payload')!r}, 'w').write('payload'); "
+            f"os.unlink({str(alias)!r}); os.unlink({str(hard)!r})"
+        )
+    execution = execute(
+        ["/usr/bin/python3", "-c", script], cwd=method, evidence_root=method.parent,
+        execution_id=f"preexisting-{mode}", acceptance_run_id="acceptance",
+        parent_execution_id="driver", environment={"PATH": "/usr/bin:/bin"}, activity_trace=True,
+    )
+    assert execution["exit_code"] == 0 and (outside / "payload").is_file()
+    result = _read_execution_activity(execution, method)
+    assert str(outside / "payload") in result["outputs"]
+    assert str(method / "payload") not in result["outputs"]
+
+
+def test_sealed_non_symlink_directory_does_not_follow_replay_host_link(tmp_path):
+    trace = tmp_path / "container-lib.strace"
+    trace.write_text('123 openat(AT_FDCWD, "/lib/example.so", O_RDONLY) = 3\n')
+    result = read_activity_trace(
+        trace, tmp_path, initial_symlinks={}, initial_symlink_inodes={}, initial_non_symlinks={"/lib"},
+    )
+    assert result["inputs"] == ["/lib/example.so"]
+
+
+def test_unfinished_path_mutations_replay_or_fail_closed(tmp_path):
+    method = tmp_path / "method"
+    method.mkdir()
+    outside = tmp_path / "outside"
+    trace = tmp_path / "unfinished.strace"
+    unfinished = f'123 symlink("{outside}", "{method / "alias"}" <unfinished ...>\n'
+    trace.write_text(unfinished + f'123 openat(AT_FDCWD, "{method / "alias" / "payload"}", O_WRONLY|O_CREAT, 0666) = 3\n')
+    with pytest.raises(ValueError, match="interleaved unfinished filesystem mutation"):
+        read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
+    trace.write_text(
+        unfinished
+        + '123 <... symlink resumed>) = 0\n'
+        + f'123 openat(AT_FDCWD, "{method / "alias" / "payload"}", O_WRONLY|O_CREAT, 0666) = 3\n'
+        + f'123 unlink("{method / "alias"}" <unfinished ...>\n'
+        + '123 <... unlink resumed>) = 0\n'
+    )
+    result = read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
+    assert result["outputs"] == [str(outside / "payload")]
+
+
+def test_exec_unshares_clone_files_descriptor_table(tmp_path):
+    method = tmp_path / "method"
+    method.mkdir()
+    outside = tmp_path / "outside"
+    trace = tmp_path / "exec-files.strace"
+    trace.write_text(
+        f'100 openat(AT_FDCWD, "{outside}", O_RDONLY|O_DIRECTORY) = 4\n'
+        '100 clone(child_stack=NULL, flags=CLONE_FILES|SIGCHLD) = 101\n'
+        '101 execve("/worker", ["worker"], NULL) = 0\n'
+        '101 close(4) = 0\n'
+        f'101 openat(AT_FDCWD, "{method}", O_RDONLY|O_DIRECTORY) = 4\n'
+        '100 openat(4, "payload", O_WRONLY|O_CREAT, 0666) = 5\n'
+    )
+    result = read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
+    assert result["outputs"] == [str(outside / "payload")]
+
+
 def test_real_strace_pid_prefixes_capture_descendant_activity(tmp_path):
     source = tmp_path / "source.txt"
     destination = tmp_path / "destination.txt"
     source.write_text("payload\n")
     execution = execute(
-        ["/bin/sh", "-c", f"/bin/cp {source} {destination}; /bin/chmod 0644 {destination}"],
+        ["/bin/sh", "-c", f"/bin/cp {source} {destination}; /bin/chmod 0644 {destination}; # {'x' * 5000}"],
         cwd=tmp_path, evidence_root=tmp_path, execution_id="real-strace-descendants",
         acceptance_run_id="acceptance", parent_execution_id="driver",
         environment={"PATH": "/usr/bin:/bin"}, activity_trace=True,
@@ -4951,7 +5043,7 @@ def test_parent_symlink_replacement_does_not_rebind_earlier_writes(tmp_path):
     )
     assert execution["exit_code"] == 0 and (outside / "payload").is_file()
     invocation = json.loads(Path(execution["invocation_path"]).read_text())
-    result = read_activity_trace(Path(invocation["activity_trace"]["path"]), tmp_path)
+    result = _read_execution_activity(execution, tmp_path)
     assert str(outside / "payload") in result["outputs"]
     assert str(root / "payload") not in result["outputs"]
 
@@ -4979,6 +5071,28 @@ def test_parent_symlink_replacement_does_not_rebind_earlier_writes(tmp_path):
     manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
     with pytest.raises(ValueError, match="wrote outside its declared root"):
         run_production(manifest_path)
+
+
+def test_symlink_parent_escape_is_rejected_by_production(tmp_path):
+    manifest, manifest_path = _compile_production_fixture(tmp_path)
+    method = manifest["methods"][0]
+    method_root = Path(method["root"])
+    outside = tmp_path / "outside"
+    inner = outside / "inner"
+    inner.mkdir(parents=True)
+    alias = method_root / "alias"
+    source_path, source_digest = next(iter(method["source_inputs"].items()))
+    script = f"import os,shutil; os.symlink({str(inner)!r},{str(alias)!r}); shutil.copyfile({str(source_path)!r},{str(alias / '..' / 'payload')!r}); os.unlink({str(alias)!r})"
+    method.update({
+        "id": "build-amd-symlink-parent", "method_type": "auxiliary", "operation": "install-assets",
+        "argv": ["/bin/sh", "-c", shlex.join(["/usr/bin/python3", "-c", script])], "source_inputs": {source_path: source_digest}, "outputs": {},
+    })
+    method.pop("dependency_file")
+    method.pop("link_inputs")
+    manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+    with pytest.raises(ValueError, match="wrote outside its declared root"):
+        run_production(manifest_path)
+    assert (outside / "payload").is_file()
 
 
 def test_directory_rename_preserves_symlink_cwd_and_dirfd_state(tmp_path):
@@ -5014,7 +5128,7 @@ def test_directory_rename_preserves_symlink_cwd_and_dirfd_state(tmp_path):
         )
         assert execution["exit_code"] == 0 and (outside / "payload").is_file()
         invocation = json.loads(Path(execution["invocation_path"]).read_text())
-        result = read_activity_trace(Path(invocation["activity_trace"]["path"]), method)
+        result = _read_execution_activity(execution, method)
         assert str(outside / "payload") in result["outputs"]
         assert str(method / "payload") not in result["outputs"]
 
@@ -5049,7 +5163,7 @@ def test_directory_exchange_preserves_both_symlink_subtrees(tmp_path):
     )
     assert execution["exit_code"] == 0 and (outside_right / "payload").is_file()
     invocation = json.loads(Path(execution["invocation_path"]).read_text())
-    result = read_activity_trace(Path(invocation["activity_trace"]["path"]), method)
+    result = _read_execution_activity(execution, method)
     assert str(outside_right / "payload") in result["outputs"]
     assert str(outside_left / "payload") not in result["outputs"]
     assert str(left / "payload") not in result["outputs"]
@@ -5172,7 +5286,7 @@ def test_amdclang_llvm_offload_descendants_are_allowlisted(tmp_path):
         terminal = json.loads(Path(execution["terminal_path"]).read_text())
         pytest.fail(Path(terminal["stderr_path"]).read_text(errors="replace"))
     invocation = json.loads(Path(execution["invocation_path"]).read_text())
-    result = read_activity_trace(Path(invocation["activity_trace"]["path"]), tmp_path)
+    result = _read_execution_activity(execution, tmp_path)
     names = {Path(value).name for value in result["executions"]}
     assert {"clang-linker-wrapper", "llvm-offload-binary", "clang-offload-bundler"}.issubset(names)
     allowlist = {
@@ -5620,14 +5734,21 @@ def _replace_artifact_bytes(data, backend, artifact_path, content):
     _refresh_archive(data, backend)
 
 
-def _static_app_fixture(backend):
-    key = (backend, "static-app")
+def _static_app_fixture(backend, device=None):
+    key = (backend, "static-app", device)
     if key not in ELF_FIXTURES:
         temporary = tempfile.TemporaryDirectory(prefix=f"parity-app-{backend}-")
         REPOSITORY_TEMPS.append(temporary)
         root = Path(temporary.name)
         source = root / "app.s"
         output = root / "deepstream-app"
+        device_probe = "" if device is None else (
+            "mov $257, %rax\nmov $-100, %rdi\nlea device_path(%rip), %rsi\n"
+            "xor %rdx, %rdx\nxor %r10, %r10\nsyscall\n"
+            "test %rax, %rax\njs device_error\nmov %rax, %rdi\nmov $3, %rax\nsyscall\n"
+        )
+        device_error = "" if device is None else "device_error:\nmov $60, %rax\nmov $1, %rdi\nsyscall\n"
+        device_data = "" if device is None else f'device_path: .asciz "{device}"\n'
         source.write_text(
             '.section .note.deepstream,"a",@note\n.balign 4\n'
             f'.long 11\n.long {len(backend)}\n.long 1\n'
@@ -5637,11 +5758,14 @@ def _static_app_fixture(backend):
             f'.globl ds_gpu_backend_{backend}\n.type ds_gpu_backend_{backend},@function\n'
             f'ds_gpu_backend_{backend}:\nxor %eax, %eax\nret\n'
             '.globl _start\n_start:\n'
+            f'{device_probe}'
             'mov $1, %rax\nmov $1, %rdi\nlea message(%rip), %rsi\nmov $message_end-message, %rdx\nsyscall\n'
             'mov $35, %rax\nlea duration(%rip), %rdi\nxor %rsi, %rsi\nsyscall\n'
             'mov $60, %rax\nxor %rdi, %rdi\nsyscall\n'
+            f'{device_error}'
             f'message: .ascii "{assembly_stage_json()}"\nmessage_end:\n'
             'duration: .quad 0, 500000000\n'
+            f'{device_data}'
         )
         subprocess.run(
             ["cc", "-static-pie", "-nostdlib", "-Wl,--build-id=none", "-Wl,--export-dynamic", "-x", "assembler", str(source), "-o", str(output)],
@@ -8062,6 +8186,25 @@ def test_stress_requires_digest_bound_overlap_and_rejects_serialized_workers():
             session["clock_domain"], {platform["id"]: platform for platform in data["evaluation_platforms"]},
         )
 
+    forged_raw = copy.deepcopy(raw)
+    forged_raw["time_namespace"] = "time:[forged]"
+    forged_digest = _digest(forged_raw)
+    forged_component = copy.deepcopy(data["components"][0])
+    forged_run = next(run for run in forged_component["validation_runs"] if run["run_id"] == runs[0]["run_id"])
+    forged_run["stress"]["raw_digest"] = forged_digest
+    forged_session = copy.deepcopy(session)
+    forged_worker = next(worker for worker in forged_session["workers"] if worker["run_id"] == runs[0]["run_id"])
+    forged_worker["raw_digest"] = forged_digest
+    forged_worker["time_namespace"] = forged_raw["time_namespace"]
+    forged_session["evidence_path"] = str(Path(session["evidence_path"]).with_name("forged-time-namespace.json"))
+    forged_session["record_digest"] = _digest({key: value for key, value in forged_session.items() if key != "record_digest"})
+    Path(forged_session["evidence_path"]).write_bytes(json.dumps(forged_session, sort_keys=True, separators=(",", ":")).encode())
+    with pytest.raises(ParityError, match="stress worker time namespace evidence mismatch"):
+        _check_stress_concurrency(
+            forged_component, forged_component["behaviors"][0], {**data["stress_evidence"], forged_digest: forged_raw},
+            {**data["stress_sessions"], raw["session_id"]: forged_session}, session["clock_domain"], matching_platforms,
+        )
+
     original = copy.deepcopy(session)
     different_time = copy.deepcopy(original)
     different_time["workers"][0]["time_namespace"] = "time:[1]"
@@ -10143,7 +10286,7 @@ def test_amd_oci_runner_revalidates_complete_runtime_evidence(tmp_path):
     context = tmp_path / "context"
     context.mkdir()
     application = context / "deepstream-app"
-    application.write_bytes(_static_app_fixture("amd"))
+    application.write_bytes(_static_app_fixture("amd", device="/dev/kfd"))
     application.chmod(0o755)
     (context / "Dockerfile").write_text('FROM scratch\nCOPY deepstream-app /usr/local/bin/deepstream-app\nENTRYPOINT ["/usr/local/bin/deepstream-app"]\n')
     image_reference = f"parity-amd-runner:{hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16]}"
@@ -10179,7 +10322,19 @@ def test_amd_oci_runner_revalidates_complete_runtime_evidence(tmp_path):
         require_success=True,
     )
     _check_oci_device_policy("amd", {device["source"] for device in result["devices"]})
+    assert result["container_user"] == f"{os.getuid()}:{os.getgid()}"
+    assert {int(group) for group in result["container_groups"]} == set(os.getgroups()) | {os.getgid()}
     _check_oci_runtime_evidence(result, "acceptance", {result["runtime_identity"]["docker_cli_path"]})
+    forged_info = copy.deepcopy(result)
+    forged_info["runtime_identity"]["docker_info"]["SecurityOptions"] = ["name=userns", *forged_info["runtime_identity"]["docker_info"].get("SecurityOptions", [])]
+    with pytest.raises(ParityError, match="Docker info identity/output mismatch"):
+        _authenticated_docker_info(forged_info, "acceptance")
+    forged_namespace = copy.deepcopy(result)
+    detached = copy.deepcopy(forged_namespace["namespace_evidence"])
+    forged_namespace["namespace_evidence"]["proc_namespaces"] = {**(forged_namespace["namespace_evidence"].get("proc_namespaces") or {}), "user": "user:[forged]"}
+    _rewrite_oci_daemon_inspection(forged_namespace, lambda document: document.__setitem__("namespace_evidence", detached))
+    with pytest.raises(ParityError, match="OCI namespace evidence snapshot mismatch"):
+        _check_oci_runtime_evidence(forged_namespace, "acceptance", {result["runtime_identity"]["docker_cli_path"]})
 
 
 def _secure_oci_host_config():
@@ -10232,6 +10387,13 @@ def test_default_userns_requires_actual_isolation_or_authenticated_remapping():
     _verify_inspected_confinement(nonroot_inspection, shared, False)
     _verify_inspected_confinement(nonroot_inspection, None, False)
     _check_oci_namespace_policy(nonroot_inspection["HostConfig"], shared, False, "1000:1000")
+    for user in ("0:1000", "0:root", "00:00", "root:1000", "root:daemon", "daemon"):
+        root_inspection = {**inspection, "Config": {"User": user}}
+        with pytest.raises(ValueError, match="requires a non-root workload"):
+            _verify_inspected_confinement(root_inspection, shared, False)
+        with pytest.raises(ParityError, match="requires a non-root workload"):
+            _check_oci_namespace_policy(root_inspection["HostConfig"], shared, False, user)
+    _check_oci_namespace_policy(nonroot_inspection["HostConfig"], shared, False, "0001:0000")
     assert _docker_userns_remapping({"SecurityOptions": ["name=seccomp", "name=userns"]})
     assert not _docker_userns_remapping({"SecurityOptions": ["name=seccomp"]})
 
@@ -10275,6 +10437,10 @@ def test_buildx_and_classic_builder_commands_enforce_offline_identity(tmp_path):
         "                output.add(path,arcname=str(path.relative_to(layout_path)),recursive=False)\n"
         "    os.replace(archive+'.tmp',archive)\n"
         "    raise SystemExit(0)\n"
+        "if sys.argv[1:3] == ['buildx','inspect']:\n"
+        "    print('Name: ' + (sys.argv[3] if len(sys.argv) > 3 else 'default'))\n"
+        "    print('Driver: docker')\n"
+        "    raise SystemExit(0)\n"
         "os.execv('/usr/bin/docker',['/usr/bin/docker',*sys.argv[1:]])\n"
     )
     docker_shim.chmod(0o755)
@@ -10298,6 +10464,30 @@ def test_buildx_and_classic_builder_commands_enforce_offline_identity(tmp_path):
     )
     assert build["builder_driver"] == "docker" and build["target"] == "final"
     assert build["target_stage"]["selected"]["alias"] == "final"
+    implicit = build_image(
+        context_path=context,
+        definition_path=context / "Dockerfile",
+        output_archive=tmp_path / "implicit-buildx-image.tar",
+        output_layout=tmp_path / "implicit-buildx-layout",
+        evidence_root=tmp_path,
+        execution_id="implicit-buildx-image",
+        acceptance_run_id="acceptance",
+        parent_execution_id="driver",
+        environment={"PATH": "/usr/bin:/bin"},
+        docker=str(docker_shim),
+        target="final",
+        image_reference=image_reference + "-implicit",
+        build_args={"BASE": "scratch"},
+        source_commit=COMMIT,
+        source_tree_digest=DIGEST,
+    )
+    assert implicit["builder"] is None and implicit["effective_builder"] == "default"
+    implicit_execution = validate_execution_record(implicit["execution"], acceptance_run_id="acceptance", parent_execution_id="driver")
+    _check_container_build_command(implicit_execution, implicit)
+    without_inspection = copy.deepcopy(implicit)
+    without_inspection["runtime_executions"].pop("builder_inspect")
+    with pytest.raises(ParityError, match="buildx builder inspection missing"):
+        _check_container_build_command(implicit_execution, without_inspection)
     definition_text = (context / "Dockerfile").read_text()
     resolved = _final_docker_base("Dockerfile", definition_text, build["build_args"], build["target"])
     source_base = {"category": "container-base", "origin": "base:Dockerfile:${BASE}", "digest": _digest("${BASE}")}
@@ -10321,6 +10511,10 @@ def test_buildx_and_classic_builder_commands_enforce_offline_identity(tmp_path):
         _check_container_build_command(execution, {**build, "target": "other"})
     with pytest.raises(ParityError, match="buildx builder driver is not local"):
         _check_container_build_command(execution, {**build, "builder_driver": "docker-container"})
+    wrong_stage = copy.deepcopy(build["target_stage"])
+    wrong_stage["selected"]["alias"] = "substituted"
+    with pytest.raises(ParityError, match="container target stage provenance mismatch"):
+        _check_container_build_command(execution, {**build, "target_stage": wrong_stage})
     wrong_output = copy.deepcopy(execution)
     output_index = wrong_output["invocation"]["argv"].index("--output") + 1
     wrong_output["invocation"]["argv"][output_index] = "type=oci,dest=/tmp/substituted.tar"
@@ -10394,6 +10588,29 @@ def test_docker_arg_base_selection_is_preserved_and_unresolved_from_fails():
     assert final["image"] == "scratch" and [stage["image"] for stage in final["target_stage"]["ancestors"]] == ["first", "scratch"]
     with pytest.raises(ParityError, match="unknown Docker target stage"):
         _final_docker_base("Dockerfile", targeted, target="missing")
+
+
+def test_external_image_arguments_follow_stage_scope_and_heredocs():
+    definition = (
+        "ARG IMAGE=alpine\n"
+        "FROM scratch AS base\n"
+        "ARG IMAGE=busybox\n"
+        "FROM base AS final\n"
+        "COPY --from=$IMAGE /a /b\n"
+        "run --mount=type=bind,from=${IMAGE},source=/a,target=/a true\n"
+        "RUN echo --mount=type=bind,from=ignored,source=/a,target=/a\n"
+    )
+    assert docker_external_image_references(definition) == ["busybox"]
+    assert docker_external_image_references(definition, {"IMAGE": "override"}) == ["override"]
+    heredoc = (
+        "FROM scratch\n"
+        "RUN <<EOF\n"
+        "FROM ignored\n"
+        "copy --from=ignored /a /b\n"
+        "EOF\n"
+        "copy --from=busybox /a /b\n"
+    )
+    assert docker_external_image_references(heredoc) == ["busybox"]
 
 
 def test_classic_selective_copy_payload_does_not_require_dockerfile(tmp_path):
@@ -10475,9 +10692,9 @@ def test_non_scratch_classic_build_requires_local_base_proof(tmp_path):
     child_context.mkdir()
     (child_context / "Dockerfile").write_text(f"FROM {base_reference}\n")
     mount_definition = (
-        f"FROM {base_reference}\n"
-        f"COPY --from={second_reference} /usr/local/bin/deepstream-app /usr/local/bin/deepstream-app-copy\n"
-        f"RUN --mount=type=bind,from={second_reference},source=/usr/local/bin,target=/mnt [\"/mnt/deepstream-app\"]\n"
+        f"from {base_reference}\n"
+        f"copy \\\n  --from={second_reference} /usr/local/bin/deepstream-app /usr/local/bin/deepstream-app-copy\n"
+        f"run --mount=type=bind,from={second_reference},source=/usr/local/bin,target=/mnt [\"/mnt/deepstream-app\"]\n"
     )
     assert docker_external_image_references(mount_definition) == [base_reference, second_reference]
     child_reference = f"parity-local-child:{hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16]}"
@@ -12602,6 +12819,49 @@ def test_http_keyword_session_and_alias_downloads_are_discovered():
         "https://example.invalid/session.onnx",
         "https://example.invalid/urllib.onnx",
     ]
+
+
+def test_http_aliases_respect_late_binding_and_lexical_scopes():
+    source = (
+        "import requests\n"
+        "import httpx\n"
+        "c = httpx.Client()\n"
+        "def outer():\n"
+        "    def inner():\n"
+        "        fetch('https://example.invalid/late-closure.bin')\n"
+        "    fetch = requests.get\n"
+        "    inner()\n"
+        "def shadow(c):\n"
+        "    c.get('https://example.invalid/shadowed.bin')\n"
+        "def actual():\n"
+        "    global c\n"
+        "    return c.get('https://example.invalid/global.bin')\n"
+        "def enclosure():\n"
+        "    c = httpx.Client()\n"
+        "    def nested():\n"
+        "        nonlocal c\n"
+        "        c.get('https://example.invalid/nonlocal.bin')\n"
+        "def late_global():\n"
+        "    return fetch('https://example.invalid/late-global.bin')\n"
+        "fetch = requests.get\n"
+        "class Pipeline:\n"
+        "    def fetch(self):\n"
+        "        return c.get('https://example.invalid/class-global.bin')\n"
+        "async def async_late():\n"
+        "    return await fetch_async('https://example.invalid/late-async.bin')\n"
+        "fetch_async = httpx.AsyncClient().get\n"
+        "handler = lambda: c.get('https://example.invalid/lambda.bin')\n"
+    )
+    _, downloads = _python_dynamic_inventory("late_bindings.py", source)
+    assert {download["url"] for download in downloads} == {
+        "https://example.invalid/late-closure.bin",
+        "https://example.invalid/global.bin",
+        "https://example.invalid/nonlocal.bin",
+        "https://example.invalid/late-global.bin",
+        "https://example.invalid/class-global.bin",
+        "https://example.invalid/late-async.bin",
+        "https://example.invalid/lambda.bin",
+    }
 
 
 def test_abbreviated_http_session_and_client_constructors_are_tracked():

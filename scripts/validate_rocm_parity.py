@@ -1499,9 +1499,23 @@ def _check_oci_launch_state(runtime: dict[str, Any], invocation: dict[str, Any],
     _fail(invocation.get("devices") == runtime.get("devices"), "OCI launch/outer requested device mismatch")
 
 
+def _authenticated_docker_info(runtime: dict[str, Any], acceptance_run_id: str) -> dict[str, Any]:
+    identity = runtime.get("runtime_identity") or {}
+    execution = (runtime.get("runtime_executions") or {}).get("info")
+    _fail(isinstance(execution, dict), "missing captured Docker info execution")
+    evidence = _check_execution(
+        {"execution": execution}, execution["parent_execution_id"],
+        acceptance_run_id=acceptance_run_id, check_command=False,
+    )
+    _fail(evidence["invocation"]["argv"][1:] == ["info", "--format", "{{json .}}"], "Docker info invocation mismatch")
+    observed = json.loads(Path(evidence["terminal"]["stdout_path"]).read_text())
+    _fail(isinstance(observed, dict) and observed == identity.get("docker_info"), "Docker info identity/output mismatch")
+    return observed
+
+
 def _check_oci_namespace_policy(host: dict[str, Any], namespace_evidence: dict[str, Any] | None = None, daemon_remapping: bool = False, container_user: str = "") -> None:
     for field in ("PidMode", "IpcMode", "UTSMode", "UsernsMode", "CgroupnsMode"):
-        value = str(host.get(field) or "").lower()
+        value = str(host.get(field) or "").strip().lower()
         _fail(value != "host" and value != "shared" and not value.startswith(("container:", "ns:")), f"host/shared OCI namespace mode for {field}: {host.get(field)}")
     try:
         _verify_userns_confinement(host, namespace_evidence, daemon_remapping, container_user)
@@ -1539,7 +1553,8 @@ def _check_oci_runtime_evidence(runtime: dict[str, Any], acceptance_run_id: str,
     host = inspection.get("HostConfig") or {}
     state = inspection.get("State") or {}
     namespace_evidence = runtime.get("namespace_evidence") or {}
-    _fail(namespace_evidence.get("pid") == state.get("Pid") and (inspection_record.get("namespace_evidence") or {}).get("pid") == state.get("Pid"), "OCI namespace PID mismatch")
+    _fail(namespace_evidence == inspection_record.get("namespace_evidence"), "OCI namespace evidence snapshot mismatch")
+    _fail(namespace_evidence.get("pid") == state.get("Pid"), "OCI namespace PID mismatch")
     expected_namespace = {
         "network_mode": host.get("NetworkMode"), "pid_mode": host.get("PidMode"), "ipc_mode": host.get("IpcMode"),
         "uts_mode": host.get("UTSMode"), "userns_mode": host.get("UsernsMode"), "cgroupns_mode": host.get("CgroupnsMode"),
@@ -1573,8 +1588,11 @@ def _check_oci_runtime_evidence(runtime: dict[str, Any], acceptance_run_id: str,
     cidfile = Path(runtime.get("cidfile_path", ""))
     _fail(cidfile.is_absolute() and cidfile.is_file() and cidfile.read_text().strip() == container_id, "OCI cidfile container identity mismatch")
     _fail("--cidfile" in launch_argv[:image_index] and launch_argv[launch_argv.index("--cidfile") + 1] == str(cidfile), "OCI launch cidfile binding mismatch")
+    group_add = [launch_argv[index + 1] for index, argument in enumerate(launch_argv[:image_index]) if argument == "--group-add" and index + 1 < image_index]
     host = inspection.get("HostConfig") or {}
-    _check_oci_namespace_policy(host, runtime.get("namespace_evidence"), _docker_userns_remapping((runtime.get("runtime_identity") or {}).get("docker_info") or {}), str(inspected_config.get("User") or ""))
+    _fail(group_add == runtime.get("container_groups") == (host.get("GroupAdd") or []), "OCI supplementary group evidence mismatch")
+    docker_info = _authenticated_docker_info(runtime, acceptance_run_id)
+    _check_oci_namespace_policy(host, runtime.get("namespace_evidence"), _docker_userns_remapping(docker_info), str(inspected_config.get("User") or ""))
     _fail(host.get("NetworkMode") == "none" and host.get("ReadonlyRootfs") is True, "OCI network/rootfs confinement mismatch")
     _fail(host.get("Privileged") is False and not host.get("CapAdd"), "OCI unexpected privilege/capability")
     _fail("ALL" in (host.get("CapDrop") or []), "OCI capability confinement mismatch")
@@ -2738,8 +2756,10 @@ def _check_stress_concurrency(
                 if evaluation_platforms is not None and expected_clock_domain is not None:
                     platform = evaluation_platforms.get(run["platform_id"])
                     _fail(platform is not None and platform.get("host") == clock_domain["host"] and platform.get("host_id") == clock_domain["host_id"], f"stress worker clock domain mismatch for {behavior_id}:{run['run_id']}")
+                process_id = raw.get("process_id")
+                _fail(isinstance(process_id, int) and not isinstance(process_id, bool) and process_id > 0 and process_id == target_process_id and worker.get("process_id") == process_id, f"stress worker process identity mismatch for {behavior_id}:{run['run_id']}")
                 time_namespace = worker.get("time_namespace")
-                _fail(isinstance(time_namespace, str) and bool(time_namespace) and time_namespace == raw.get("time_namespace"), f"stress worker time namespace evidence mismatch for {behavior_id}:{run['run_id']}")
+                _fail(isinstance(time_namespace, str) and bool(time_namespace) and time_namespace == raw.get("time_namespace") == execution["terminal"].get("process_namespaces", {}).get("time"), f"stress worker time namespace evidence mismatch for {behavior_id}:{run['run_id']}")
                 time_namespaces.add(time_namespace)
                 intervals.append((raw["started_monotonic_ns"], raw["ended_monotonic_ns"]))
             _fail(len(time_namespaces) == 1, f"stress workers do not share a Linux time namespace for {behavior_id}")
@@ -4804,6 +4824,49 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
     loads = []
     downloads = []
 
+    class LexicalScope(dict):
+        def __init__(self, parent):
+            super().__init__()
+            self.parent = parent
+            self.declared = set()
+
+        def get(self, name, default=None):
+            if dict.__contains__(self, name):
+                return dict.get(self, name)
+            return self.parent.get(name, default)
+
+        def __getitem__(self, name):
+            if dict.__contains__(self, name):
+                return dict.__getitem__(self, name)
+            return self.parent[name]
+
+        def __contains__(self, name):
+            return dict.__contains__(self, name) or name in self.parent
+
+        def declare(self, name):
+            dict.pop(self, name, None)
+            self.declared.add(name)
+
+        def fork(self):
+            scope = LexicalScope(self.parent)
+            scope.update(self)
+            scope.declared = set(self.declared)
+            return scope
+
+    def copy_scope(constants):
+        return constants.fork() if isinstance(constants, LexicalScope) else dict(constants)
+
+    def function_scope(node, parent):
+        scope = LexicalScope(parent)
+        arguments = node.args
+        for parameter in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs, arguments.vararg, arguments.kwarg]:
+            if parameter is not None:
+                scope[parameter.arg] = None
+        if isinstance(node.body, list):
+            for name in bound_names(node.body):
+                scope[name] = None
+        return scope
+
     def http_marker(node: python_ast.AST, constants: dict[str, Any]) -> tuple[str, str] | None:
         if not isinstance(node, python_ast.Name):
             return None
@@ -4856,6 +4919,10 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             value = constants.get(node.id)
             if isinstance(value, tuple) and len(value) == 3 and value[0] == "http-alias":
                 return value[1], value[2]
+        elif isinstance(node, python_ast.Call):
+            constructor = http_constructor(node, constants)
+            if constructor is not None:
+                return constructor[1], constructor[2]
         elif isinstance(node, python_ast.Attribute):
             marker = http_attribute(node.value, constants)
             if marker is not None:
@@ -4938,12 +5005,12 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return
         for child in python_ast.iter_child_nodes(node):
             if isinstance(child, python_ast.Lambda):
-                visit_expression(child.body, {})
+                visit_expression(child.body, function_scope(child, constants))
             else:
                 visit_expression(child, constants)
 
     def visit_comprehension(node: python_ast.AST, constants: dict[str, Any]) -> None:
-        local = dict(constants)
+        local = copy_scope(constants)
         for index, generator in enumerate(node.generators):
             visit_expression(generator.iter, constants if index == 0 else local)
             assign(generator.target, None, local)
@@ -5012,14 +5079,15 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         return names
 
     def branch(bodies: list[list[python_ast.stmt]], constants: dict[str, Any], include_incoming: bool = False) -> None:
-        scopes = [dict(constants)] if include_incoming else []
+        scopes = [copy_scope(constants)] if include_incoming else []
         for body in bodies:
-            scope = dict(constants)
+            scope = copy_scope(constants)
             process(body, scope)
             scopes.append(scope)
         merge(scopes, constants)
 
-    def process(body: list[python_ast.stmt], constants: dict[str, Any]) -> None:
+    def process(body: list[python_ast.stmt], constants: dict[str, Any], function_parent=None) -> None:
+        deferred = []
         for node in body:
             if isinstance(node, (python_ast.FunctionDef, python_ast.AsyncFunctionDef)):
                 for decorator in node.decorator_list:
@@ -5028,13 +5096,13 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     if default is not None:
                         visit_expression(default, constants)
                 assign(python_ast.Name(id=node.name, ctx=python_ast.Store()), None, constants)
-                function_constants = {key: value for key, value in constants.items() if isinstance(value, tuple) and len(value) == 3 and value[0] == "http-alias"}
-                process(node.body, function_constants)
+                parent = constants if function_parent is None else function_parent
+                deferred.append((node, function_scope(node, parent)))
             elif isinstance(node, python_ast.ClassDef):
                 for decorator in node.decorator_list:
                     visit_expression(decorator, constants)
                 assign(python_ast.Name(id=node.name, ctx=python_ast.Store()), None, constants)
-                process(node.body, {})
+                process(node.body, LexicalScope(constants), function_parent=constants)
             elif isinstance(node, (python_ast.Import, python_ast.ImportFrom)):
                 for alias in node.names:
                     if alias.name == "*":
@@ -5075,7 +5143,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             elif isinstance(node, (python_ast.For, python_ast.AsyncFor)):
                 visit_expression(node.iter, constants)
                 incoming = dict(constants)
-                scope = dict(constants)
+                scope = copy_scope(constants)
                 for name in bound_names([*node.body, *node.orelse]):
                     scope[name] = None
                 assign(node.target, None, scope)
@@ -5087,7 +5155,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             elif isinstance(node, python_ast.While):
                 visit_expression(node.test, constants)
                 incoming = dict(constants)
-                scope = dict(constants)
+                scope = copy_scope(constants)
                 for name in bound_names([*node.body, *node.orelse]):
                     scope[name] = None
                 process(node.body, scope)
@@ -5097,12 +5165,12 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 merge([incoming, scope, alternate], constants)
             elif isinstance(node, (python_ast.Try, getattr(python_ast, "TryStar", python_ast.Try))):
                 scopes = []
-                body_scope = dict(constants)
+                body_scope = copy_scope(constants)
                 process(node.body, body_scope)
                 process(node.orelse, body_scope)
                 scopes.append(body_scope)
                 for handler in node.handlers:
-                    scope = dict(constants)
+                    scope = copy_scope(constants)
                     if handler.name:
                         scope[handler.name] = None
                     if handler.type is not None:
@@ -5122,7 +5190,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 visit_expression(node.subject, constants)
                 bodies = []
                 for case in node.cases:
-                    scope = dict(constants)
+                    scope = copy_scope(constants)
                     for name in python_ast.walk(case.pattern):
                         if isinstance(name, python_ast.MatchAs) and name.name:
                             scope[name.name] = None
@@ -5136,14 +5204,17 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     bodies.append(scope)
                 merge([dict(constants), *bodies], constants)
             elif isinstance(node, (python_ast.Global, python_ast.Nonlocal)):
-                for name in node.names:
-                    constants[name] = None
+                if isinstance(constants, LexicalScope):
+                    for name in node.names:
+                        constants.declare(name)
             else:
                 for child in python_ast.iter_child_nodes(node):
                     if isinstance(child, python_ast.Lambda):
-                        visit_expression(child.body, {})
+                        visit_expression(child.body, function_scope(child, constants))
                     elif isinstance(child, python_ast.expr):
                         visit_expression(child, constants)
+        for function, scope in deferred:
+            process(function.body, scope)
 
     process(tree.body, {})
     return loads, downloads
@@ -6258,9 +6329,9 @@ def _check_independent_source_input(source_path: str, digest: str, data: dict[st
     _fail(False, f"production source input is outside tracked/sealed sources for {source_path}")
 
 
-def _production_activity_inputs(trace_path: Path, cwd: Path, argv: list[str], preexisting_paths: set[str] | None = None) -> tuple[dict[str, list[str]], set[str], set[str]]:
+def _production_activity_inputs(trace_path: Path, cwd: Path, argv: list[str], preexisting_paths: set[str] | None = None, initial_symlinks: dict[str, str] | None = None, initial_symlink_inodes: dict[str, list[int]] | None = None, initial_non_symlinks: list[str] | None = None) -> tuple[dict[str, list[str]], set[str], set[str]]:
     try:
-        closure = read_activity_trace(trace_path, cwd, preexisting_paths)
+        closure = read_activity_trace(trace_path, cwd, preexisting_paths, initial_symlinks, initial_symlink_inodes, initial_non_symlinks)
     except (OSError, ValueError) as error:
         raise ParityError(f"invalid production activity trace: {error}") from error
     trusted_roots = ("/bin", "/sbin", "/lib", "/lib64", "/usr", "/etc", "/proc", "/sys", "/dev")
@@ -6295,7 +6366,8 @@ def _check_production_source_closure(record: dict[str, Any], method: dict[str, A
         _check_independent_source_input(source_path, digest, data, prior_outputs)
     invocation = evidence["invocation"]
     preexisting_paths = {str(Path(record["root"]) / entry["path"]) for entry in record["before_entries"]}
-    closure, activity_inputs, activity_metadata_inputs = _production_activity_inputs(Path(invocation["activity_trace"]["path"]), Path(invocation["cwd"]), invocation["argv"], preexisting_paths)
+    activity = invocation["activity_trace"]
+    closure, activity_inputs, activity_metadata_inputs = _production_activity_inputs(Path(activity["path"]), Path(invocation["cwd"]), invocation["argv"], preexisting_paths, activity["symlinks"], activity["symlink_inodes"], activity["non_symlinks"])
     root = Path(record["root"])
     declared_dependency_file = record.get("dependency_file")
     for value in [*closure["outputs"], *closure["mutations"]]:
@@ -6378,6 +6450,7 @@ def _check_container_build_command(build_execution: dict[str, Any], build: dict[
     invocation = build_execution["invocation"]
     argv = invocation["argv"]
     identity = build["runtime_identity"]
+    _authenticated_docker_info(build, build["acceptance_run_id"])
     label = build.get("image_id", build["image_reference"])
     _fail(invocation["executable_path"] == identity["docker_cli_path"] and invocation["executable_digest"] == identity["docker_cli_digest"], f"container builder executable identity mismatch for {label}")
     if argv[1:3] == ["buildx", "build"]:
@@ -6417,17 +6490,21 @@ def _check_container_build_command(build_execution: dict[str, Any], build: dict[
         _fail(option_values("--builder") == expected_builder, f"buildx builder argument mismatch for {label}")
         expected_target = [build["target"]] if build.get("target") is not None else []
         _fail(option_values("--target") == expected_target, f"buildx target argument mismatch for {label}")
-        if build.get("builder") is not None:
-            inspection = build["runtime_executions"].get("builder_inspect")
-            _fail(isinstance(inspection, dict), f"buildx builder inspection missing for {label}")
-            builder_evidence = _check_execution(
-                {"execution": inspection}, build["parent_execution_id"],
-                acceptance_run_id=build["acceptance_run_id"], check_command=False,
-            )
-            _fail(builder_evidence["invocation"]["argv"][1:] == ["buildx", "inspect", build["builder"]], f"buildx builder inspection argv mismatch for {label}")
-            _fail(builder_evidence["terminal"]["ended_monotonic_ns"] <= build_execution["invocation"]["started_monotonic_ns"], f"buildx builder proof is not pre-build for {label}")
-            driver_output = Path(builder_evidence["terminal"]["stdout_path"]).read_text()
-            _fail(re.search(r"(?m)^Driver:\s*docker\s*$", driver_output) is not None and build.get("builder_driver") == "docker", f"buildx builder driver is not local for {label}")
+        expected_stage = docker_target_stage(Path(build["definition_path"]).read_text(), build.get("build_args", {}), build.get("target"))
+        _fail(build.get("target_stage") == expected_stage, f"container target stage provenance mismatch for {label}")
+        inspection = build["runtime_executions"].get("builder_inspect")
+        _fail(isinstance(inspection, dict), f"buildx builder inspection missing for {label}")
+        builder_evidence = _check_execution(
+            {"execution": inspection}, inspection["parent_execution_id"],
+            acceptance_run_id=build["acceptance_run_id"], check_command=False,
+        )
+        _fail(builder_evidence["invocation"]["argv"][1:] == ["buildx", "inspect", *expected_builder], f"buildx builder inspection argv mismatch for {label}")
+        _fail(builder_evidence["terminal"]["ended_monotonic_ns"] <= build_execution["invocation"]["started_monotonic_ns"], f"buildx builder proof is not pre-build for {label}")
+        builder_output = Path(builder_evidence["terminal"]["stdout_path"]).read_text()
+        builder_name = re.search(r"(?m)^Name:\s*(\S+)\s*$", builder_output)
+        _fail(builder_name is not None and builder_name.group(1) == build.get("effective_builder"), f"buildx effective builder identity mismatch for {label}")
+        _fail(build.get("builder") is None or build["builder"] == build.get("effective_builder"), f"buildx selected/effective builder mismatch for {label}")
+        _fail(re.search(r"(?m)^Driver:\s*docker\s*$", builder_output) is not None and build.get("builder_driver") == "docker", f"buildx builder driver is not local for {label}")
         _fail(option_values("--output") == [f"type=oci,dest={build['oci_archive_path']}"], f"buildx output identity mismatch for {label}")
         _fail(build_execution["invocation"]["started_wall_ns"] <= archive_mtime <= build_execution["terminal"]["ended_wall_ns"], f"buildx output freshness mismatch for {label}")
         return

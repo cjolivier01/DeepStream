@@ -1202,7 +1202,7 @@
           "type": "array", "minItems": 2, "maxItems": 2,
           "items": {
             "type": "object",
-            "required": ["run_id", "backend", "execution_id", "raw_digest", "ready_wall_ns", "started_wall_ns", "ended_wall_ns", "coordinator_ready_wall_ns", "coordinator_started_wall_ns", "coordinator_ended_wall_ns", "coordinator_process_id", "time_namespace", "coordinator_ready_execution", "coordinator_spawn_execution", "coordinator_completion_execution"],
+            "required": ["run_id", "backend", "execution_id", "raw_digest", "ready_wall_ns", "started_wall_ns", "ended_wall_ns", "coordinator_ready_wall_ns", "coordinator_started_wall_ns", "coordinator_ended_wall_ns", "coordinator_process_id", "process_id", "time_namespace", "coordinator_ready_execution", "coordinator_spawn_execution", "coordinator_completion_execution"],
             "properties": {
               "run_id": { "type": "string", "minLength": 1 },
               "backend": { "type": "string", "enum": ["amd", "nvidia"] },
@@ -1215,6 +1215,7 @@
               "coordinator_started_wall_ns": { "type": "integer", "minimum": 0 },
               "coordinator_ended_wall_ns": { "type": "integer", "minimum": 1 },
               "coordinator_process_id": { "type": "integer", "minimum": 1 },
+              "process_id": { "type": "integer", "minimum": 1 },
               "time_namespace": { "type": "string", "minLength": 1 },
               "coordinator_ready_execution": { "$ref": "#/$defs/execution_record" },
               "coordinator_spawn_execution": { "$ref": "#/$defs/execution_record" },
