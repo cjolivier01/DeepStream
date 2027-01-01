@@ -2405,7 +2405,8 @@ target chains, and recursive tool/runtime search locations. Relative search
 entries anchor at the execution cwd, and symlinked directory targets are scanned
 with device/inode cycle protection without traversing virtual filesystems or
 unrelated root/home trees. Pathname metadata operations follow or preserve the
-final symlink according to their syscall flags. `linkat(AT_SYMLINK_FOLLOW)`
+final symlink according to their syscall flags; a trailing slash or `/.` forces
+directory-link traversal even with `O_NOFOLLOW`. `linkat(AT_SYMLINK_FOLLOW)`
 charges the source target, and `openat2` honors `RESOLVE_IN_ROOT` and
 `RESOLVE_BENEATH`, rejects disabled symlink/magic-link traversal, and fails
 closed for `RESOLVE_NO_XDEV` without mount evidence. Replay across confined mount
@@ -2522,10 +2523,11 @@ local config ID and ordered diff IDs equal that layout. `--pull=false` alone is
 not local-base or registry-confinement proof. The same proof covers external
 images named by `COPY --from` and `RUN --mount from=`. Dockerfile instructions
 are parsed case-insensitively as logical lines with token-preserving
-continuations and quote/arithmetic/command-substitution-aware heredoc
+continuations and quote/arithmetic/parameter/command-substitution-aware heredoc
 boundaries. Delimiters support escapes, punctuation, parentheses, mixed quoting,
 literal dollars that start no expansion, and shell double-quote backslash rules
-that preserve ordinary escaped characters. Stage aliases and targets are
+that preserve ordinary escaped characters. Docker `$$` image-reference expansion
+resolves to the selected image. Stage aliases and targets are
 case-insensitive. External-image expansion follows quoted and empty ARG defaults,
 the `-`, `:-`, `+`, and `:+` operators, balanced nested defaults with suffixes,
 stage-local declarations,
@@ -2660,8 +2662,11 @@ change. Parameters, imports, and local assignments shadow outer clients;
 writers use finite conservative reaching-value unions rather than oscillating,
 and every reachable HTTP marker is evaluated for compatible call and constructor
 interpretations. Assigned `Session`, `Client`, and `AsyncClient` attributes retain
-constructor markers, and mixed `request`/`get` calls select the actual URL
-argument without treating a positional HTTP verb as a download URL.
+constructor markers, with constructor objects distinguished from instances so
+unbound methods skip their receiver argument. Conditional constructors and
+context managers preserve markers. Mixed `request`/`get` calls select the actual
+URL argument, resolving method constants including `TRACE` and `CONNECT` without
+treating an HTTP verb as a download URL.
 Comprehension targets stay comprehension-local, loop-else bodies retain lexical
 parents, and methods and class-body lambdas skip every class namespace.
 `httpx.AsyncClient` is recognized in direct, aliased, constructor-bound, and

@@ -332,6 +332,7 @@ def _docker_heredocs(declaration: str) -> list[tuple[str, bool]]:
     command_parentheses = 0
     arithmetic_parentheses = 0
     arithmetic_brackets = 0
+    parameter_braces = 0
     index = 0
 
     def delimiter_word(cursor: int) -> tuple[str, int, bool]:
@@ -444,8 +445,19 @@ def _docker_heredocs(declaration: str) -> list[tuple[str, bool]]:
             arithmetic_brackets = 1
             index += 2
             continue
+        if parameter_braces:
+            if character == "{":
+                parameter_braces += 1
+            elif character == "}":
+                parameter_braces -= 1
+            index += 1
+            continue
         if declaration.startswith("$(", index):
             command_parentheses = 1
+            index += 2
+            continue
+        if declaration.startswith("${", index):
+            parameter_braces = 1
             index += 2
             continue
         if not declaration.startswith("<<", index):
@@ -571,10 +583,8 @@ def _docker_expand(value: str, arguments: Mapping[str, str | None], require_reso
 
     expanded = []
     index = 0
-    literal_dollar = "\0"
     while index < len(value):
         if value.startswith("$$", index):
-            expanded.append(literal_dollar)
             index += 2
             continue
         if value.startswith("${", index):
@@ -605,7 +615,7 @@ def _docker_expand(value: str, arguments: Mapping[str, str | None], require_reso
         if depth >= 32:
             raise ValueError(f"cyclic {label} expansion for {value}")
         return _docker_expand(expanded, arguments, require_resolved, label, depth + 1)
-    return expanded.replace(literal_dollar, "$")
+    return expanded
 
 
 def docker_stages(text: str, build_args: Mapping[str, str] | None = None, require_resolved: bool = False) -> list[dict[str, Any]]:

@@ -5274,6 +5274,43 @@ def test_followed_links_and_rooted_openat2_cannot_hide_outside_writes(tmp_path, 
         assert requested.read_text() == "original"
 
 
+def test_trailing_dot_openat2_follows_directory_link(tmp_path):
+    manifest, manifest_path = _compile_production_fixture(tmp_path)
+    method = manifest["methods"][0]
+    method_root = Path(method["root"])
+    repository = Path(manifest["repository_root"])
+    outside_root = tmp_path / "outside-root"
+    link = method_root / "sub" / "link"
+    source_path, source_digest = next(iter(method["source_inputs"].items()))
+    requested = str(method_root.relative_to(tmp_path) / "sub" / "link") + "/."
+    script = (
+        "import ctypes,os; from pathlib import Path; "
+        f"Path({str(source_path)!r}).read_bytes(); "
+        f"os.makedirs({str(outside_root)!r},exist_ok=True); "
+        f"os.makedirs({str(link.parent)!r},exist_ok=True); "
+        f"Path({str(outside_root / 'victim')!r}).write_text('original'); "
+        f"os.symlink(os.path.relpath({str(outside_root)!r},{str(link.parent)!r}),{str(link)!r}); "
+        f"rootfd = os.open({str(tmp_path)!r}, os.O_RDONLY | os.O_DIRECTORY); "
+        "how_type = type('Openat2', (ctypes.Structure,), {'_fields_': [('flags', ctypes.c_ulonglong), ('mode', ctypes.c_ulonglong), ('resolve', ctypes.c_ulonglong)]}); "
+        "how = how_type(os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, 0, 16); "
+        f"fd = libc.syscall(437, rootfd, os.fsencode({requested!r}), ctypes.byref(how), 24) if (libc := ctypes.CDLL(None, use_errno=True)) else None; "
+        "assert fd >= 0, ctypes.get_errno(); "
+        f"os.unlink({str(link)!r}); "
+        "victim = os.open('victim', os.O_WRONLY | os.O_TRUNC, dir_fd=fd); "
+        "os.close(victim); os.close(fd); os.close(rootfd)"
+    )
+    method.update({
+        "id": "build-amd-trailing-dot-openat2", "method_type": "auxiliary", "operation": "install-assets",
+        "argv": ["/bin/sh", "-c", shlex.join(["/usr/bin/python3", "-c", script])], "source_inputs": {source_path: source_digest}, "outputs": {},
+    })
+    method.pop("dependency_file")
+    method.pop("link_inputs")
+    manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+    with pytest.raises(ValueError, match="wrote outside its declared root"):
+        run_production(manifest_path)
+    assert (outside_root / "victim").read_text() == ""
+
+
 def test_directory_rename_preserves_symlink_cwd_and_dirfd_state(tmp_path):
     for mode in ("cwd", "dirfd"):
         case_root = tmp_path / mode
@@ -10886,6 +10923,10 @@ def test_docker_syntax_preserves_token_and_stage_identity():
     literal_unquoted = 'FROM scratch\nRUN <<$\necho hi\n$\nCOPY --from=busybox /a /b\n'
     assert docker_external_image_references(literal_double) == ["busybox"]
     assert docker_external_image_references(literal_unquoted) == ["busybox"]
+    parameter_word = "FROM busybox\nRUN echo ${X:-<<RUN }\nCOPY --from=debian:12 /etc/os-release /os-release\nRUN\n"
+    assert docker_external_image_references(parameter_word) == ["busybox", "debian:12"]
+    assert docker_stages("FROM $$busybox\n", require_resolved=True)[0]["image"] == "busybox"
+    assert docker_external_image_references("FROM scratch\nCOPY --from=$$busybox /a /b\n") == ["busybox"]
     nested = "ARG OTHER=debian:12\nARG BASE=\nFROM ${BASE:-$OTHER}\n"
     assert docker_stages(nested, require_resolved=True)[0]["image"] == "debian:12"
     assert docker_stages(nested.replace("$OTHER", "${OTHER}"), require_resolved=True)[0]["image"] == "debian:12"
@@ -13240,6 +13281,52 @@ def test_http_constructor_attributes_and_mixed_method_interpretations():
     )
     _, downloads = _python_dynamic_inventory("mixed_methods.py", mixed)
     assert [(download["url"], download["expression"]) for download in downloads] == [(None, "PAYLOAD_URL")]
+
+
+def test_http_unbound_and_conditional_client_forms():
+    unbound = (
+        "import httpx, requests\n"
+        "Client = httpx.Client\n"
+        "client = Client()\n"
+        "fetch = Client.get\n"
+        "fetch(client, 'https://example.invalid/unbound.bin')\n"
+        "Session = requests.Session\n"
+        "session = Session()\n"
+        "request = Session.request\n"
+        "request(session, 'GET', PAYLOAD_URL)\n"
+    )
+    _, downloads = _python_dynamic_inventory("unbound_clients.py", unbound)
+    assert [(download["url"], download["expression"]) for download in downloads] == [
+        ("https://example.invalid/unbound.bin", "'https://example.invalid/unbound.bin'"),
+        (None, "PAYLOAD_URL"),
+    ]
+    conditional = (
+        "import os, requests, httpx\n"
+        "x = (requests.Session if os.environ.get('USE_REQUESTS') else httpx.Client)()\n"
+        "x.get('https://example.invalid/conditional-callable.bin')\n"
+        "client = httpx.Client()\n"
+        "with (requests.Session() if os.environ.get('USE_REQUESTS') else httpx.Client()) as manager:\n"
+        "    manager.get('https://example.invalid/conditional-context.bin')\n"
+        "with client as bound:\n"
+        "    bound.get('https://example.invalid/bound-context.bin')\n"
+    )
+    _, downloads = _python_dynamic_inventory("conditional_clients.py", conditional)
+    assert {download["url"] for download in downloads} == {
+        "https://example.invalid/conditional-callable.bin",
+        "https://example.invalid/conditional-context.bin",
+        "https://example.invalid/bound-context.bin",
+    }
+    filtered = (
+        "import os, requests\n"
+        "A_METHOD = 'GET'\n"
+        "fetch = requests.request if os.environ.get('USE_REQUEST') else requests.get\n"
+        "fetch(A_METHOD, PAYLOAD_URL)\n"
+        "fetch('TRACE', PAYLOAD_URL)\n"
+        "fetch('CONNECT', PAYLOAD_URL)\n"
+    )
+    _, downloads = _python_dynamic_inventory("filtered_methods.py", filtered)
+    assert len(downloads) == 3
+    assert all(download["url"] is None and download["expression"] == "PAYLOAD_URL" for download in downloads)
 
 
 def test_http_aliases_reanalyze_module_and_converge_competing_writers():

@@ -590,6 +590,7 @@ def read_activity_trace(
         if no_xdev:
             raise ValueError("RESOLVE_NO_XDEV requires mount identity evidence")
         candidate = Path(value)
+        follow_required = value.endswith(("/.", "/"))
         root = None
         if in_root or beneath:
             if dirfd == "AT_FDCWD":
@@ -638,7 +639,7 @@ def read_activity_trace(
                 if pid not in working_directories or working_directories[pid]["cwd"] is None:
                     raise ValueError(f"cannot establish cwd ancestry for PID {pid}: {value}")
                 candidate = working_directories[pid]["cwd"] / candidate
-        return resolve_filesystem_path(candidate, preserve_final, root=root, in_root=in_root, no_symlinks=no_symlinks, no_magiclinks=no_magiclinks)
+        return resolve_filesystem_path(candidate, preserve_final and not follow_required, root=root, in_root=in_root, no_symlinks=no_symlinks, no_magiclinks=no_magiclinks)
 
     def mutate(pid: str, value: str, dirfd: str = "AT_FDCWD", follow_final: bool = False) -> str:
         nonlocal ordinal
