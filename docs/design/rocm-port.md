@@ -205,6 +205,8 @@ require `/dev/kfd` and `/dev/dri`, and NVIDIA CUDA/TensorRT/
 VPI/NVML/GLVND-driver/`libnvcuvid` dependencies and aliased NVIDIA resolved
 paths fail on AMD. NVIDIA workers instead require `/dev/nvidiactl`,
 `/dev/nvidia-uvm`, a numbered NVIDIA device, and their validated CUDA closure.
+The OCI runner enumerates those host devices itself, records requested and
+inspected device identities, and rejects simultaneous AMD/NVIDIA selection.
 Wheels are opened as ZIP files: `RECORD`, `METADATA`,
 `WHEEL`, PEP 440 versions, ABI/platform tags, dependencies,
 RPATHs, and every native ELF member are recomputed. Every native wheel is also
@@ -216,12 +218,14 @@ dependencies resolve against those extracted physical members while retaining
 namespace packages even without `top_level.txt`, and loaded native paths must
 belong to the manifested wheel. Every transitive pure-Python file and namespace
 path must likewise belong to that extraction or an exact digest-reviewed
-`system-python` file/tree; unreviewed modules and NVIDIA package paths fail.
+`system-python` file/tree, including regular files beneath a reviewed tree;
+unreviewed modules and NVIDIA package paths fail.
 Install roots and archives are exhaustively
 walked, including empty directories and root-confined links; special files and
-omissions/additions fail. Every manifest wheel's filename tags are checked
-against the target host even when it is dependency-free or absent from the
-wheelhouse resolver. Backend local versions are required only for first-party
+omissions/additions fail. Every manifest wheel's expanded filename tag set must
+exactly equal its declared `WHEEL` tags and is checked against the target host,
+even when it is dependency-free or absent from the wheelhouse resolver;
+Cartesian-product tag injection fails. Backend local versions are required only for first-party
 projects; third-party pure and native wheels retain their valid upstream PEP 440
 identity and physical digest.
 
@@ -2360,20 +2364,28 @@ paths. Chmod and empty-directory removal therefore fail independently of the
 producer's matching checks. Explicit `compilation`, `auxiliary`, and `package`
 method types replace name-based security decisions. Each method records a
 digest-bound `strace` activity envelope, including descendant executable
-identities and actual read-before-write inputs. Auxiliary methods declare a
-positive operation (`native-finalize`, `wheel-build`, `install-assets`,
-`link-assets`, `metadata`, or `archive-package`) and reconcile the same actual
-input closure; link/metadata-only methods may have no file inputs.
+identities and actual read-before-write inputs. Process creation carries cwd
+ancestry across `fork`/`vfork`/`clone`/`clone3`; `CLONE_FS` shares subsequent
+cwd changes, other children receive a copy, and unknown relative ancestry fails
+closed. Content reads are distinct from metadata-only `stat` dependencies:
+builders require content consumption, while chmod/link operations may declare
+metadata-only dependencies. Auxiliary methods declare a positive operation
+(`native-finalize`, `wheel-build`, `install-assets`, `link-assets`, `metadata`,
+or `archive-package`) and reconcile the same actual input closure;
+link/metadata-only methods may have no file inputs. Shell command substitution
+is rejected, and every descendant executable must belong to the declared
+operation or the compiler's assembler/linker frontend chain, so script and ELF
+wrappers cannot smuggle another driver into the build.
 Every compilation executes a physical ELF compiler directly without an
 interpreter/wrapper, emits a fresh dependency file, and reconciles actual
 compiler/link inputs with canonical tracked, gitlink, sealed dependency,
-reviewed object, or prior-production sources. Response files are recursively
-expanded with cycle checks, and direct objects, linker scripts, specs, and
-`-l`/`-L`/`-Wl`/`-Xlinker` selections are matched to observed reads. Decoy
-declarations, hidden static objects/archives, unlisted auxiliary compilers, and
-renamed compilation methods fail. Tracked native-wheel builders retain their
-real direct-compiler path, including generated temporary sources and the full
-assembler/linker descendant chain. A no-op driver with pre-materialized artifacts or an unchanged preexisting declared symlink fails. The confined driver uses
+reviewed object, or prior-production sources. Driver and linker-owned response
+files are recursively expanded with cycle checks, and direct or bare objects,
+archives, linker scripts, specs, and `-l`/`-L`/`-Wl`/`-Xlinker` selections are
+matched to observed reads. Decoy declarations, hidden static objects/archives,
+unlisted auxiliary compilers, and renamed compilation methods fail. Tracked
+native-wheel builders retain their real direct-compiler path, including
+generated temporary sources and the full assembler/linker descendant chain. A no-op driver with pre-materialized artifacts or an unchanged preexisting declared symlink fails. The confined driver uses
 a separately built tools image containing its Python/compiler toolchain, with
 repository paths mapped explicitly between container and host for validation.
 
@@ -2415,7 +2427,12 @@ with both records. Pure OCI and hybrid inputs are independently normalized,
 inspected again under the recorded image/manifest constraints, compared for
 complete config/layer/rootfs identity, and subjected to the same native
 dependency and preload closure before Docker metadata is accepted. Repeated
-validation and archive substitution cannot bypass that comparison. Logical loader paths resolve multi-level
+validation and archive substitution cannot bypass that comparison. Every OCI
+run has a physical archive/layout and native closure: daemon-resident images
+are exported with a runner-issued `docker image save --output` execution and
+reinspected, while input archives retain their load evidence. Post-cleanup
+absence uses the same Docker CLI path and digest as the runtime, with the full
+`container inspect` argv and expected nonzero result. Logical loader paths resolve multi-level
 rootfs symlinks to regular content, with dangling, cyclic, or non-regular
 preload/cache targets rejected; an image with no `/etc` entry simply has no
 cache or preload. Every validation run carrying `oci_runtime` receives the full
@@ -2488,7 +2505,9 @@ content semantics are derived from each regex match's own source position, so
 documentation-first/download-second non-archive and mutable URLs cannot bypass
 offline evidence. Shell continuations are folded before associating URLs and
 image references with `curl`, `wget`, `docker pull`, and other download commands;
-continued non-archive payloads require sealed file evidence. Git clone instructions are parsed with their destination,
+continued non-archive payloads require sealed file evidence. Download variables
+use line-scoped reaching assignments or the typed resolver, expand Docker image
+identities, and fail closed when their values are unresolved. Git clone instructions are parsed with their destination,
 branch/tag, `cd`/`git -C`, and checkout sequence. Default HEAD and conflicting
 checkouts fail; every selected revision must equal the locked commit, with tags
 resolved only through the callsite's typed revision mapping and bound into the
@@ -2617,11 +2636,13 @@ Then run the complete ledger, including:
   binds both raw worker digests and execution IDs, exact barrier participants,
   and coordinator wall-clock ready/start/end intervals. Each worker's host-local
   session start/end must equal its validated invocation/terminal wall timestamps.
-  Independent coordinator spawn/completion observations bind the same process ID
-  and supply the timestamps used for barrier ordering and overlap, so cross-host
-  clock skew cannot manufacture overlap. The common barrier must precede both
-  coordinator-observed starts and those intervals must have strictly positive
-  overlap. Worker monotonic timestamps remain scoped to each worker's own execution;
+  Runner-issued ready, barrier-release, spawn, and completion executions bind the
+  coordinator and target process IDs, exact observation code/output, parent
+  executions, and observed timestamps. These executions join the global census
+  and executable allowlist, so session JSON cannot forge coordinator time. The
+  common barrier must precede both coordinator-observed starts and those
+  intervals must have strictly positive overlap; cross-host clock skew cannot
+  manufacture overlap. Worker monotonic timestamps remain scoped to each worker's own execution;
   monotonic values are never compared across distinct physical hosts. The
   intentional two-second/100-cycle workload is unchanged, and serialized workers
   fail even when each worker passes its own duration checks.

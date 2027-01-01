@@ -323,14 +323,19 @@ def _trace_string(value: str) -> str:
 
 def read_activity_trace(path: Path, cwd: Path) -> dict[str, list[str]]:
     initial_cwd = Path(cwd).resolve(strict=True)
-    working_directories: dict[str, Path] = {}
+    working_directories: dict[str, dict[str, Path]] = {}
     pending: dict[tuple[str, str], str] = {}
     reads: dict[str, int] = {}
+    metadata_inputs: dict[str, int] = {}
     writes: dict[str, int] = {}
     first_write: set[str] = set()
     directories: set[str] = set()
     executions: dict[str, int] = {}
     ordinal = 0
+
+    def note_pid(pid: str) -> None:
+        if not working_directories:
+            working_directories[pid] = {"cwd": initial_cwd}
 
     def resolve(pid: str, value: str, dirfd: str = "AT_FDCWD") -> str:
         candidate = Path(value)
@@ -338,21 +343,27 @@ def read_activity_trace(path: Path, cwd: Path) -> dict[str, list[str]]:
             return str(candidate.resolve(strict=False))
         if dirfd != "AT_FDCWD":
             raise ValueError(f"relative dirfd path in activity trace: {value}")
-        return str((working_directories.get(pid, initial_cwd) / candidate).resolve(strict=False))
+        if pid not in working_directories:
+            raise ValueError(f"cannot establish cwd ancestry for PID {pid}: {value}")
+        return str((working_directories[pid]["cwd"] / candidate).resolve(strict=False))
 
+    process_syscalls = {"fork", "vfork", "clone", "clone3"}
+    pending_syscalls = {"execve", "execveat", "open", "openat", "openat2", "creat", "chdir", "fchdir", *process_syscalls}
     for line in Path(path).read_text().splitlines():
         unfinished = re.match(r"^(\d+)\s+([A-Za-z0-9_]+)\((.*)\s+<unfinished \.\.\.>$", line)
         if unfinished is not None:
             pid, syscall, arguments = unfinished.groups()
-            if syscall in {"execve", "execveat", "open", "openat", "openat2", "creat", "chdir", "fchdir"}:
+            note_pid(pid)
+            if syscall in pending_syscalls:
                 pending[(pid, syscall)] = arguments
             continue
         resumed = re.match(r"^(\d+)\s+<\.\.\.\s+([A-Za-z0-9_]+)\s+resumed>\).*\s+=\s+(.+)$", line)
         if resumed is not None:
             pid, syscall, result = resumed.groups()
+            note_pid(pid)
             arguments = pending.pop((pid, syscall), None)
             if arguments is None:
-                if syscall in {"execve", "execveat", "open", "openat", "openat2", "creat", "chdir", "fchdir"}:
+                if syscall in pending_syscalls:
                     raise ValueError(f"unpaired resumed syscall in activity trace: {line}")
                 continue
         else:
@@ -360,9 +371,19 @@ def read_activity_trace(path: Path, cwd: Path) -> dict[str, list[str]]:
             if complete is None:
                 continue
             pid, syscall, arguments, result = complete.groups()
+            note_pid(pid)
         if result.startswith("-") or not result[:1].isdigit():
             continue
         strings = re.findall(r'"((?:\\.|[^"\\])*)"', arguments)
+        if syscall in process_syscalls:
+            if pid not in working_directories:
+                raise ValueError(f"cannot establish process cwd ancestry for PID {pid}")
+            child = result.split()[0]
+            if not child.isdigit() or int(child) <= 0:
+                raise ValueError(f"invalid child PID in activity trace: {line}")
+            parent_context = working_directories[pid]
+            working_directories[child] = parent_context if "CLONE_FS" in arguments else {"cwd": parent_context["cwd"]}
+            continue
         if syscall in {"execve", "execveat"} and strings:
             executable = resolve(pid, _trace_string(strings[0]))
             if executable not in executions:
@@ -373,7 +394,12 @@ def read_activity_trace(path: Path, cwd: Path) -> dict[str, list[str]]:
             if syscall == "fchdir":
                 raise ValueError("fchdir is not supported in production activity traces")
             if strings:
-                working_directories[pid] = Path(resolve(pid, _trace_string(strings[0])))
+                target = _trace_string(strings[0])
+                resolved = Path(resolve(pid, target))
+                if pid in working_directories:
+                    working_directories[pid]["cwd"] = resolved
+                else:
+                    working_directories[pid] = {"cwd": resolved}
             continue
         if syscall in {"mkdir", "mkdirat"} and strings:
             dirfd = arguments.split(",", 1)[0].strip() if syscall == "mkdirat" else "AT_FDCWD"
@@ -383,7 +409,7 @@ def read_activity_trace(path: Path, cwd: Path) -> dict[str, list[str]]:
             dirfd = arguments.split(",", 1)[0].strip() if syscall in {"newfstatat", "fstatat64", "statx"} else "AT_FDCWD"
             filename = resolve(pid, _trace_string(strings[0]), dirfd)
             if filename not in reads and filename not in directories and not Path(filename).is_dir():
-                reads[filename] = ordinal
+                metadata_inputs[filename] = ordinal
                 ordinal += 1
             continue
         if syscall not in {"open", "openat", "openat2", "creat"} or not strings:
@@ -411,9 +437,67 @@ def read_activity_trace(path: Path, cwd: Path) -> dict[str, list[str]]:
     inputs = sorted(path for path in reads if path not in first_write)
     return {
         "inputs": inputs,
+        "metadata_inputs": sorted(path for path in metadata_inputs if path not in first_write),
         "outputs": sorted(writes),
         "executions": sorted(executions, key=executions.get),
     }
+
+
+def _compiler_descendant_role(path: Path) -> bool:
+    name = path.name
+    roles = {
+        "as", "cc1", "cc1plus", "cc1obj", "cc1objplus", "collect2", "cpp",
+        "ld", "ld.bfd", "ld.gold", "ld.lld", "lld", "lld-link", "ld64.lld",
+        "lto1", "lto-wrapper", "cicc", "cudafe++", "ptxas", "fatbinary",
+        "nvlink", "nvdisasm", "gcc-ar", "gcc-nm", "gcc-ranlib", "ranlib",
+    }
+    return name in roles or any(name.endswith("-" + role) for role in roles)
+
+
+def validate_activity_executions(method: dict[str, Any], invocation: dict[str, Any], executions: list[str]) -> None:
+    method_id = method["id"]
+    method_type = method["method_type"]
+    operation = method.get("operation")
+    argv = invocation["argv"]
+    environment = invocation["environment"]
+    cwd = Path(invocation["cwd"])
+    try:
+        root = resolve_executable(argv[0], cwd, environment).resolve(strict=True)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"cannot establish production executable identity for {method_id}") from error
+    actual = [Path(value).resolve(strict=True) for value in executions]
+    if not actual or actual[0] != root:
+        raise ValueError(f"production root executable mismatch for {method_id}: {actual[0] if actual else None} != {root}")
+    allowed = {root}
+    compiler_roots = set()
+    if method_type == "compilation" or operation == "wheel-build":
+        compiler = resolve_executable(environment.get("CC", "cc"), cwd, environment).resolve(strict=True)
+        compiler_roots.add(compiler)
+        allowed.add(compiler)
+        if operation == "wheel-build":
+            allowed.add(resolve_executable(environment.get("STRIP", "strip"), cwd, environment).resolve(strict=True))
+    if method_type == "auxiliary":
+        operation_paths = {
+            "native-finalize": ("/usr/bin/strip", "/bin/chmod"),
+            "install-assets": ("/bin/cp", "/bin/chmod", "/usr/bin/python3"),
+            "link-assets": ("/bin/ln", "/usr/bin/true"),
+            "metadata": ("/bin/chmod", "/bin/rmdir"),
+            "wheel-build": ("/usr/bin/python3",),
+            "archive-package": ("/usr/bin/python3",),
+        }.get(operation, ())
+        allowed.update(Path(value).resolve() for value in operation_paths)
+    elif method_type == "package":
+        allowed.add(Path("/usr/bin/python3").resolve())
+    for executable in actual:
+        if executable in allowed or _compiler_descendant_role(executable) and (method_type == "compilation" or operation == "wheel-build"):
+            continue
+        if any(compiler.name.startswith("nvcc") for compiler in compiler_roots) and executable in {
+            Path("/usr/bin/cc").resolve(), Path("/usr/bin/gcc").resolve(),
+            Path("/usr/bin/g++").resolve(), Path("/usr/bin/clang").resolve(),
+            Path("/usr/bin/clang++").resolve(),
+        }:
+            continue
+        raise ValueError(f"unexpected descendant executable for {method_id}: {executable}")
 
 
 def compiler_argument_inputs(argv: list[str], cwd: Path, actual_inputs: list[str]) -> dict[str, list[str]]:
@@ -449,11 +533,12 @@ def compiler_argument_inputs(argv: list[str], cwd: Path, actual_inputs: list[str
     linker_arguments = []
     for argument in expanded:
         if argument.startswith("-Wl,"):
-            linker_arguments.extend(argument[4:].split(","))
+            for linker_argument in argument[4:].split(","):
+                linker_arguments.extend(expand([linker_argument]))
     index = 0
     while index < len(expanded):
         if expanded[index] == "-Xlinker" and index + 1 < len(expanded):
-            linker_arguments.append(expanded[index + 1])
+            linker_arguments.extend(expand([expanded[index + 1]]))
             index += 2
         else:
             index += 1
@@ -520,6 +605,11 @@ def compiler_argument_inputs(argv: list[str], cwd: Path, actual_inputs: list[str
             continue
         if argument.endswith(build_suffixes) or ".so." in argument:
             add_file(argument, argument.endswith((".o", ".a", ".so", ".ld")) or ".so." in argument)
+    for argument in linker_arguments:
+        if argument.startswith("-"):
+            continue
+        if argument.endswith((".o", ".a", ".so", ".ld")) or ".so." in argument:
+            add_file(argument, True)
     for library in library_names:
         expected = {library.removeprefix(":")} if library.startswith(":") else {f"lib{library}.so", f"lib{library}.a"}
         matches = [path for path in actual if Path(path).name in expected]

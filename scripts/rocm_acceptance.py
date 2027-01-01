@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from scripts.rocm_binary_evidence import snapshot_tree
-from scripts.rocm_execution import canonical_digest, compiler_argument_inputs, execute, read_activity_trace, validate_execution_record
+from scripts.rocm_execution import canonical_digest, compiler_argument_inputs, execute, read_activity_trace, validate_activity_executions, validate_execution_record
 
 _PRODUCTION_SCHEMA = "deepstream-rocm-acceptance-production-v1"
 
@@ -49,9 +49,7 @@ def _validate_auxiliary_operation(method: dict[str, Any]) -> None:
     if operation not in expected:
         raise ValueError(f"acceptance method {method_id} has an invalid auxiliary operation")
     argv = method["argv"]
-    if operation == "metadata":
-        if not argv or argv[0] not in {"/bin/chmod", "/bin/rmdir"}:
-            raise ValueError(f"acceptance method {method_id} has a disallowed metadata command")
+    if operation == "metadata" and argv and argv[0] in {"/bin/chmod", "/bin/rmdir"}:
         return
     if operation in {"wheel-build", "archive-package"}:
         if len(argv) < 3 or argv[0] != "/usr/bin/python3" or argv[1] not in method["source_inputs"]:
@@ -59,6 +57,8 @@ def _validate_auxiliary_operation(method: dict[str, Any]) -> None:
         return
     if len(argv) != 3 or argv[:2] != ["/bin/sh", "-c"]:
         raise ValueError(f"acceptance method {method_id} must use an explicit confined shell operation")
+    if "`" in argv[2] or "$(" in argv[2]:
+        raise ValueError(f"acceptance method {method_id} contains shell command substitution")
     try:
         lexer = shlex.shlex(argv[2], posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
@@ -85,6 +85,8 @@ def _validate_auxiliary_operation(method: dict[str, Any]) -> None:
         allowed = {"/usr/bin/strip", "/bin/chmod"}
     elif operation == "link-assets":
         allowed = {"/bin/ln", "/usr/bin/true"}
+    elif operation == "metadata":
+        allowed = {"/bin/chmod", "/bin/rmdir"}
     else:
         allowed = {"/bin/cp", "/bin/chmod", "/usr/bin/python3"}
     for command in commands:
@@ -113,11 +115,15 @@ def _validate_compilation_method(method: dict[str, Any], environment: dict[str, 
         _validate_auxiliary_operation(method)
 
 
-def _activity_inputs(trace_path: Path, cwd: Path, argv: list[str]) -> tuple[dict[str, list[str]], set[str]]:
+def _activity_inputs(trace_path: Path, cwd: Path, argv: list[str]) -> tuple[dict[str, list[str]], set[str], set[str]]:
     closure = read_activity_trace(trace_path, cwd)
     trusted_roots = ("/bin", "/sbin", "/lib", "/lib64", "/usr", "/etc", "/proc", "/sys", "/dev")
     inputs = {
         value for value in closure["inputs"]
+        if not any(Path(value).is_relative_to(root) for root in trusted_roots)
+    }
+    metadata_inputs = {
+        value for value in closure["metadata_inputs"]
         if not any(Path(value).is_relative_to(root) for root in trusted_roots)
     }
     for argument in argv[1:]:
@@ -130,7 +136,9 @@ def _activity_inputs(trace_path: Path, cwd: Path, argv: list[str]) -> tuple[dict
             resolved = str((candidate if candidate.is_absolute() else cwd / candidate).resolve(strict=False))
             if resolved in closure["inputs"]:
                 inputs.add(resolved)
-    return closure, inputs
+            if resolved in closure["metadata_inputs"]:
+                metadata_inputs.add(resolved)
+    return closure, inputs, metadata_inputs
 
 
 def _write_canonical(path: Path, document: dict[str, Any]) -> str:
@@ -214,7 +222,8 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
             require_success=True,
         )
         invocation = evidence["invocation"]
-        closure, activity_inputs = _activity_inputs(Path(invocation["activity_trace"]["path"]), Path(invocation["cwd"]), invocation["argv"])
+        closure, activity_inputs, activity_metadata_inputs = _activity_inputs(Path(invocation["activity_trace"]["path"]), Path(invocation["cwd"]), invocation["argv"])
+        validate_activity_executions(method, invocation, closure["executions"])
         activity_executions = [
             {"path": value, "digest": _digest_file(Path(value))}
             for value in closure["executions"]
@@ -229,8 +238,10 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
             expanded_link_inputs = arguments["link_inputs"]
             if set(method.get("link_inputs", [])) != set(expanded_link_inputs):
                 raise ValueError(f"acceptance method {method_id} compiler link-input declaration mismatch: actual={sorted(expanded_link_inputs)} declared={method.get('link_inputs', [])}")
-        elif activity_inputs != set(source_inputs):
-            raise ValueError(f"acceptance method {method_id} auxiliary actual/declared input closure mismatch: actual={sorted(activity_inputs)} declared={sorted(source_inputs)}")
+        else:
+            actual_inputs = activity_inputs | activity_metadata_inputs if method.get("operation") in {"metadata", "link-assets"} else activity_inputs
+            if actual_inputs != set(source_inputs):
+                raise ValueError(f"acceptance method {method_id} auxiliary actual/declared input closure mismatch: actual={sorted(actual_inputs)} declared={sorted(source_inputs)}")
         if compiler_inputs is not None and compiler_inputs != set(source_inputs):
             raise ValueError(f"acceptance method {method_id} compiler input closure mismatch: actual={sorted(compiler_inputs)} declared={sorted(source_inputs)}")
         after = _entries(root)
@@ -271,6 +282,7 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
             "environment": method["environment"],
             "source_inputs": source_inputs,
             "activity_inputs": sorted(activity_inputs),
+            "activity_metadata_inputs": sorted(activity_metadata_inputs),
             "activity_executions": activity_executions,
             "before_entries": before,
             "after_entries": after,

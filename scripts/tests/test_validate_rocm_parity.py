@@ -53,6 +53,7 @@ from scripts.validate_rocm_parity import (
     _check_host_bound_execution,
     _check_completed_before,
     _check_oci_archive_evidence,
+    _check_container_cleanup,
     _oci_nested_executions,
     _check_native_oci_load_evidence,
     _final_docker_base,
@@ -80,6 +81,8 @@ from scripts.validate_rocm_parity import (
     _loader_dependency_parents,
     _check_rdma_evidence,
     _check_stress_concurrency,
+    _stress_coordinator_observation_code,
+    _stress_session_execution_records,
     _check_toolchain,
     _permission_document,
     _package_closure_digest,
@@ -1204,6 +1207,9 @@ def _refresh_stress_sessions(data):
                 "coordinator_started_wall_ns": observation["started_wall_ns"],
                 "coordinator_ended_wall_ns": observation["ended_wall_ns"],
                 "coordinator_process_id": observation["process_id"],
+                "coordinator_ready_execution": observation["ready_execution"],
+                "coordinator_spawn_execution": observation["spawn_execution"],
+                "coordinator_completion_execution": observation["completion_execution"],
             })
         session = {
             "schema": "deepstream-rocm-stress-session-v1",
@@ -1214,6 +1220,7 @@ def _refresh_stress_sessions(data):
             "barrier": {
                 "participant_run_ids": sorted(worker["run_id"] for worker in workers),
                 "released_wall_ns": released_wall_ns,
+                "release_execution": orchestration.get("release_execution"),
             },
             "workers": workers,
         }
@@ -1515,23 +1522,49 @@ def _shared_stress_execution(data, run, orchestration=None):
             "barrier": None, "lock": threading.Lock(), "ready": {}, "released": None,
             "observations": {}, "coordinator_id": f"fixture-coordinator-{os.getpid()}",
         })
+    def coordinator_record(kind, record_id, parent_id, target_id, target_process_id):
+        code = _stress_coordinator_observation_code(kind, orchestration["coordinator_id"], target_id, target_process_id)
+        record = execute(
+            ["/usr/bin/python3", "-I", "-S", "-B", "-c", code],
+            cwd=root, evidence_root=_evidence_root(data), execution_id=record_id,
+            acceptance_run_id=run["acceptance_run_id"], parent_execution_id=parent_id,
+            environment=_runtime_probe_environment(), source_commit=data["evaluation_commit"],
+            source_tree_digest=data["baseline_catalog"]["source_tree_digest"],
+        )
+        terminal = json.loads(Path(record["terminal_path"]).read_text())
+        return record, json.loads(Path(terminal["stdout_path"]).read_text())
+
+    ready_record, ready_observation = coordinator_record("ready", f"{execution_id}-coordinator-ready-{id(orchestration):x}", "driver", execution_id, 0)
     with orchestration["lock"]:
-        ready_wall_ns = time.time_ns()
-        orchestration["ready"][run["run_id"]] = ready_wall_ns
-        orchestration["observations"][run["run_id"]] = {"ready_wall_ns": ready_wall_ns}
+        orchestration["ready"][run["run_id"]] = ready_observation["observed_wall_ns"]
+        orchestration["observations"][run["run_id"]] = {
+            "ready_execution": ready_record,
+            "ready_wall_ns": ready_observation["observed_wall_ns"],
+        }
     if orchestration["barrier"] is not None:
         orchestration["barrier"].wait()
         with orchestration["lock"]:
             if orchestration["released"] is None:
-                orchestration["released"] = time.time_ns()
+                session_id = _stress_session_id(data, run)
+                release_record, release_observation = coordinator_record("release", f"{session_id}-coordinator-release", "driver", session_id, 0)
+                orchestration["release_execution"] = release_record
+                orchestration["released"] = release_observation["observed_wall_ns"]
 
     def observe_spawn(process):
+        spawn_record, spawn_observation = coordinator_record("spawn", f"{execution_id}-coordinator-spawn", execution_id, execution_id, process.pid)
         with orchestration["lock"]:
-            orchestration["observations"][run["run_id"]].update(started_wall_ns=time.time_ns(), process_id=process.pid)
+            orchestration["observations"][run["run_id"]].update(
+                spawn_execution=spawn_record,
+                started_wall_ns=spawn_observation["observed_wall_ns"], process_id=process.pid,
+            )
 
     def observe_complete(process):
+        completion_record, completion_observation = coordinator_record("completion", f"{execution_id}-coordinator-completion", execution_id, execution_id, process.pid)
         with orchestration["lock"]:
-            orchestration["observations"][run["run_id"]]["ended_wall_ns"] = time.time_ns()
+            orchestration["observations"][run["run_id"]].update(
+                completion_execution=completion_record,
+                ended_wall_ns=completion_observation["observed_wall_ns"],
+            )
         _refresh_source4_stage_evidence(data, target_run=run, force=True, stdout_path=root / (hashlib.sha256(execution_id.encode()).hexdigest()[:24] + ".stdout"))
 
     execution = execute(
@@ -1841,7 +1874,7 @@ def _production_manifest(data):
             operation = None
             if method_type == "auxiliary":
                 if method_id.startswith("finalize-"):
-                    operation = "native-finalize"
+                    operation = "native-finalize" if any("/usr/bin/strip" in argument for argument in argv) else "metadata"
                 elif method_id.startswith("build-"):
                     operation = "wheel-build"
                 else:
@@ -2374,6 +2407,7 @@ def _refresh_execution_evidence(data):
                         rocm_devices=True,
                         image_manifest_digest=container["image_digest"],
                         image_config_digest=container["config_digest"],
+                        image_archive=Path(container["oci_archive_path"]),
                         environment=environment,
                         source_commit=data["evaluation_commit"],
                         source_tree_digest=data["baseline_catalog"]["source_tree_digest"],
@@ -3034,6 +3068,7 @@ def _refresh_confinement(data):
             rocm_devices=True,
             image_manifest_digest=container["image_digest"],
             image_config_digest=container["config_digest"],
+            image_archive=Path(container["oci_archive_path"]),
             environment=environment,
             source_commit=data["evaluation_commit"],
             source_tree_digest=data["baseline_catalog"]["source_tree_digest"],
@@ -3386,8 +3421,13 @@ def _prepare_host_tools(data):
         (root / directory).mkdir(parents=True, exist_ok=True)
     for directory in (root, root / "usr", *(root / name for name in ("bin", "usr/bin", "lib", "lib64", "usr/lib/python3.12", "usr/lib/x86_64-linux-gnu", "usr/lib/gcc", "usr/libexec/gcc"))):
         directory.chmod(0o755)
+    compiler_version = Path("/usr/bin/cc").resolve().name.rsplit("-", 1)[-1]
+    gcc_directories = [
+        Path("/usr/lib/gcc/x86_64-linux-gnu") / compiler_version,
+        Path("/usr/libexec/gcc/x86_64-linux-gnu") / compiler_version,
+    ]
     native_tool_inputs = [
-        str(path) for base in ("/usr/lib/gcc", "/usr/libexec/gcc", "/usr/lib/python3.12") for path in Path(base).rglob("*")
+        str(path) for base in [*gcc_directories, Path("/usr/lib/python3.12")] for path in base.rglob("*")
         if path.is_file() and (path.stat().st_mode & 0o111 or ".so" in path.name) and not {"32", "x32"}.intersection(path.parts)
     ]
     for binary in ("/bin/bash", "/bin/sh", "/usr/bin/python3", "/usr/bin/make", "/bin/cp", "/usr/bin/strip", "/bin/chmod", "/usr/bin/cc", "/usr/bin/strace", "/usr/bin/as", "/usr/bin/ld", *native_tool_inputs):
@@ -3405,8 +3445,8 @@ def _prepare_host_tools(data):
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(resolved, destination)
     shutil.copytree("/usr/lib/python3.12", root / "usr/lib/python3.12", dirs_exist_ok=True)
-    shutil.copytree("/usr/lib/gcc", root / "usr/lib/gcc", dirs_exist_ok=True, ignore=shutil.ignore_patterns("32", "x32"))
-    shutil.copytree("/usr/libexec/gcc", root / "usr/libexec/gcc", dirs_exist_ok=True, ignore=shutil.ignore_patterns("32", "x32"))
+    for base in gcc_directories:
+        shutil.copytree(base, root / base.relative_to("/"), dirs_exist_ok=True, ignore=shutil.ignore_patterns("32", "x32"))
     for directory in (root, *(path for path in root.rglob("*") if path.is_dir() and not path.is_symlink())):
         directory.chmod(0o755)
     return root
@@ -4715,6 +4755,21 @@ def test_runtime_python_transitive_imports_require_reviewed_non_nvidia_paths(tmp
     _check_runtime_python_import_inventory(acceptance, wheel_root, imports, "wheel:pkg/__init__.py")
 
 
+def test_runtime_python_import_accepts_file_within_reviewed_tree(tmp_path):
+    wheel_root = tmp_path / "wheel"
+    wheel_root.mkdir()
+    tree = tmp_path / "system-python"
+    tree.mkdir()
+    module = tree / "transitive.py"
+    module.write_text("value = 1\n")
+    acceptance = {"immutable_inputs": [{"path": str(tree), "digest": _tree_identity(tree)[0], "kind": "system-python-tree", "reviewer": "test"}]}
+    imports = {"transitive": {"file": str(module), "path": []}}
+    _check_runtime_python_import_inventory(acceptance, wheel_root, imports, "wheel:pkg/__init__.py")
+    module.write_text("value = 2\n")
+    with pytest.raises(ParityError, match="reviewed system-Python tree identity mismatch"):
+        _check_runtime_python_import_inventory(acceptance, wheel_root, imports, "wheel:pkg/__init__.py")
+
+
 def test_production_compiler_requires_actual_executable_identity(tmp_path):
     compiler = tmp_path / "clang"
     shutil.copy2(Path("/usr/bin/cc").resolve(), compiler)
@@ -4764,8 +4819,32 @@ def test_activity_trace_retains_nonblocking_and_preexisting_inputs(tmp_path):
         '123 newfstatat(AT_FDCWD, "/tmp/metadata.o", {st_mode=S_IFREG|0755}, 0) = 0\n'
     )
     result = read_activity_trace(trace, tmp_path)
-    assert result["inputs"] == ["/tmp/existing.o", "/tmp/hidden.s", "/tmp/metadata.o"]
+    assert result["inputs"] == ["/tmp/existing.o", "/tmp/hidden.s"]
+    assert result["metadata_inputs"] == ["/tmp/metadata.o"]
     assert result["outputs"] == ["/tmp/existing.o", "/tmp/new.o"]
+
+
+def test_activity_trace_propagates_cwd_across_fork_and_clone_fs(tmp_path):
+    sealed = tmp_path / "sealed"
+    other = tmp_path / "other"
+    sealed.mkdir()
+    other.mkdir()
+    trace = tmp_path / "fork.strace"
+    trace.write_text(
+        f'100 chdir("{sealed}", 0) = 0\n'
+        '100 clone(child_stack=0, flags=CLONE_VM|SIGCHLD) = 101\n'
+        '101 openat(AT_FDCWD, "payload.s", O_RDONLY) = 3\n'
+        f'100 chdir("{other}", 0) = 0\n'
+        '101 openat(AT_FDCWD, "payload.s", O_RDONLY) = 4\n'
+        '100 clone(child_stack=0, flags=CLONE_FS|CLONE_VM|SIGCHLD) = 102\n'
+        '102 openat(AT_FDCWD, "payload.s", O_RDONLY) = 5\n'
+        '103 openat(AT_FDCWD, "unknown.s", O_RDONLY) = 6\n'
+    )
+    with pytest.raises(ValueError, match="cannot establish cwd ancestry for PID 103"):
+        read_activity_trace(trace, tmp_path)
+    trace.write_text(trace.read_text().replace('103 openat(AT_FDCWD, "unknown.s", O_RDONLY) = 6\n', ""))
+    result = read_activity_trace(trace, tmp_path)
+    assert result["inputs"] == sorted([str(sealed / "payload.s"), str(other / "payload.s")])
 
 
 def test_compiler_arguments_include_audit_objects(tmp_path):
@@ -4774,6 +4853,46 @@ def test_compiler_arguments_include_audit_objects(tmp_path):
     result = compiler_argument_inputs(["cc", "-x", "assembler", "-Wl,--audit," + str(audit), "probe.s"], tmp_path, [])
     assert result["actual_inputs"] == [str(audit)]
     assert result["link_inputs"] == [str(audit)]
+
+
+@pytest.mark.parametrize("script", [
+    "/usr/bin/strip `/usr/bin/python3 -c 'pass'` /tmp/libprobe.so",
+    "/usr/bin/strip \"$(/usr/bin/python3 -c 'pass')\" /tmp/libprobe.so",
+])
+def test_auxiliary_shell_command_substitution_is_rejected(script):
+    method = {"id": "build-amd-finalize", "method_type": "auxiliary", "operation": "native-finalize", "source_inputs": {}}
+    invocation = {"argv": ["/bin/sh", "-c", script]}
+    with pytest.raises(ParityError, match="shell command substitution"):
+        _check_production_compiler_invocation(method, invocation, {"compiler_path": ""})
+
+
+def test_physical_elf_compiler_wrapper_is_rejected_by_descendant_policy(tmp_path):
+    wrapper_source = tmp_path / "wrapper.c"
+    wrapper_source.write_text('#include <unistd.h>\nint main(int argc, char **argv) { (void)argc; argv[0] = (char *)"/usr/bin/cc"; execv("/usr/bin/cc", argv); return 127; }\n')
+    wrapper = tmp_path / "ccache-like"
+    subprocess.run(["/usr/bin/cc", str(wrapper_source), "-o", str(wrapper)], check=True, capture_output=True)
+    manifest, manifest_path = _compile_production_fixture(tmp_path)
+    method = manifest["methods"][0]
+    method["argv"][0] = str(wrapper)
+    method["environment"]["CC"] = str(wrapper)
+    manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+    with pytest.raises(ValueError, match="unexpected descendant executable"):
+        run_production(manifest_path)
+
+
+@pytest.mark.parametrize("option", ["-Wl,@{response}", "-Xlinker"])
+def test_linker_owned_response_files_and_bare_inputs_are_classified(tmp_path, option):
+    response = tmp_path / "link.rsp"
+    linked = tmp_path / "hidden.a"
+    linked.write_bytes(b"archive")
+    response.write_text(str(linked) + "\n")
+    arguments = ["cc", option.format(response=response), "probe.s"]
+    if option == "-Xlinker":
+        arguments.insert(2, f"@{response}")
+    result = compiler_argument_inputs(arguments, tmp_path, [str(response), str(linked)])
+    assert result["response_inputs"] == [str(response)]
+    assert result["link_inputs"] == [str(linked)]
+    assert set(result["actual_inputs"]) == {str(response), str(linked)}
 
 
 def _compile_production_fixture(tmp_path, decoy=False):
@@ -4884,6 +5003,25 @@ def test_auxiliary_copy_cannot_use_a_decoy_input_declaration(tmp_path):
     result = run_production(manifest_path)
     production = json.loads(Path(result["path"]).read_text())
     assert production["methods"][0]["activity_inputs"] == [str(prebuilt)]
+
+
+def test_auxiliary_builder_cannot_substitute_stat_for_content_input(tmp_path):
+    manifest, manifest_path = _compile_production_fixture(tmp_path)
+    method = manifest["methods"][0]
+    decoy_path, decoy_digest = next(iter(method["source_inputs"].items()))
+    output = Path(method["root"]) / "libactual.so"
+    payload = b"unrelated embedded bytes\n"
+    script = f"import os; from pathlib import Path; os.stat({decoy_path!r}); Path({str(output)!r}).write_bytes({payload!r})"
+    method.update({
+        "id": "build-amd-stat-only", "method_type": "auxiliary", "operation": "install-assets",
+        "argv": ["/bin/sh", "-c", shlex.join(["/usr/bin/python3", "-c", script])],
+        "outputs": {"libactual.so": "sha256:" + hashlib.sha256(payload).hexdigest()},
+    })
+    method.pop("dependency_file")
+    method.pop("link_inputs")
+    manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+    with pytest.raises(ValueError, match="auxiliary actual/declared input closure mismatch"):
+        run_production(manifest_path)
 
 
 @pytest.mark.parametrize("kind", ["object", "archive"])
@@ -7494,16 +7632,31 @@ def test_stress_requires_digest_bound_overlap_and_rejects_serialized_workers():
 
     session = data["stress_sessions"][raw["session_id"]] = original
     Path(session["evidence_path"]).write_bytes(json.dumps(session, sort_keys=True, separators=(",", ":")).encode())
+    assert len(_stress_session_execution_records(original)) == 7
+    forged = copy.deepcopy(original)
+    forged_start = min(worker["coordinator_started_wall_ns"] for worker in forged["workers"])
+    forged_end = max(worker["coordinator_ended_wall_ns"] for worker in forged["workers"])
+    for worker in forged["workers"]:
+        worker["coordinator_started_wall_ns"] = forged_start
+        worker["coordinator_ended_wall_ns"] = forged_end
+    forged["record_digest"] = _digest({key: value for key, value in forged.items() if key != "record_digest"})
+    data["stress_sessions"][raw["session_id"]] = forged
+    Path(forged["evidence_path"]).write_bytes(json.dumps(forged, sort_keys=True, separators=(",", ":")).encode())
+    with pytest.raises(ParityError, match="stress coordinator observation timestamp mismatch"):
+        validate_ledger(data)
+    data["stress_sessions"][raw["session_id"]] = original
+    Path(original["evidence_path"]).write_bytes(json.dumps(original, sort_keys=True, separators=(",", ":")).encode())
     STRESS_ORCHESTRATIONS.pop(id(data), None)
     for run in runs:
         _shared_stress_execution(data, run)
     _refresh_stress_sessions(data)
     raw = data["stress_evidence"][runs[0]["stress"]["raw_digest"]]
     session = data["stress_sessions"][raw["session_id"]]
-    released = min(worker["coordinator_started_wall_ns"] for worker in session["workers"])
-    session["barrier"]["released_wall_ns"] = released
-    for worker in session["workers"]:
-        worker["coordinator_ready_wall_ns"] = released
+    session["barrier"]["release_execution"] = original["barrier"]["release_execution"]
+    session["barrier"]["released_wall_ns"] = original["barrier"]["released_wall_ns"]
+    for worker, authenticated in zip(session["workers"], original["workers"]):
+        worker["coordinator_ready_wall_ns"] = authenticated["coordinator_ready_wall_ns"]
+        worker["coordinator_ready_execution"] = authenticated["coordinator_ready_execution"]
     session["record_digest"] = _digest({key: value for key, value in session.items() if key != "record_digest"})
     Path(session["evidence_path"]).write_bytes(json.dumps(session, sort_keys=True, separators=(",", ":")).encode())
     starts = [worker["started_wall_ns"] for worker in session["workers"]]
@@ -7518,7 +7671,6 @@ def test_stress_requires_digest_bound_overlap_and_rejects_serialized_workers():
         worker["ready_wall_ns"] = forged_start
         worker["started_wall_ns"] = forged_start
         worker["ended_wall_ns"] = forged_end
-    session["barrier"]["released_wall_ns"] = forged_start
     session["record_digest"] = _digest({key: value for key, value in session.items() if key != "record_digest"})
     Path(session["evidence_path"]).write_bytes(json.dumps(session, sort_keys=True, separators=(",", ":")).encode())
     starts = [worker["started_wall_ns"] for worker in session["workers"]]
@@ -7545,10 +7697,11 @@ def test_stress_requires_digest_bound_overlap_and_rejects_serialized_workers():
     _refresh_stress_sessions(data)
     raw = data["stress_evidence"][runs[0]["stress"]["raw_digest"]]
     session = data["stress_sessions"][raw["session_id"]]
-    released = min(worker["coordinator_started_wall_ns"] for worker in session["workers"])
-    session["barrier"]["released_wall_ns"] = released
-    for worker in session["workers"]:
-        worker["coordinator_ready_wall_ns"] = released
+    session["barrier"]["release_execution"] = original["barrier"]["release_execution"]
+    session["barrier"]["released_wall_ns"] = original["barrier"]["released_wall_ns"]
+    for worker, authenticated in zip(session["workers"], original["workers"]):
+        worker["coordinator_ready_wall_ns"] = authenticated["coordinator_ready_wall_ns"]
+        worker["coordinator_ready_execution"] = authenticated["coordinator_ready_execution"]
     session["record_digest"] = _digest({key: value for key, value in session.items() if key != "record_digest"})
     Path(session["evidence_path"]).write_bytes(json.dumps(session, sort_keys=True, separators=(",", ":")).encode())
     local_intervals = [(worker["started_wall_ns"], worker["ended_wall_ns"]) for worker in session["workers"]]
@@ -9336,6 +9489,87 @@ def test_nvidia_oci_worker_uses_native_devices_and_cuda_closure():
         _check_oci_native_closure(without_cuda, backend="nvidia")
 
 
+def test_nvidia_oci_runner_enumerates_devices_and_exports_daemon_image(tmp_path):
+    context = tmp_path / "context"
+    context.mkdir()
+    application = context / "deepstream-app"
+    application.write_bytes(_static_app_fixture("nvidia"))
+    application.chmod(0o755)
+    (context / "Dockerfile").write_text('FROM scratch\nCOPY deepstream-app /usr/local/bin/deepstream-app\nENTRYPOINT ["/usr/local/bin/deepstream-app"]\n')
+    image_reference = f"parity-nvidia-runner:{hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16]}"
+    build = build_image_classic(
+        context_path=context,
+        definition_path=context / "Dockerfile",
+        output_archive=tmp_path / "image.tar",
+        output_layout=tmp_path / "layout",
+        evidence_root=tmp_path,
+        execution_id="nvidia-runner-build",
+        acceptance_run_id="acceptance",
+        parent_execution_id="driver",
+        environment={"PATH": "/usr/bin:/bin"},
+        image_reference=image_reference,
+        image_id="nvidia-runner",
+        source_commit=COMMIT,
+        source_tree_digest=DIGEST,
+    )
+    result = run_container(
+        image=image_reference,
+        evidence_root=tmp_path,
+        execution_id="nvidia-runner",
+        acceptance_run_id="acceptance",
+        parent_execution_id="driver",
+        container_environment={"GPU_VENDOR": "nvidia"},
+        working_dir="/",
+        nvidia_devices=True,
+        image_manifest_digest=build["image_manifest_digest"],
+        image_config_digest=build["image_config_digest"],
+        environment={"PATH": "/usr/bin:/bin"},
+        source_commit=COMMIT,
+        source_tree_digest=DIGEST,
+        require_success=True,
+    )
+    sources = {device["source"] for device in result["devices"]}
+    assert {"/dev/nvidiactl", "/dev/nvidia-uvm"}.issubset(sources)
+    assert any(re.fullmatch(r"/dev/nvidia[0-9]+", source) for source in sources)
+    _check_oci_device_policy("nvidia", sources)
+    assert result["image_export_execution"] is not None
+    assert result["archive_inspection"] is not None
+    assert Path(result["image_archive"]["path"]).is_file()
+    assert Path(result["archive_inspection"]["oci_layout_path"]).is_dir()
+    _check_native_oci_load_evidence(result, "acceptance", {result["runtime_identity"]["docker_cli_path"]})
+
+
+def test_oci_runtime_requires_physical_archive_for_native_closure():
+    with pytest.raises(ParityError, match="missing physical OCI image archive/layout"):
+        _check_oci_archive_evidence({"image_archive": None, "archive_inspection": None, "requested_mounts": []})
+
+
+def test_post_cleanup_absence_requires_docker_identity(tmp_path):
+    docker = tmp_path / "docker"
+    docker.write_text("#!/bin/sh\ncase \"$1\" in rm) exit 0;; container) exit 1;; run) exit 0;; esac\nexit 0\n")
+    docker.chmod(0o755)
+    docker_digest = "sha256:" + hashlib.sha256(docker.read_bytes()).hexdigest()
+
+    def record(execution_id, parent, argv):
+        return execute(
+            argv, cwd=tmp_path, evidence_root=tmp_path, execution_id=execution_id,
+            acceptance_run_id="acceptance", parent_execution_id=parent, environment={"PATH": "/usr/bin:/bin"},
+        )
+
+    launch = record("launch", "driver", [str(docker), "run", "image"])
+    cleanup = record("cleanup", "launch", [str(docker), "rm", "--force", "container"])
+    absence = record("absence", "cleanup", [str(docker), "container", "inspect", "container"])
+    run = {
+        "execution": launch, "cleanup_execution": cleanup, "absence_execution": absence,
+        "container_id": "container", "runtime_identity": {"docker_cli_path": str(docker), "docker_cli_digest": docker_digest},
+    }
+    _check_container_cleanup(run, "acceptance", {str(docker)})
+    substituted = record("absence-substituted", "cleanup", ["/bin/false", "container", "inspect", "container"])
+    run["absence_execution"] = substituted
+    with pytest.raises(ParityError, match="post-cleanup inspect executable identity mismatch"):
+        _check_container_cleanup(run, "acceptance", {str(docker), "/bin/false"})
+
+
 def test_oci_native_closure_visits_disconnected_cycles():
     root = inspect_elf_bytes(_elf_fixture("amd", "libroot.so"), "usr/lib/libroot.so")
     root.update(needed=[], rpath=[], runpath=[])
@@ -10937,6 +11171,34 @@ def test_multiline_docker_pull_uses_logical_container_instruction(tmp_path):
     assert any(record["category"] == "container-base" and record["origin"] == "base:instructions.sh:registry.example.invalid/rocm/image:1.0" for record in records)
 
 
+@pytest.mark.parametrize("command", ["curl -fL", "wget -O payload.bin", "docker pull"])
+def test_shell_variable_downloads_require_resolved_offline_inputs(tmp_path, command):
+    source = f"PAYLOAD_URL=https://example.invalid/payload.bin\n{command} \"$PAYLOAD_URL\" -o payload.bin\n"
+    arguments = _inventory_source_arguments(tmp_path, source)
+    with pytest.raises(ParityError, match="missing offline input asset"):
+        _source_inventory(**arguments)
+
+
+def test_unresolved_shell_download_variable_fails_closed(tmp_path):
+    arguments = _inventory_source_arguments(tmp_path, "curl -fL \"$MISSING_URL\" -o payload.bin\n")
+    with pytest.raises(ParityError, match="unresolved shell download URL"):
+        _source_inventory(**arguments)
+
+
+def test_shell_variable_docker_image_is_expanded(tmp_path):
+    arguments = _inventory_source_arguments(tmp_path, "IMAGE=registry.example.invalid/rocm/image:1.0\ndocker pull \"$IMAGE\"\n")
+    records = _source_inventory(**arguments)
+    assert any(record["category"] == "container-base" and record["origin"] == "base:instructions.sh:registry.example.invalid/rocm/image:1.0" for record in records)
+
+
+def test_shell_download_typed_resolver_is_supported(tmp_path):
+    url = "https://example.invalid/typed-payload.bin"
+    arguments = _inventory_source_arguments(tmp_path, "curl -fL \"$PAYLOAD_URL\" -o payload.bin\n")
+    arguments["resolved_urls"] = {"instructions.sh:$PAYLOAD_URL": url}
+    with pytest.raises(ParityError, match="missing offline input asset"):
+        _source_inventory(**arguments)
+
+
 def test_git_clone_checkout_sequence_binds_locked_revision():
     first = "1" * 40
     second = "2" * 40
@@ -11489,6 +11751,53 @@ def test_package_legal_manifest_generates_notice_license_and_offer(tmp_path):
         "legal_manifest_digest": _digest(manifest),
     }
     assert f"legal_manifest_digest: {_digest(manifest)}" in _source_offer_text(metadata)
+
+
+def test_wheel_filename_expanded_tags_exactly_match_wheel_metadata(tmp_path):
+    linux = "cp311-cp311-linux_x86_64"
+    windows = "cp312-cp312-win_amd64"
+    other_linux = "cp312-cp312-linux_x86_64"
+    other_windows = "cp311-cp311-win_amd64"
+
+    def build(tags):
+        dist_info = "py-1.0.dist-info"
+        members = {
+            "py/__init__.py": b"",
+            f"{dist_info}/METADATA": b"Metadata-Version: 2.1\nName: py\nVersion: 1.0\n",
+            f"{dist_info}/WHEEL": ("Wheel-Version: 1.0\nRoot-Is-Purelib: true\n" + "".join(f"Tag: {tag}\n" for tag in tags)).encode(),
+        }
+        record_name = f"{dist_info}/RECORD"
+        rows = []
+        for name, content in members.items():
+            digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).rstrip(b"=").decode()
+            rows.append(f"{name},sha256={digest},{len(content)}")
+        rows.append(f"{record_name},,")
+        members[record_name] = ("\n".join(rows) + "\n").encode()
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as wheel:
+            for name, content in members.items():
+                wheel.writestr(name, content)
+        return buffer.getvalue()
+
+    artifact_path = "py-1.0-cp311.cp312-cp311.cp312-linux_x86_64.win_amd64.whl"
+    path = tmp_path / artifact_path
+    path.write_bytes(build([linux, windows]))
+    artifact = {
+        "path": artifact_path, "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(), "component_id": "probe",
+        "file_type": "wheel", "origin": "third-party", "wheel_name": "py", "wheel_version": "1.0",
+        "wheel_tags": [linux, windows], "requires_dist": [], "native_members": [],
+    }
+    manifest = {"backend": "amd", "root": str(tmp_path)}
+    with pytest.raises(ParityError, match="wheel filename expanded tag set mismatch"):
+        _check_binary_artifact(manifest, artifact)
+    tags = [
+        linux, windows, other_linux, other_windows,
+        "cp311-cp312-linux_x86_64", "cp311-cp312-win_amd64",
+        "cp312-cp311-linux_x86_64", "cp312-cp311-win_amd64",
+    ]
+    path.write_bytes(build(tags))
+    artifact.update(digest="sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(), wheel_tags=tags)
+    _check_binary_artifact(manifest, artifact)
 
 
 @pytest.mark.parametrize("native", [False, True])

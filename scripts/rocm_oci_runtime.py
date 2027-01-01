@@ -575,22 +575,36 @@ def _assert_mounts_unchanged(mounts: Iterable[Mapping[str, Any]]) -> None:
             raise ValueError(f"bind mount source changed during container execution: {source}")
 
 
+def _device_evidence(name: str, backend: str) -> dict[str, Any]:
+    path = Path(name)
+    metadata = path.stat()
+    source_type = "character-device" if stat.S_ISCHR(metadata.st_mode) else "directory" if stat.S_ISDIR(metadata.st_mode) else "other"
+    if source_type == "other":
+        raise ValueError(f"unsupported {backend} device path type: {name}")
+    entry = {"source": name, "target": name, "source_type": source_type}
+    if source_type == "character-device":
+        entry["major"] = os.major(metadata.st_rdev)
+        entry["minor"] = os.minor(metadata.st_rdev)
+    return entry
+
+
 def _rocm_devices(requested: bool) -> list[dict[str, Any]]:
     if not requested:
         return []
-    result = []
-    for name in ("/dev/kfd", "/dev/dri"):
-        path = Path(name)
-        metadata = path.stat()
-        source_type = "character-device" if stat.S_ISCHR(metadata.st_mode) else "directory" if stat.S_ISDIR(metadata.st_mode) else "other"
-        if source_type == "other":
-            raise ValueError(f"unsupported ROCm device path type: {name}")
-        entry = {"source": name, "target": name, "source_type": source_type}
-        if source_type == "character-device":
-            entry["major"] = os.major(metadata.st_rdev)
-            entry["minor"] = os.minor(metadata.st_rdev)
-        result.append(entry)
-    return result
+    return [_device_evidence(name, "ROCm") for name in ("/dev/kfd", "/dev/dri")]
+
+
+def _nvidia_devices(requested: bool) -> list[dict[str, Any]]:
+    if not requested:
+        return []
+    numbered = sorted(
+        (path for path in Path("/dev").iterdir() if re.fullmatch(r"nvidia[0-9]+", path.name)),
+        key=lambda path: int(path.name.removeprefix("nvidia")),
+    )
+    if not numbered:
+        raise ValueError("no numbered NVIDIA GPU device is available")
+    names = ["/dev/nvidiactl", "/dev/nvidia-uvm", *(str(path) for path in numbered)]
+    return [_device_evidence(name, "NVIDIA") for name in names]
 
 
 def _image_environment(config: Mapping[str, Any]) -> dict[str, str]:
@@ -1244,6 +1258,7 @@ def _run_container(
     user: str | None = None,
     mounts: Iterable[Mapping[str, Any]] | None = None,
     rocm_devices: bool = False,
+    nvidia_devices: bool = False,
     image_manifest_digest: str | None = None,
     image_config_digest: str | None = None,
     image_archive: Path | None = None,
@@ -1263,7 +1278,9 @@ def _run_container(
     cwd = Path(cwd).resolve(strict=True) if cwd is not None else evidence_root
     environment_map = _docker_environment(environment)
     normalized_mounts = _normalize_mounts(_seal_directory_mounts(mounts, evidence_root))
-    devices = _rocm_devices(rocm_devices)
+    if rocm_devices and nvidia_devices:
+        raise ValueError("AMD and NVIDIA device policies cannot be selected together")
+    devices = [*_rocm_devices(rocm_devices), *_nvidia_devices(nvidia_devices)]
     command_arguments = None if command is None else [str(argument) for argument in command]
     if command_arguments is not None and any("\0" in argument for argument in command_arguments):
         raise ValueError("container command arguments must contain no NUL")
@@ -1282,6 +1299,7 @@ def _run_container(
     docker = runtime_identity["docker_cli_path"]
     load_execution = None
     native_oci_load_execution = None
+    image_export_execution = None
     load_conversion = None
     archive_identity = None
     archive_inspection = None
@@ -1391,6 +1409,41 @@ def _run_container(
         raise ValueError("image_manifest_digest is required when docker image inspect has no manifest-typed descriptor")
     if local_manifest_digest is not None and local_manifest_digest != image_manifest_digest:
         raise ValueError(f"selected image manifest digest mismatch: {image_manifest_digest} != {local_manifest_digest}")
+
+    if archive_inspection is None:
+        identity = hashlib.sha256(execution_id.encode()).hexdigest()[:24]
+        exported_archive = _require_new_output(evidence_root / f"{identity}.daemon-image.tar", "daemon image archive")
+        image_export_execution, _, _, _ = _invoke(
+            [docker, "image", "save", "--output", str(exported_archive), image],
+            cwd=cwd,
+            evidence_root=evidence_root,
+            execution_id=_unique_execution_id(execution_id, "image-export"),
+            acceptance_run_id=acceptance_run_id,
+            parent_execution_id=parent_execution_id,
+            environment=environment_map,
+            source_commit=source_commit,
+            source_tree_digest=source_tree_digest,
+            require_success=True,
+        )
+        archive_identity = {"path": str(exported_archive), "digest": file_digest(exported_archive)}
+        archive_inspection = _inspect_oci_archive(
+            exported_archive,
+            image,
+            evidence_root=evidence_root,
+            execution_id=execution_id,
+            acceptance_run_id=acceptance_run_id,
+            expected_manifest_digest=image_manifest_digest,
+            expected_config_digest=image_config_digest,
+            execution_context={
+                "evidence_root": evidence_root,
+                "execution_id": f"{execution_id}-loader-cache",
+                "acceptance_run_id": acceptance_run_id,
+                "parent_execution_id": execution_id,
+                "environment": environment_map,
+                "source_commit": source_commit,
+                "source_tree_digest": source_tree_digest,
+            },
+        )
 
     image_config = image_inspection.get("Config") or {}
     effective_environment = _image_environment(image_config)
@@ -1575,6 +1628,7 @@ def _run_container(
         "runtime_executions": runtime_executions,
         "image_load_execution": load_execution,
         "native_oci_load_execution": native_oci_load_execution,
+        "image_export_execution": image_export_execution,
         "docker_load_conversion": load_conversion,
         "archive_inspection": archive_inspection,
         "layer_digests": archive_inspection["layer_digests"] if archive_inspection else None,
@@ -1770,6 +1824,7 @@ def run_host_driver_confinement(
         "acceptance_run_id": acceptance_run_id,
         "image_manifest_digest": image_manifest_digest,
         "image_config_digest": image_config_digest,
+        "image_archive": image_archive,
         "container_environment": container_environment,
         "working_dir": working_dir,
         "user": user,
@@ -1786,7 +1841,6 @@ def run_host_driver_confinement(
         execution_id=execution_id,
         command=driver_command,
         mounts=[*mounts, *writable_mounts],
-        image_archive=image_archive,
         parent_execution_id=parent_execution_id,
     )
     network_probe = run_container(

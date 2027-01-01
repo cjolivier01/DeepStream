@@ -1165,13 +1165,14 @@
         "evidence_path": { "type": "string", "pattern": "^/" },
         "barrier": {
           "type": "object",
-          "required": ["participant_run_ids", "released_wall_ns"],
+          "required": ["participant_run_ids", "released_wall_ns", "release_execution"],
           "properties": {
             "participant_run_ids": {
               "type": "array", "minItems": 2, "maxItems": 2,
               "items": { "type": "string", "minLength": 1 }, "uniqueItems": true
             },
-            "released_wall_ns": { "type": "integer", "minimum": 0 }
+            "released_wall_ns": { "type": "integer", "minimum": 0 },
+            "release_execution": { "$ref": "#/$defs/execution_record" }
           },
           "additionalProperties": false
         },
@@ -1179,7 +1180,7 @@
           "type": "array", "minItems": 2, "maxItems": 2,
           "items": {
             "type": "object",
-            "required": ["run_id", "backend", "execution_id", "raw_digest", "ready_wall_ns", "started_wall_ns", "ended_wall_ns", "coordinator_ready_wall_ns", "coordinator_started_wall_ns", "coordinator_ended_wall_ns", "coordinator_process_id"],
+            "required": ["run_id", "backend", "execution_id", "raw_digest", "ready_wall_ns", "started_wall_ns", "ended_wall_ns", "coordinator_ready_wall_ns", "coordinator_started_wall_ns", "coordinator_ended_wall_ns", "coordinator_process_id", "coordinator_ready_execution", "coordinator_spawn_execution", "coordinator_completion_execution"],
             "properties": {
               "run_id": { "type": "string", "minLength": 1 },
               "backend": { "type": "string", "enum": ["amd", "nvidia"] },
@@ -1191,7 +1192,10 @@
               "coordinator_ready_wall_ns": { "type": "integer", "minimum": 0 },
               "coordinator_started_wall_ns": { "type": "integer", "minimum": 0 },
               "coordinator_ended_wall_ns": { "type": "integer", "minimum": 1 },
-              "coordinator_process_id": { "type": "integer", "minimum": 1 }
+              "coordinator_process_id": { "type": "integer", "minimum": 1 },
+              "coordinator_ready_execution": { "$ref": "#/$defs/execution_record" },
+              "coordinator_spawn_execution": { "$ref": "#/$defs/execution_record" },
+              "coordinator_completion_execution": { "$ref": "#/$defs/execution_record" }
             },
             "additionalProperties": false
           }

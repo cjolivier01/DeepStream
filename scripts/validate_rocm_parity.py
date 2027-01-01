@@ -37,7 +37,7 @@ import packaging
 
 from scripts.rocm_binary_evidence import debian_ar_members, inspect_archive, inspect_elf_bytes, inspect_wheel, snapshot_tree
 from scripts.rocm_config import canonicalize_configuration, canonicalize_pair, canonicalizer_digest
-from scripts.rocm_execution import compiler_argument_inputs, read_activity_trace, validate_execution_record
+from scripts.rocm_execution import compiler_argument_inputs, read_activity_trace, validate_activity_executions, validate_execution_record
 from scripts.rocm_numerical import compute_metric, normalized_elementwise_error, validate_tensor_datatype
 from scripts.rocm_loader import DEFAULT_LIBRARY_PATHS, loader_dependencies, resolve_library
 from scripts.rocm_oci_evidence import _canonical_container_working_dir, inspect_oci_layout
@@ -1312,6 +1312,11 @@ def _check_container_cleanup(run: dict[str, Any], acceptance_run_id: str, allowe
     )
     _fail(absent_evidence["terminal"]["exit_code"] != 0, f"container remains after cleanup for {container_id}")
     _fail(absent_evidence["invocation"]["argv"][1:] == ["container", "inspect", container_id], f"post-cleanup inspect argv mismatch for {container_id}")
+    runtime_identity = run.get("runtime_identity") or {}
+    docker_path = runtime_identity.get("docker_cli_path")
+    _fail(isinstance(docker_path, str) and bool(docker_path), f"missing Docker runtime identity for {container_id}")
+    _fail(Path(absent_evidence["invocation"]["executable_path"]).resolve() == Path(docker_path).resolve() and absent_evidence["invocation"]["executable_digest"] == runtime_identity.get("docker_cli_digest"), f"post-cleanup inspect executable identity mismatch for {container_id}")
+    _fail(absent_evidence["invocation"]["argv"][0] == docker_path, f"post-cleanup inspect argv executable mismatch for {container_id}")
     _check_allowed_executable(execution, allowed_paths)
     _check_allowed_executable(absent_evidence, allowed_paths)
 
@@ -1329,7 +1334,7 @@ def _oci_nested_executions(runtime: dict[str, Any]) -> list[dict[str, Any]]:
 
     for record in runtime.get("runtime_executions", {}).values():
         append(record)
-    for key in ("image_load_execution", "native_oci_load_execution", "image_inspect_execution", "container_inspect_execution", "absence_execution"):
+    for key in ("image_load_execution", "native_oci_load_execution", "image_export_execution", "image_inspect_execution", "container_inspect_execution", "absence_execution"):
         record = runtime.get(key)
         if isinstance(record, dict):
             append(record)
@@ -1478,9 +1483,8 @@ def _check_oci_runtime_evidence(runtime: dict[str, Any], acceptance_run_id: str,
 def _check_oci_archive_evidence(runtime: dict[str, Any], mounts=None, backend: str = "amd") -> None:
     native_mounts = runtime.get("requested_mounts", []) if mounts is None else mounts
     archive = runtime.get("archive_inspection")
-    if runtime.get("image_archive") is None:
-        _fail(archive is None, "unexpected OCI archive inspection without an input archive")
-        return
+    archive_identity = runtime.get("image_archive")
+    _fail(isinstance(archive_identity, dict), "missing physical OCI image archive/layout for native closure")
     _fail(isinstance(archive, dict), "missing OCI archive inspection")
     document = _json_evidence(archive["oci_inspection_path"], archive["oci_inspection_digest"], "OCI archive inspection")
     _fail(document.get("record_digest") == _digest({key: value for key, value in document.items() if key != "record_digest"}), "OCI archive inspection content mismatch")
@@ -1489,7 +1493,6 @@ def _check_oci_archive_evidence(runtime: dict[str, Any], mounts=None, backend: s
     _fail(archive.get("inspection") == inspection, "OCI archive embedded/detached inspection mismatch")
     _fail(archive.get("image_manifest_digest") == inspection["manifest_digest"] == runtime["image_manifest_digest"] and archive.get("image_config_digest") == inspection["config_digest"] == runtime["image_config_digest"], "OCI archive image identity mismatch")
     _fail(archive.get("layer_digests") == inspection["layer_digests"] == runtime["layer_digests"] and archive.get("diff_ids") == inspection["diff_ids"] == runtime["diff_ids"], "OCI archive layer identity mismatch")
-    archive_identity = runtime["image_archive"]
     _fail(_file_digest(Path(archive_identity["path"])) == archive_identity["digest"], "OCI input archive digest mismatch")
     cache = inspection.get("loader_cache")
     _fail(not inspection.get("loader_cache_present") or cache is not None, "missing OCI archive loader-cache execution")
@@ -1537,9 +1540,20 @@ def _check_native_oci_load_evidence(runtime: dict[str, Any], acceptance_run_id: 
     load = runtime.get("image_load_execution")
     conversion = runtime.get("docker_load_conversion")
     archive_identity = runtime.get("image_archive")
+    export = runtime.get("image_export_execution")
     expected_parent = runtime.get("parent_execution_id") or runtime["execution"]["parent_execution_id"]
     if archive_identity is None:
-        _fail(native is None and load is None and conversion is None, "unexpected image load evidence without an input archive")
+        _fail(native is None and load is None and conversion is None and export is None, "unexpected image load evidence without an input archive")
+    elif export is not None:
+        _fail(native is None and load is None and conversion is None, "unexpected image load evidence for a daemon-exported archive")
+        archive_path = Path(archive_identity["path"])
+        _fail(archive_path.is_file() and _file_digest(archive_path) == archive_identity["digest"], "daemon-exported OCI archive identity mismatch")
+        export_evidence = _check_execution(
+            {"execution": export}, expected_parent, acceptance_run_id=acceptance_run_id, check_command=False,
+        )
+        _fail(export_evidence["invocation"]["argv"] == [identity["docker_cli_path"], "image", "save", "--output", str(archive_path), runtime["image_reference"]], "daemon image export command mismatch")
+        _fail(export_evidence["invocation"]["executable_path"] == identity["docker_cli_path"] and export_evidence["invocation"]["executable_digest"] == identity["docker_cli_digest"], "daemon image export executable identity mismatch")
+        _check_allowed_executable(export_evidence, allowed_paths)
     else:
         archive_path = Path(archive_identity["path"])
         _fail(archive_path.is_file() and _file_digest(archive_path) == archive_identity["digest"], "native OCI load archive identity mismatch")
@@ -2424,6 +2438,69 @@ def _check_stress(component: dict[str, Any], behavior: dict[str, Any], run: dict
     _fail(covered_bytes[0][0] == 0 and covered_bytes[-1][1] == len(output) and all(covered_bytes[index][1] == covered_bytes[index + 1][0] for index in range(len(covered_bytes) - 1)), f"stress output stream coverage mismatch for {behavior_id}")
 
 
+def _stress_coordinator_observation_code(kind: str, coordinator_id: str, target_id: str, target_process_id: int) -> str:
+    observation = {
+        "observation_kind": kind,
+        "coordinator_id": coordinator_id,
+        "target_id": target_id,
+        "target_process_id": target_process_id,
+    }
+    return (
+        "import json,os,time\n"
+        f"observation={observation!r}\n"
+        "observation.update(observed_wall_ns=time.time_ns(),observed_monotonic_ns=time.monotonic_ns(),observer_process_id=os.getpid())\n"
+        "print(json.dumps(observation,sort_keys=True,separators=(',',':')))\n"
+    )
+
+
+def _stress_session_execution_records(session: dict[str, Any]) -> list[dict[str, Any]]:
+    records = []
+    release = session.get("barrier", {}).get("release_execution")
+    if isinstance(release, dict):
+        records.append({"execution": release})
+    for worker in session.get("workers", []):
+        for field in ("coordinator_ready_execution", "coordinator_spawn_execution", "coordinator_completion_execution"):
+            record = worker.get(field)
+            if isinstance(record, dict):
+                records.append({"execution": record})
+    return records
+
+
+def _check_stress_coordinator_execution(
+    record: dict[str, Any],
+    parent_execution_id: str,
+    kind: str,
+    coordinator_id: str,
+    target_id: str,
+    target_process_id: int,
+) -> dict[str, Any]:
+    _fail(isinstance(record, dict) and bool(record), f"stress coordinator {kind} execution missing for {target_id}")
+    evidence = _check_execution(
+        {"execution": record}, parent_execution_id,
+        acceptance_run_id=record["acceptance_run_id"], check_command=False,
+    )
+    expected_code = _stress_coordinator_observation_code(kind, coordinator_id, target_id, target_process_id)
+    invocation = evidence["invocation"]
+    terminal = evidence["terminal"]
+    _fail(invocation["argv"] == ["/usr/bin/python3", "-I", "-S", "-B", "-c", expected_code], f"stress coordinator {kind} argv mismatch for {target_id}")
+    _fail(invocation["environment"] == _runtime_probe_environment(), f"stress coordinator {kind} environment mismatch for {target_id}")
+    output_path = Path(terminal["stdout_path"])
+    output = json.loads(output_path.read_text())
+    expected = {
+        "observation_kind": kind,
+        "coordinator_id": coordinator_id,
+        "target_id": target_id,
+        "target_process_id": target_process_id,
+    }
+    _fail(all(output.get(key) == value for key, value in expected.items()), f"stress coordinator {kind} observation identity mismatch for {target_id}")
+    _fail(output.get("observer_process_id") == terminal.get("process_id"), f"stress coordinator {kind} observer process mismatch for {target_id}")
+    observed_wall = output.get("observed_wall_ns")
+    observed_monotonic = output.get("observed_monotonic_ns")
+    _fail(isinstance(observed_wall, int) and not isinstance(observed_wall, bool) and invocation["started_wall_ns"] <= observed_wall <= terminal["ended_wall_ns"], f"stress coordinator {kind} wall observation outside execution for {target_id}")
+    _fail(isinstance(observed_monotonic, int) and not isinstance(observed_monotonic, bool) and invocation["started_monotonic_ns"] <= observed_monotonic <= terminal["ended_monotonic_ns"], f"stress coordinator {kind} monotonic observation outside execution for {target_id}")
+    return output
+
+
 def _check_stress_concurrency(
     component: dict[str, Any],
     behavior: dict[str, Any],
@@ -2461,8 +2538,13 @@ def _check_stress_concurrency(
             _fail(len(by_run) == 2 and set(by_run) == {amd["run_id"], nvidia["run_id"]}, f"stress orchestration participant mismatch for {behavior_id}")
             barrier = session.get("barrier") or {}
             _fail(set(barrier.get("participant_run_ids", [])) == set(by_run) and len(barrier.get("participant_run_ids", [])) == 2, f"stress barrier participant mismatch for {behavior_id}")
-            released = barrier.get("released_wall_ns")
-            _fail(isinstance(released, int) and not isinstance(released, bool), f"stress barrier timestamp missing for {behavior_id}")
+            release_execution = barrier.get("release_execution")
+            _fail(isinstance(release_execution, dict), f"stress barrier release execution missing for {behavior_id}")
+            release_observation = _check_stress_coordinator_execution(
+                release_execution, amd["execution"]["parent_execution_id"], "release", session["coordinator_id"], session_id, 0,
+            )
+            released = release_observation["observed_wall_ns"]
+            _fail(barrier.get("released_wall_ns") == released, f"stress barrier release timestamp mismatch for {behavior_id}")
             intervals = []
             for run, raw in ((amd, raw_amd), (nvidia, raw_nvidia)):
                 worker = by_run[run["run_id"]]
@@ -2480,6 +2562,17 @@ def _check_stress_concurrency(
                 coordinator_ready, coordinator_started, coordinator_ended = (worker.get(field) for field in ("coordinator_ready_wall_ns", "coordinator_started_wall_ns", "coordinator_ended_wall_ns"))
                 _fail(all(isinstance(value, int) and not isinstance(value, bool) for value in (ready, started, ended, coordinator_ready, coordinator_started, coordinator_ended)), f"stress orchestration worker timestamp mismatch for {behavior_id}:{run['run_id']}")
                 _fail(worker.get("coordinator_process_id") == execution["terminal"].get("process_id"), f"stress coordinator process identity mismatch for {behavior_id}:{run['run_id']}")
+                target_process_id = execution["terminal"]["process_id"]
+                ready_observation = _check_stress_coordinator_execution(
+                    worker.get("coordinator_ready_execution", {}), run["execution"]["parent_execution_id"], "ready", session["coordinator_id"], run["execution"]["execution_id"], 0,
+                )
+                spawn_observation = _check_stress_coordinator_execution(
+                    worker.get("coordinator_spawn_execution", {}), run["execution"]["execution_id"], "spawn", session["coordinator_id"], run["execution"]["execution_id"], target_process_id,
+                )
+                completion_observation = _check_stress_coordinator_execution(
+                    worker.get("coordinator_completion_execution", {}), run["execution"]["execution_id"], "completion", session["coordinator_id"], run["execution"]["execution_id"], target_process_id,
+                )
+                _fail(worker.get("coordinator_ready_wall_ns") == ready_observation["observed_wall_ns"] and worker.get("coordinator_started_wall_ns") == spawn_observation["observed_wall_ns"] and worker.get("coordinator_ended_wall_ns") == completion_observation["observed_wall_ns"], f"stress coordinator observation timestamp mismatch for {behavior_id}:{run['run_id']}")
                 _fail(coordinator_ready <= released <= coordinator_started < coordinator_ended, f"stress barrier/worker ordering mismatch for {behavior_id}:{run['run_id']}")
                 intervals.append((coordinator_started, coordinator_ended))
             _fail(max(started for started, _ in intervals) < min(ended for _, ended in intervals), f"stress workers did not overlap for {behavior_id}:{amd['run_id']}:{nvidia['run_id']}")
@@ -2882,6 +2975,11 @@ def _check_binary_artifact(manifest: dict[str, Any], artifact: dict[str, Any]) -
     build = f"-{artifact['wheel_build']}" if artifact.get("wheel_build") else ""
     expected_filename = f"{distribution}-{version}{build}-{interpreters}-{abis}-{platforms}.whl"
     _fail(Path(artifact["path"]).name == expected_filename, f"wheel filename/tag mismatch for {artifact['path']}")
+    try:
+        _, _, _, filename_tags = parse_wheel_filename(path.name)
+    except ValueError as error:
+        raise ParityError(f"invalid wheel filename/tags for {artifact['path']}") from error
+    _fail({str(tag) for tag in filename_tags} == set(tags), f"wheel filename expanded tag set mismatch for {artifact['path']}")
     _check_wheel_host_compatibility(path)
     native_members = wheel["native_elf_members"]
     if native_members:
@@ -3759,7 +3857,7 @@ def _check_runtime_python_import_inventory(acceptance: dict[str, Any], wheel_roo
                 _fail(candidate.is_file() or candidate.is_dir(), f"runtime Python wheel import is not a physical file/directory for {name}:{imported_name}")
                 continue
             if candidate.is_file():
-                _fail(str(candidate) in reviewed_files, f"unreviewed runtime Python import for {name}:{imported_name}:{candidate}")
+                _fail(str(candidate) in reviewed_files or any(candidate.is_relative_to(root) for root in reviewed_trees), f"unreviewed runtime Python import for {name}:{imported_name}:{candidate}")
                 continue
             if candidate.is_dir():
                 _fail(any(candidate.is_relative_to(root) for root in reviewed_trees), f"unreviewed runtime Python namespace path for {name}:{imported_name}:{candidate}")
@@ -5336,6 +5434,43 @@ def _source_inventory(
                 })
             logical_text = _shell_logical_text(text)
             urls = []
+            shell_variables = {}
+            container_lines = []
+            for line in logical_text.splitlines():
+                assignment = re.match(r"^\s*(?:export\s+)?([A-Za-z_]\w*)=(?:\"([^\"]*)\"|'([^']*)'|([^\s]+))\s*$", line)
+                if assignment is not None:
+                    shell_variables[assignment.group(1)] = next(value for value in assignment.groups()[1:] if value is not None)
+                    container_lines.append(line)
+                    continue
+                unset = re.match(r"^\s*unset\s+([A-Za-z_]\w*)\s*$", line)
+                if unset is not None:
+                    shell_variables.pop(unset.group(1), None)
+                    container_lines.append(line)
+                    continue
+                download = re.search(r"\b(?:curl|wget|docker\s+pull)\b", line)
+                expanded_line = line
+                if download is not None:
+                    references = list(dict.fromkeys(re.findall(r"\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)", line)))
+                    if re.search(r"https?://", line) is None:
+                        for name_match in references:
+                            name = name_match[0] or name_match[1]
+                            value = shell_variables.get(name) or (resolved_urls or {}).get(f"{path}:${name}")
+                            _fail(bool(value), f"unresolved shell download URL for {path}:${name}")
+                            if "docker pull" not in line:
+                                _fail(urlsplit(value).scheme in {"http", "https"}, f"unsupported shell download URL for {path}:${name}")
+                            if "docker pull" not in line or urlsplit(value).scheme in {"http", "https"}:
+                                urls.append((value, logical_text.find(line)))
+                            expanded_line = re.sub(rf"\$\{{{name}\}}|\${name}\b", value, expanded_line)
+                        if not references and "docker pull" not in line:
+                            _fail(False, f"nonliteral shell download arguments for {path}:{line.strip()}")
+                    else:
+                        for name_match in references:
+                            name = name_match[0] or name_match[1]
+                            value = shell_variables.get(name) or (resolved_urls or {}).get(f"{path}:${name}")
+                            if value:
+                                expanded_line = re.sub(rf"\$\{{{name}\}}|\${name}\b", value, expanded_line)
+                container_lines.append(expanded_line)
+            container_text = "\n".join(container_lines)
             for match in re.finditer(r"https?://[^\s\"'<>`]+", logical_text):
                 raw_url = match.group(0).rstrip(".,;")
                 while raw_url.endswith(")") and raw_url.count(")") > raw_url.count("("):
@@ -5400,10 +5535,10 @@ def _source_inventory(
                 if stage["base"] is None:
                     image = stage["image"]
                     records.append({"id": f"container-base/{path}/{stage['offset']}", "category": "container-base", "origin": f"base:{path}:{image}", "digest": _digest({"scratch": True}) if image == "scratch" else _digest(image)})
-            for match in re.finditer(r"\bdocker\s+(?:pull|run)\s+([^\s]+)", logical_text):
-                image = match.group(1)
+            for match in re.finditer(r"\bdocker\s+(?:pull|run)\s+([^\s]+)", container_text):
+                image = match.group(1).strip("'\"")
                 records.append({"id": f"container-base/{path}/{match.start()}", "category": "container-base", "origin": f"base:{path}:{image}", "digest": _digest(image)})
-            for match in re.finditer(r"\bdocker\s+build\s+([^\n]+)", logical_text):
+            for match in re.finditer(r"\bdocker\s+build\s+([^\n]+)", container_text):
                 arguments = match.group(1)
                 tags = re.findall(r"(?:^|\s)(?:-t|--tag)(?:=|\s+)([^\s]+)", arguments)
                 for tag_index, image in enumerate(tags):
@@ -5754,13 +5889,13 @@ def _check_production_compiler_invocation(method: dict[str, Any], invocation: di
     operation = method.get("operation")
     expected = {"native-finalize", "wheel-build", "install-assets", "link-assets", "metadata"} if method_type == "auxiliary" else {"archive-package"}
     _fail(operation in expected, f"acceptance method has an invalid auxiliary operation for {method_id}")
-    if operation == "metadata":
-        _fail(bool(argv) and argv[0] in {"/bin/chmod", "/bin/rmdir"}, f"acceptance method has a disallowed metadata command for {method_id}")
+    if operation == "metadata" and argv and argv[0] in {"/bin/chmod", "/bin/rmdir"}:
         return
     if operation in {"wheel-build", "archive-package"}:
         _fail(len(argv) >= 3 and argv[0] == "/usr/bin/python3" and argv[1] in method["source_inputs"], f"acceptance method does not execute its declared tracked builder for {method_id}")
         return
     _fail(len(argv) == 3 and argv[:2] == ["/bin/sh", "-c"], f"acceptance method must use an explicit confined shell operation for {method_id}")
+    _fail("`" not in argv[2] and "$(" not in argv[2], f"acceptance method contains shell command substitution for {method_id}")
     try:
         lexer = shlex.shlex(argv[2], posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
@@ -5784,6 +5919,8 @@ def _check_production_compiler_invocation(method: dict[str, Any], invocation: di
         allowed = {"/usr/bin/strip", "/bin/chmod"}
     elif operation == "link-assets":
         allowed = {"/bin/ln", "/usr/bin/true"}
+    elif operation == "metadata":
+        allowed = {"/bin/chmod", "/bin/rmdir"}
     else:
         allowed = {"/bin/cp", "/bin/chmod", "/usr/bin/python3"}
     for command in commands:
@@ -5854,7 +5991,7 @@ def _check_independent_source_input(source_path: str, digest: str, data: dict[st
     _fail(False, f"production source input is outside tracked/sealed sources for {source_path}")
 
 
-def _production_activity_inputs(trace_path: Path, cwd: Path, argv: list[str]) -> tuple[dict[str, list[str]], set[str]]:
+def _production_activity_inputs(trace_path: Path, cwd: Path, argv: list[str]) -> tuple[dict[str, list[str]], set[str], set[str]]:
     try:
         closure = read_activity_trace(trace_path, cwd)
     except (OSError, ValueError) as error:
@@ -5862,6 +5999,10 @@ def _production_activity_inputs(trace_path: Path, cwd: Path, argv: list[str]) ->
     trusted_roots = ("/bin", "/sbin", "/lib", "/lib64", "/usr", "/etc", "/proc", "/sys", "/dev")
     inputs = {
         value for value in closure["inputs"]
+        if not any(Path(value).is_relative_to(root) for root in trusted_roots)
+    }
+    metadata_inputs = {
+        value for value in closure["metadata_inputs"]
         if not any(Path(value).is_relative_to(root) for root in trusted_roots)
     }
     for argument in argv[1:]:
@@ -5874,7 +6015,9 @@ def _production_activity_inputs(trace_path: Path, cwd: Path, argv: list[str]) ->
             resolved = str((candidate if candidate.is_absolute() else cwd / candidate).resolve(strict=False))
             if resolved in closure["inputs"]:
                 inputs.add(resolved)
-    return closure, inputs
+            if resolved in closure["metadata_inputs"]:
+                metadata_inputs.add(resolved)
+    return closure, inputs, metadata_inputs
 
 
 def _check_production_source_closure(record: dict[str, Any], method: dict[str, Any], data: dict[str, Any], evidence: dict[str, Any], prior_outputs: dict[str, str]) -> None:
@@ -5884,8 +6027,12 @@ def _check_production_source_closure(record: dict[str, Any], method: dict[str, A
     for source_path, digest in record["source_inputs"].items():
         _check_independent_source_input(source_path, digest, data, prior_outputs)
     invocation = evidence["invocation"]
-    closure, activity_inputs = _production_activity_inputs(Path(invocation["activity_trace"]["path"]), Path(invocation["cwd"]), invocation["argv"])
-    _fail(record.get("activity_inputs") == sorted(activity_inputs), f"production activity input record mismatch for {method_id}")
+    closure, activity_inputs, activity_metadata_inputs = _production_activity_inputs(Path(invocation["activity_trace"]["path"]), Path(invocation["cwd"]), invocation["argv"])
+    _fail(record.get("activity_inputs") == sorted(activity_inputs) and record.get("activity_metadata_inputs") == sorted(activity_metadata_inputs), f"production activity input record mismatch for {method_id}")
+    try:
+        validate_activity_executions(method, invocation, closure["executions"])
+    except (OSError, ValueError) as error:
+        raise ParityError(f"invalid production descendant closure for {method_id}: {error}") from error
     expected_executions = [
         {"path": str(Path(value).resolve()), "digest": _file_digest(Path(value))}
         for value in closure["executions"]
@@ -5897,7 +6044,8 @@ def _check_production_source_closure(record: dict[str, Any], method: dict[str, A
     _fail(recorded_executions == expected_executions, f"production descendant execution closure mismatch for {method_id}")
     declared = set(record["source_inputs"])
     if record["method_type"] != "compilation":
-        _fail(activity_inputs == declared, f"auxiliary actual/declared input closure mismatch for {method_id}")
+        actual_inputs = activity_inputs | activity_metadata_inputs if method.get("operation") in {"metadata", "link-assets"} else activity_inputs
+        _fail(actual_inputs == declared, f"auxiliary actual/declared input closure mismatch for {method_id}")
         return
     _fail(record.get("dependency_file") == method.get("dependency_file") and record.get("link_inputs", []) == method.get("link_inputs", []), f"acceptance compiler evidence identity mismatch for {method_id}")
     dependency_file = Path(record["dependency_file"])
@@ -6281,6 +6429,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             if document.get("document_type") == "snapshot-tree":
                 verification_records.append({"execution": document["source_execution"]})
         execution_records.extend(verification_records)
+        execution_records.extend(record for session in data.get("stress_sessions", {}).values() for record in _stress_session_execution_records(session))
         execution_records = _execution_census([{"execution": acceptance["driver_execution"]}, *execution_records])
         for execution in [record["execution"] for record in execution_records]:
             invocation = _json_evidence(execution["invocation_path"], execution["invocation_digest"], f"execution source identity for {execution['execution_id']}")
@@ -6549,6 +6698,10 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                 _check_allowed_executable(evidence, allowed_paths)
         for record in verification_records:
             _check_allowed_executable(_check_execution(record, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False), allowed_paths)
+        for session in data.get("stress_sessions", {}).values():
+            for record in _stress_session_execution_records(session):
+                execution = record["execution"]
+                _check_allowed_executable(_check_execution(record, execution["parent_execution_id"], acceptance_run_id=execution["acceptance_run_id"], check_command=False), allowed_paths)
         for record in [*data["build_records"], *data["package_records"]]:
             _check_allowed_executable(_check_execution(record, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], path_mappings={"/workspace": str(Path(acceptance["repository_root"]).resolve())}), allowed_paths)
             if "dynamic_scan" in record:
