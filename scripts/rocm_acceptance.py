@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from scripts.rocm_binary_evidence import snapshot_tree
-from scripts.rocm_execution import canonical_digest, execute, validate_execution_record
+from scripts.rocm_execution import canonical_digest, compiler_argument_inputs, execute, read_activity_trace, validate_execution_record
 
 _PRODUCTION_SCHEMA = "deepstream-rocm-acceptance-production-v1"
 
@@ -41,27 +41,96 @@ def _dependency_file_inputs(path: Path) -> set[str]:
     return inputs
 
 
+def _validate_auxiliary_operation(method: dict[str, Any]) -> None:
+    method_id = method["id"]
+    method_type = method["method_type"]
+    operation = method.get("operation")
+    expected = {"native-finalize", "wheel-build", "install-assets", "link-assets", "metadata"} if method_type == "auxiliary" else {"archive-package"}
+    if operation not in expected:
+        raise ValueError(f"acceptance method {method_id} has an invalid auxiliary operation")
+    argv = method["argv"]
+    if operation == "metadata":
+        if not argv or argv[0] not in {"/bin/chmod", "/bin/rmdir"}:
+            raise ValueError(f"acceptance method {method_id} has a disallowed metadata command")
+        return
+    if operation in {"wheel-build", "archive-package"}:
+        if len(argv) < 3 or argv[0] != "/usr/bin/python3" or argv[1] not in method["source_inputs"]:
+            raise ValueError(f"acceptance method {method_id} must execute its declared tracked builder")
+        return
+    if len(argv) != 3 or argv[:2] != ["/bin/sh", "-c"]:
+        raise ValueError(f"acceptance method {method_id} must use an explicit confined shell operation")
+    try:
+        lexer = shlex.shlex(argv[2], posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError as error:
+        raise ValueError(f"acceptance method {method_id} has invalid shell quoting") from error
+    commands = []
+    current = []
+    for token in tokens:
+        if token == "&&":
+            if not current:
+                raise ValueError(f"acceptance method {method_id} has an empty shell operation")
+            commands.append(current)
+            current = []
+        elif token in {"|", ";", "&", "(", ")", "<", ">", ">>", "<<"}:
+            raise ValueError(f"acceptance method {method_id} has an unsupported shell operator")
+        else:
+            current.append(token)
+    if current:
+        commands.append(current)
+    if not commands:
+        raise ValueError(f"acceptance method {method_id} has no auxiliary commands")
+    if operation == "native-finalize":
+        allowed = {"/usr/bin/strip", "/bin/chmod"}
+    elif operation == "link-assets":
+        allowed = {"/bin/ln", "/usr/bin/true"}
+    else:
+        allowed = {"/bin/cp", "/bin/chmod", "/usr/bin/python3"}
+    for command in commands:
+        if command[0] not in allowed:
+            raise ValueError(f"acceptance method {method_id} has a disallowed {operation} command: {command[0]}")
+        if command[0] == "/usr/bin/python3" and (len(command) < 3 or command[1] != "-c"):
+            raise ValueError(f"acceptance method {method_id} must use inline reviewed installation logic")
+
+
 def _validate_compilation_method(method: dict[str, Any], environment: dict[str, str]) -> None:
     method_type = method.get("method_type")
     if method_type not in {"compilation", "auxiliary", "package"}:
         raise ValueError(f"acceptance method {method['id']} has invalid method_type")
     argv = method["argv"]
     compiler = environment.get("CC", "")
-    compiler_tokens = {compiler, "cc", "gcc", "clang", "nvcc", "amdclang", "/usr/bin/cc"}
-    nested = argv and (argv[0] in compiler_tokens or Path(argv[0]).name in compiler_tokens)
-    for argument in argv[1:]:
-        try:
-            nested = nested or (bool(compiler) and compiler in argument) or bool(compiler_tokens.intersection(shlex.split(argument)))
-        except ValueError as error:
-            raise ValueError(f"acceptance method {method['id']} has invalid argv quoting") from error
     if method_type == "compilation":
+        compiler_path = Path(compiler)
         if not compiler or not argv or argv[0] != compiler:
             raise ValueError(f"acceptance method {method['id']} must execute the manifested compiler directly")
+        if not compiler_path.is_file() or compiler_path.read_bytes()[:4] != b"\x7fELF":
+            raise ValueError(f"acceptance method {method['id']} requires a physical ELF compiler without a wrapper")
         dependency_file = Path(method.get("dependency_file", ""))
         if not dependency_file.is_absolute() or str(dependency_file.resolve()) != str(dependency_file):
             raise ValueError(f"acceptance method {method['id']} has a noncanonical dependency file")
-    elif nested:
-        raise ValueError(f"acceptance method {method['id']} contains a nested compiler launch")
+    else:
+        _validate_auxiliary_operation(method)
+
+
+def _activity_inputs(trace_path: Path, cwd: Path, argv: list[str]) -> tuple[dict[str, list[str]], set[str]]:
+    closure = read_activity_trace(trace_path, cwd)
+    trusted_roots = ("/bin", "/sbin", "/lib", "/lib64", "/usr", "/etc", "/proc", "/sys", "/dev")
+    inputs = {
+        value for value in closure["inputs"]
+        if not any(Path(value).is_relative_to(root) for root in trusted_roots)
+    }
+    for argument in argv[1:]:
+        try:
+            tokens = shlex.split(argument)
+        except ValueError:
+            tokens = [argument]
+        for token in tokens:
+            candidate = Path(token)
+            resolved = str((candidate if candidate.is_absolute() else cwd / candidate).resolve(strict=False))
+            if resolved in closure["inputs"]:
+                inputs.add(resolved)
+    return closure, inputs
 
 
 def _write_canonical(path: Path, document: dict[str, Any]) -> str:
@@ -99,7 +168,7 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
         environment = method["environment"]
         _validate_compilation_method(method, environment)
         source_inputs = method.get("source_inputs", {})
-        if not source_inputs:
+        if not source_inputs and method.get("operation") not in {"link-assets", "metadata"}:
             raise ValueError(f"acceptance method {method_id} has no source input closure")
         source_roots = [repository, *(Path(value).resolve() for value in manifest.get("sealed_source_roots", []))]
         prior_outputs = {
@@ -131,6 +200,7 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
             environment=environment,
             source_commit=manifest["evaluation_commit"],
             source_tree_digest=manifest["source_tree_digest"],
+            activity_trace=True,
         )
         if execution["exit_code"] != 0:
             terminal = json.loads(Path(execution["terminal_path"]).read_text())
@@ -143,19 +213,26 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
             parent_execution_id=manifest["parent_execution_id"],
             require_success=True,
         )
+        invocation = evidence["invocation"]
+        closure, activity_inputs = _activity_inputs(Path(invocation["activity_trace"]["path"]), Path(invocation["cwd"]), invocation["argv"])
+        activity_executions = [
+            {"path": value, "digest": _digest_file(Path(value))}
+            for value in closure["executions"]
+        ]
         compiler_inputs = None
+        expanded_link_inputs = []
         if dependency_file is not None:
             compiler_inputs = _dependency_file_inputs(dependency_file)
-            link_inputs = method.get("link_inputs", [])
-            for value in link_inputs:
-                candidate = Path(value)
-                if not candidate.is_absolute() or str(candidate.resolve()) != value or value not in method["argv"]:
-                    raise ValueError(f"acceptance method {method_id} link input is not an actual compiler argument: {value}")
-                if not any(candidate.is_relative_to(source_root) for source_root in source_roots):
-                    raise ValueError(f"acceptance method {method_id} link input is outside sealed roots: {value}")
-            compiler_inputs.update(link_inputs)
-            if compiler_inputs != set(source_inputs):
-                raise ValueError(f"acceptance method {method_id} compiler input closure mismatch: actual={sorted(compiler_inputs)} declared={sorted(source_inputs)}")
+            arguments = compiler_argument_inputs(invocation["argv"], Path(invocation["cwd"]), closure["inputs"])
+            compiler_inputs.update(activity_inputs)
+            compiler_inputs.update(arguments["actual_inputs"])
+            expanded_link_inputs = arguments["link_inputs"]
+            if set(method.get("link_inputs", [])) != set(expanded_link_inputs):
+                raise ValueError(f"acceptance method {method_id} compiler link-input declaration mismatch: actual={sorted(expanded_link_inputs)} declared={method.get('link_inputs', [])}")
+        elif activity_inputs != set(source_inputs):
+            raise ValueError(f"acceptance method {method_id} auxiliary actual/declared input closure mismatch: actual={sorted(activity_inputs)} declared={sorted(source_inputs)}")
+        if compiler_inputs is not None and compiler_inputs != set(source_inputs):
+            raise ValueError(f"acceptance method {method_id} compiler input closure mismatch: actual={sorted(compiler_inputs)} declared={sorted(source_inputs)}")
         after = _entries(root)
         expected_files = method.get("outputs", {})
         expected_links = method.get("links", {})
@@ -188,10 +265,13 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
             "id": method_id,
             "kind": method["kind"],
             "method_type": method["method_type"],
+            "operation": method.get("operation"),
             "depends_on": method.get("depends_on", []),
             "root": str(root),
             "environment": method["environment"],
             "source_inputs": source_inputs,
+            "activity_inputs": sorted(activity_inputs),
+            "activity_executions": activity_executions,
             "before_entries": before,
             "after_entries": after,
             "outputs": expected_files,
@@ -204,7 +284,7 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
             record["dependency_file"] = str(dependency_file)
             record["dependency_file_digest"] = _digest_file(dependency_file)
             record["compiler_inputs"] = sorted(compiler_inputs)
-            record["link_inputs"] = list(method.get("link_inputs", []))
+            record["link_inputs"] = list(expanded_link_inputs)
         record["record_digest"] = canonical_digest(record)
         completed[method_id] = record
         records.append(record)

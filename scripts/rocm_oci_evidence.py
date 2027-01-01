@@ -379,13 +379,26 @@ def _canonical_payload_path(value: Any, label: str) -> str:
     return value
 
 
+def _canonical_container_working_dir(value: Any) -> str:
+    if value in {None, ""}:
+        return "/"
+    _fail(isinstance(value, str) and bool(value), "config.config.WorkingDir must be a canonical absolute container path")
+    _fail("\0" not in value and "\\" not in value, f"unsafe config.config.WorkingDir: {value!r}")
+    _fail(value.startswith("/") and not value.startswith("//"), f"nonabsolute config.config.WorkingDir: {value!r}")
+    _fail(posixpath.normpath(value) == value and all(part not in {"", ".", ".."} for part in PurePosixPath(value).parts), f"noncanonical or escaping config.config.WorkingDir: {value!r}")
+    return value
+
+
 def _resolved_link(path: str, target: Any, kind: str, label: str) -> str:
     _fail(isinstance(target, str) and bool(target), f"empty {kind} target in {label}: {path}")
     _fail("\0" not in target and "\\" not in target, f"unsafe {kind} target in {label}: {path}")
-    _fail(not PurePosixPath(target).is_absolute(), f"absolute {kind} target in {label}: {path}")
-    base = "" if kind == "hardlink" else posixpath.dirname(path)
+    absolute = PurePosixPath(target).is_absolute()
+    _fail(kind == "symlink" or not absolute, f"absolute {kind} target in {label}: {path}")
+    base = "" if kind == "hardlink" or absolute else posixpath.dirname(path)
     resolved = posixpath.normpath(posixpath.join(base, target))
-    _fail(resolved != ".." and not resolved.startswith("../"), f"escaping {kind} target in {label}: {path}")
+    if absolute:
+        resolved = resolved.lstrip("/")
+    _fail(resolved not in {"", ".", ".."} and not resolved.startswith("../"), f"escaping {kind} target in {label}: {path}")
     return resolved
 
 
@@ -944,6 +957,7 @@ def inspect_oci_layout(
     if runtime_config is None:
         runtime_config = {}
     runtime_config = _mapping(runtime_config, "config.config")
+    _canonical_container_working_dir(runtime_config.get("WorkingDir"))
     entrypoint = _string_array_or_null(runtime_config.get("Entrypoint"), "config.config.Entrypoint")
     cmd = _string_array_or_null(runtime_config.get("Cmd"), "config.config.Cmd")
     environment_list = _string_array_or_null(runtime_config.get("Env"), "config.config.Env") or []

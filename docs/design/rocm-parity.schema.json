@@ -763,7 +763,7 @@
             "properties": {
               "path": { "type": "string", "minLength": 1 },
               "digest": { "$ref": "#/$defs/digest" },
-              "kind": { "type": "string", "enum": ["host-tool", "system-runtime", "source-runner", "parser-module"] },
+              "kind": { "type": "string", "enum": ["host-tool", "system-runtime", "source-runner", "parser-module", "system-python", "system-python-tree"] },
               "reviewer": { "type": "string", "minLength": 1 }
             },
             "additionalProperties": false
@@ -793,8 +793,17 @@
               "license": { "type": "string", "minLength": 1 },
               "reviewer": { "type": "string", "minLength": 1 },
               "source_lock": { "type": "string", "minLength": 1 },
-              "source_callsite": { "type": "string", "minLength": 1 }
+              "source_callsite": { "type": "string", "minLength": 1 },
+              "license_evidence": { "$ref": "#/$defs/digest" },
+              "amd_use_grant": { "$ref": "#/$defs/digest" },
+              "redistribution_grant": { "$ref": "#/$defs/digest" }
             },
+            "allOf": [
+              {
+                "if": { "required": ["source_lock"] },
+                "then": { "required": ["source_callsite", "license_evidence", "amd_use_grant", "redistribution_grant"] }
+              }
+            ],
             "additionalProperties": false
           }
         },
@@ -1147,11 +1156,12 @@
     },
     "stress_session": {
       "type": "object",
-      "required": ["schema", "session_id", "clock_id", "evidence_path", "barrier", "workers", "record_digest"],
+      "required": ["schema", "session_id", "clock_id", "coordinator_id", "evidence_path", "barrier", "workers", "record_digest"],
       "properties": {
         "schema": { "const": "deepstream-rocm-stress-session-v1" },
         "session_id": { "type": "string", "minLength": 1 },
-        "clock_id": { "const": "wall" },
+        "clock_id": { "const": "coordinator-wall" },
+        "coordinator_id": { "type": "string", "minLength": 1 },
         "evidence_path": { "type": "string", "pattern": "^/" },
         "barrier": {
           "type": "object",
@@ -1169,7 +1179,7 @@
           "type": "array", "minItems": 2, "maxItems": 2,
           "items": {
             "type": "object",
-            "required": ["run_id", "backend", "execution_id", "raw_digest", "ready_wall_ns", "started_wall_ns", "ended_wall_ns"],
+            "required": ["run_id", "backend", "execution_id", "raw_digest", "ready_wall_ns", "started_wall_ns", "ended_wall_ns", "coordinator_ready_wall_ns", "coordinator_started_wall_ns", "coordinator_ended_wall_ns", "coordinator_process_id"],
             "properties": {
               "run_id": { "type": "string", "minLength": 1 },
               "backend": { "type": "string", "enum": ["amd", "nvidia"] },
@@ -1177,7 +1187,11 @@
               "raw_digest": { "$ref": "#/$defs/digest" },
               "ready_wall_ns": { "type": "integer", "minimum": 0 },
               "started_wall_ns": { "type": "integer", "minimum": 0 },
-              "ended_wall_ns": { "type": "integer", "minimum": 1 }
+              "ended_wall_ns": { "type": "integer", "minimum": 1 },
+              "coordinator_ready_wall_ns": { "type": "integer", "minimum": 0 },
+              "coordinator_started_wall_ns": { "type": "integer", "minimum": 0 },
+              "coordinator_ended_wall_ns": { "type": "integer", "minimum": 1 },
+              "coordinator_process_id": { "type": "integer", "minimum": 1 }
             },
             "additionalProperties": false
           }
@@ -1778,8 +1792,23 @@
               "source_repository": { "type": "string", "minLength": 1 },
               "source_revision": { "$ref": "#/$defs/commit" },
               "source_lock": { "type": "string", "minLength": 1 },
-              "source_callsite": { "type": "string", "minLength": 1 }
+              "source_callsite": { "type": "string", "minLength": 1 },
+              "uri": { "type": "string", "minLength": 1 },
+              "license": { "type": "string", "minLength": 1 },
+              "reviewer": { "type": "string", "minLength": 1 },
+              "license_evidence": { "$ref": "#/$defs/digest" },
+              "amd_use_grant": { "$ref": "#/$defs/digest" },
+              "redistribution_grant": { "$ref": "#/$defs/digest" }
             },
+            "allOf": [
+              {
+                "if": {
+                  "required": ["source_lock"],
+                  "not": { "required": ["source_callsite"] }
+                },
+                "then": { "required": ["uri", "license", "reviewer", "license_evidence", "amd_use_grant", "redistribution_grant"] }
+              }
+            ],
             "additionalProperties": false
           }
         },

@@ -28,7 +28,7 @@ import zstandard
 
 from scripts.rocm_binary_evidence import inspect_archive, inspect_elf_bytes, inspect_wheel, snapshot_tree
 from scripts.rocm_config import canonicalize_configuration, canonicalize_pair, canonicalizer_digest
-from scripts.rocm_execution import execute, validate_execution_record
+from scripts.rocm_execution import compiler_argument_inputs, execute, read_activity_trace, validate_execution_record
 from scripts.rocm_acceptance import run_production
 from scripts.rocm_oci_runtime import _docker_archive_from_oci, _prepare_oci_archive_layout, _tree_identity, _verify_inspected_container_identity, build_image_classic, run_container, run_host_driver_confinement
 from scripts.rocm_oci_evidence import _apply_layer, _final_regular_content, inspect_oci_layout
@@ -64,6 +64,7 @@ from scripts.validate_rocm_parity import (
     _probe_execution_events,
     _check_dynamic_inventory_coverage,
     _check_runtime_mapping_coverage,
+    _check_runtime_python_import_inventory,
     _check_wheel_host_compatibility,
     _check_wheelhouse,
     _check_package_outputs,
@@ -78,6 +79,7 @@ from scripts.validate_rocm_parity import (
     _git_clone_instructions,
     _loader_dependency_parents,
     _check_rdma_evidence,
+    _check_stress_concurrency,
     _check_toolchain,
     _permission_document,
     _package_closure_digest,
@@ -90,6 +92,7 @@ from scripts.validate_rocm_parity import (
     _snapshot_tree_source_code,
     _git_blob_oid,
     _check_oci_native_closure,
+    _check_oci_device_policy,
     _check_source4_topology,
     _check_workload_gpu_activity,
     _parse_rocprof_activity,
@@ -1181,13 +1184,14 @@ def _refresh_stress_sessions(data):
             continue
         workers = []
         orchestration = STRESS_ORCHESTRATIONS.get(id(data), {})
-        released_wall_ns = orchestration.get("released") or min(
-            json.loads(Path(run["execution"]["invocation_path"]).read_text())["started_wall_ns"]
-            for run, _ in participants
-        )
+        observations = orchestration.get("observations", {})
+        if any(run["run_id"] not in observations for run, _ in participants):
+            raise ValueError(f"missing coordinator observation for stress session {session_id}")
+        released_wall_ns = orchestration.get("released") or min(observations[run["run_id"]]["started_wall_ns"] for run, _ in participants)
         for run, raw in sorted(participants, key=lambda item: item[0]["backend"]):
             invocation = json.loads(Path(run["execution"]["invocation_path"]).read_text())
             terminal = json.loads(Path(run["execution"]["terminal_path"]).read_text())
+            observation = observations[run["run_id"]]
             workers.append({
                 "run_id": run["run_id"],
                 "backend": run["backend"],
@@ -1196,11 +1200,16 @@ def _refresh_stress_sessions(data):
                 "ready_wall_ns": orchestration.get("ready", {}).get(run["run_id"], released_wall_ns),
                 "started_wall_ns": invocation["started_wall_ns"],
                 "ended_wall_ns": terminal["ended_wall_ns"],
+                "coordinator_ready_wall_ns": observation["ready_wall_ns"],
+                "coordinator_started_wall_ns": observation["started_wall_ns"],
+                "coordinator_ended_wall_ns": observation["ended_wall_ns"],
+                "coordinator_process_id": observation["process_id"],
             })
         session = {
             "schema": "deepstream-rocm-stress-session-v1",
             "session_id": session_id,
-            "clock_id": "wall",
+            "clock_id": "coordinator-wall",
+            "coordinator_id": orchestration["coordinator_id"],
             "evidence_path": str(_evidence_root(data) / f"{session_id}.json"),
             "barrier": {
                 "participant_run_ids": sorted(worker["run_id"] for worker in workers),
@@ -1501,13 +1510,30 @@ def _shared_stress_execution(data, run, orchestration=None):
         environment["ROCM_PATH"] = backend_environment["rocm_path"]
     else:
         environment["CUDA_PATH"] = backend_environment["cuda_path"]
-    if orchestration is not None:
-        with orchestration["lock"]:
-            orchestration["ready"][run["run_id"]] = time.time_ns()
+    if orchestration is None:
+        orchestration = STRESS_ORCHESTRATIONS.setdefault(id(data), {
+            "barrier": None, "lock": threading.Lock(), "ready": {}, "released": None,
+            "observations": {}, "coordinator_id": f"fixture-coordinator-{os.getpid()}",
+        })
+    with orchestration["lock"]:
+        ready_wall_ns = time.time_ns()
+        orchestration["ready"][run["run_id"]] = ready_wall_ns
+        orchestration["observations"][run["run_id"]] = {"ready_wall_ns": ready_wall_ns}
+    if orchestration["barrier"] is not None:
         orchestration["barrier"].wait()
         with orchestration["lock"]:
             if orchestration["released"] is None:
                 orchestration["released"] = time.time_ns()
+
+    def observe_spawn(process):
+        with orchestration["lock"]:
+            orchestration["observations"][run["run_id"]].update(started_wall_ns=time.time_ns(), process_id=process.pid)
+
+    def observe_complete(process):
+        with orchestration["lock"]:
+            orchestration["observations"][run["run_id"]]["ended_wall_ns"] = time.time_ns()
+        _refresh_source4_stage_evidence(data, target_run=run, force=True, stdout_path=root / (hashlib.sha256(execution_id.encode()).hexdigest()[:24] + ".stdout"))
+
     execution = execute(
         ["/usr/bin/python3", str(worker), str(spec_path)],
         cwd=root,
@@ -1518,7 +1544,8 @@ def _shared_stress_execution(data, run, orchestration=None):
         environment=environment,
         source_commit=data["evaluation_commit"],
         source_tree_digest=data["baseline_catalog"]["source_tree_digest"],
-        on_complete=lambda _process: _refresh_source4_stage_evidence(data, target_run=run, force=True, stdout_path=root / (hashlib.sha256(execution_id.encode()).hexdigest()[:24] + ".stdout")),
+        on_spawn=observe_spawn,
+        on_complete=observe_complete,
     )
     runner_path = json.loads(Path(execution["invocation_path"]).read_text())["runner_path"]
     mappings = {str(root): str(root), runner_path: str(root / "runner.py")}
@@ -1790,25 +1817,40 @@ def _production_manifest(data):
             dependency_file = str(root / f"{method_id}.d") if method_type == "compilation" else None
             if dependency_file is not None:
                 argv = [*argv, "-nostdinc", "-MD", "-MF", dependency_file]
-            link_inputs = [str(dependency_path)] if method_id == f"compile-{backend}-libprobe" and linked is not None and audited is None else []
+            link_inputs = [str(dependency_path)] if method_id == f"compile-{backend}-libprobe" and (linked is not None or audited is not None) else []
             argv = [argument.replace("/usr/bin/cc", execution_environment["CC"]) for argument in argv]
-            if method_id in {f"compile-{backend}-libprobe", f"finalize-{backend}-libprobe"}:
+            if method_id == f"compile-{backend}-libprobe":
                 source_path = repository / f"src/probe_{backend}{'_linked' if linked or audited else ''}.s"
                 source_inputs = {str(source_path): source_digest(source_path)}
-                if linked is not None and audited is None:
+                if linked is not None or audited is not None:
                     source_inputs[str(dependency_path)] = source_digest(dependency_path)
-            elif method_id in {f"compile-{backend}-source4-app", f"finalize-{backend}-source4-app"}:
+            elif method_id == f"finalize-{backend}-libprobe":
+                output_path = Path(manifest["root"]) / "libprobe.so"
+                source_inputs = {str(output_path): outputs["libprobe.so"]}
+            elif method_id == f"compile-{backend}-source4-app":
                 source_path = repository / f"src/app_{backend}.s"
                 source_inputs = {str(source_path): source_digest(source_path)}
+            elif method_id == f"finalize-{backend}-source4-app":
+                output_path = Path(manifest["root"]) / SOURCE4_APP_PATH
+                source_inputs = {str(output_path): outputs[SOURCE4_APP_PATH]}
             elif method_id == f"copy-{backend}-source4-config":
                 source_path = repository / f"configs/source4-{backend}.txt"
                 source_inputs = {str(source_path): source_digest(source_path)}
             else:
                 source_inputs = {str(repository / "build/fixture_wheel_worker.py"): source_digest(repository / "build/fixture_wheel_worker.py")}
+            operation = None
+            if method_type == "auxiliary":
+                if method_id.startswith("finalize-"):
+                    operation = "native-finalize"
+                elif method_id.startswith("build-"):
+                    operation = "wheel-build"
+                else:
+                    operation = "install-assets"
             methods.append({
                 "id": method_id,
                 "kind": "build",
                 "method_type": method_type,
+                "operation": operation,
                 "depends_on": depends_on,
                 "root": manifest["root"],
                 "cwd": manifest["root"] if method_id.startswith(("compile-", "build-")) else str(repository),
@@ -1830,6 +1872,7 @@ def _production_manifest(data):
             "id": method_id,
             "kind": "package",
             "method_type": "package",
+            "operation": "archive-package",
             "depends_on": [f"copy-{backend}-source4-config"],
             "root": environment["package_staging_root"],
             "cwd": str(repository),
@@ -2292,6 +2335,8 @@ def _refresh_execution_evidence(data):
             "lock": threading.Lock(),
             "ready": {},
             "released": None,
+            "observations": {},
+            "coordinator_id": f"fixture-coordinator-{os.getpid()}",
         }
         STRESS_ORCHESTRATIONS[id(data)] = orchestration
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(stress_runs)) as executor:
@@ -2843,7 +2888,7 @@ def _refresh_confinement(data):
         path.write_text("#!/bin/sh\nexit 1\n")
         path.chmod(0o755)
     executable_paths = {
-        "/usr/bin/bash", "/bin/sh", "/usr/bin/cc", "/usr/bin/docker", "/usr/bin/python3", "/bin/cp", "/usr/bin/strip", "/bin/chmod", "/usr/bin/as", "/usr/bin/ld", "/usr/bin/gpg", str(Path("/sbin/ldconfig").resolve()), acceptance["inventory_frontend"]["path"],
+        "/usr/bin/bash", "/bin/sh", "/usr/bin/cc", "/usr/bin/strace", "/usr/bin/docker", "/usr/bin/python3", "/bin/cp", "/usr/bin/strip", "/bin/chmod", "/usr/bin/as", "/usr/bin/ld", "/usr/bin/gpg", str(Path("/sbin/ldconfig").resolve()), acceptance["inventory_frontend"]["path"],
         *(str(Path(manifest["root"]) / SOURCE4_APP_PATH) for manifest in data["install_manifests"] if (Path(manifest["root"]) / SOURCE4_APP_PATH).is_file()),
         *(manifest["toolchain"]["compiler_path"] for manifest in data["install_manifests"]),
         *(str(root / "commands" / name) for name in ("run", "make", "deepstream-app", "runtime-inventory")),
@@ -2884,10 +2929,22 @@ def _refresh_confinement(data):
     for identity in runtime_identities:
         for path_key, digest_key in (("runtime_path", "runtime_digest"), ("docker_cli_path", "docker_cli_digest"), ("buildx_path", "buildx_digest"), ("container_runtime_path", "container_runtime_digest")):
             add_immutable(identity.get(path_key), identity.get(digest_key), "system-runtime")
+    for check in acceptance["runtime_python_checks"].values():
+        terminal = json.loads(Path(check["execution"]["terminal_path"]).read_text())
+        output = json.loads(Path(terminal["stdout_path"]).read_text())
+        wheel_root = Path(check["wheel_root"]).resolve()
+        for imported in output.get("imports", {}).values():
+            for value in [imported.get("file"), *imported.get("path", [])]:
+                if not value:
+                    continue
+                candidate = Path(value)
+                if candidate.is_file() and not candidate.resolve().is_relative_to(wheel_root) and any(candidate.is_relative_to(root) for root in (Path("/usr/lib/python"), Path("/usr/local/lib/python"))):
+                    HOST_RUNTIME_INPUTS.update((str(candidate), str(candidate.resolve())))
     for path in sorted(HOST_RUNTIME_INPUTS):
         candidate = Path(path)
         if candidate.is_file():
-            add_immutable(candidate, "sha256:" + hashlib.sha256(candidate.read_bytes()).hexdigest(), "system-runtime")
+            kind = "system-python" if any(candidate.is_relative_to(root) for root in (Path("/usr/lib/python"), Path("/usr/local/lib/python"))) and candidate.suffix == ".py" else "system-runtime"
+            add_immutable(candidate, "sha256:" + hashlib.sha256(candidate.read_bytes()).hexdigest(), kind)
     acceptance["immutable_inputs"] = sorted(immutable.values(), key=lambda item: item["path"])
     shims = []
     for manager in shim_managers:
@@ -3077,8 +3134,41 @@ def _refresh_asset_documents(data):
         body_path.write_bytes(json.dumps(body, sort_keys=True, separators=(",", ":")).encode())
         body_digest = _digest(body)
         signature_path = root / f"{label}.sig"
+        document_path = _evidence_root(data) / f"{label}.json"
+        if document_path.is_file() and signature_path.is_file():
+            try:
+                existing = json.loads(document_path.read_text())
+                authentication = existing["authenticated_provenance"]
+                execution = authentication["verification_execution"]
+                invocation = json.loads(Path(execution["invocation_path"]).read_text())
+                signature_digest = "sha256:" + hashlib.sha256(signature_path.read_bytes()).hexdigest()
+                reusable = (
+                    {key: value for key, value in existing.items() if key != "authenticated_provenance"} == body
+                    and authentication["body_digest"] == body_digest
+                    and authentication["signature_digest"] == signature_digest
+                    and authentication["key_id"] == fingerprint
+                    and invocation["source_commit"] == data["evaluation_commit"]
+                    and invocation["source_tree_digest"] == data["baseline_catalog"]["source_tree_digest"]
+                )
+                if reusable:
+                    terminal = validate_execution_record(
+                        execution,
+                        acceptance_run_id=data["acceptance_run"]["id"],
+                        parent_execution_id="driver",
+                        require_success=True,
+                    )["terminal"]
+                    if authentication["status_path"] == terminal["stdout_path"] and authentication["status_digest"] == terminal["stdout_digest"]:
+                        data.setdefault("grant_bodies", {})[body_digest] = str(body_path)
+                        data.setdefault("grant_signatures", {})[signature_digest] = str(signature_path)
+                        data.setdefault("trusted_keys", {})[fingerprint] = str(public_key)
+                        data["baseline_catalog"].setdefault("trusted_grant_fingerprints", {})[fingerprint] = body["issuer"]
+                        digest = "sha256:" + hashlib.sha256(document_path.read_bytes()).hexdigest()
+                        documents[digest] = str(document_path)
+                        return digest
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
         subprocess.run(
-            ["gpg", "--homedir", str(home), "--batch", "--yes", "--pinentry-mode", "loopback", "--passphrase", "", "--local-user", fingerprint, "--detach-sign", "--output", str(signature_path), str(body_path)],
+            ["gpg", "--homedir", str(home), "--batch", "--yes", "--pinentry-mode", "loopback", "--passphrase", "", "--faked-system-time", "2000000000", "--local-user", fingerprint, "--detach-sign", "--output", str(signature_path), str(body_path)],
             check=True,
             capture_output=True,
         )
@@ -3249,6 +3339,41 @@ def _refresh_asset_documents(data):
                 "reviewers": ["test", "reviewer-b"],
             }
             asset["tree_manifest"] = write_grant(f"snapshot-{len(documents)}-tree-evidence", tree_document)
+    for install_manifest in data["install_manifests"]:
+        package = next((record for record in data["package_records"] if record["backend"] == install_manifest["backend"]), None)
+        if package is None:
+            continue
+        for artifact in install_manifest["artifacts"]:
+            if artifact.get("origin", "deepstream") != "third-party":
+                continue
+            packaged = next(item for item in package["artifacts"] if item["path"] == artifact["path"])
+            if artifact["file_type"] == "wheel":
+                evidence = next(item for item in data["acceptance_run"].get("wheelhouse", {}).values() if item["backend"] == install_manifest["backend"] and item["artifact_path"] == artifact["path"])
+            else:
+                evidence = packaged
+                evidence.setdefault("uri", f"https://example.invalid/{artifact['path']}")
+                evidence.setdefault("license", "MIT")
+                evidence.setdefault("reviewer", "test")
+            expected = {
+                "asset_id": f"third-party:{install_manifest['backend']}:{artifact['path']}",
+                "uri": evidence["uri"],
+                "revision": packaged["source_revision"],
+                "asset_digest": artifact["digest"],
+            }
+            member_digests = {member["path"]: member["digest"] for member in artifact.get("native_members", [])}
+            label = "third-party-" + hashlib.sha256(f"{install_manifest['backend']}:{artifact['path']}".encode()).hexdigest()[:24]
+            evidence["license_evidence"] = write_document(
+                f"{label}-license",
+                {"schema_version": 1, "document_type": "license", **expected, "license": evidence["license"], "license_text": f"{evidence['license']} third-party license and redistribution conditions\n", "reviewers": ["test", "reviewer-b"]},
+            )
+            evidence["amd_use_grant"] = write_grant(
+                f"{label}-amd-grant",
+                {"schema_version": 1, "document_type": "grant", **expected, "amd_use": True, "redistribution": True, "member_digests": member_digests, "reviewers": ["test", "reviewer-b"]},
+            )
+            evidence["redistribution_grant"] = write_grant(
+                f"{label}-redistribution-grant",
+                {"schema_version": 1, "document_type": "grant", **expected, "amd_use": True, "redistribution": True, "member_digests": member_digests, "reviewers": ["test", "reviewer-b"]},
+            )
     data["asset_documents"] = documents
 
 
@@ -3265,7 +3390,7 @@ def _prepare_host_tools(data):
         str(path) for base in ("/usr/lib/gcc", "/usr/libexec/gcc", "/usr/lib/python3.12") for path in Path(base).rglob("*")
         if path.is_file() and (path.stat().st_mode & 0o111 or ".so" in path.name) and not {"32", "x32"}.intersection(path.parts)
     ]
-    for binary in ("/bin/bash", "/bin/sh", "/usr/bin/python3", "/usr/bin/make", "/bin/cp", "/usr/bin/strip", "/bin/chmod", "/usr/bin/cc", "/usr/bin/as", "/usr/bin/ld", *native_tool_inputs):
+    for binary in ("/bin/bash", "/bin/sh", "/usr/bin/python3", "/usr/bin/make", "/bin/cp", "/usr/bin/strip", "/bin/chmod", "/usr/bin/cc", "/usr/bin/strace", "/usr/bin/as", "/usr/bin/ld", *native_tool_inputs):
         result = subprocess.run(["ldd", binary], check=False, capture_output=True, text=True)
         if result.returncode != 0:
             continue
@@ -3291,7 +3416,7 @@ def _refresh_toolchains(data):
     for manifest in data["install_manifests"]:
         backend = manifest["backend"]
         root = _shared_fixture_root() / f"toolchain-{backend}"
-        compiler = root / "bin" / ("clang" if backend == "amd" else "nvcc")
+        compiler = Path("/usr/bin/cc").resolve()
         header = root / "include" / ("hip/hip_runtime.h" if backend == "amd" else "cuda_runtime.h")
         library = root / "lib" / ("libamdhip64.so" if backend == "amd" else "libcudart.so")
         toolchain = manifest["toolchain"]
@@ -3301,7 +3426,7 @@ def _refresh_toolchains(data):
             toolchain.get("runtime_root") == str(root)
             and toolchain.get("compiler_path") == str(compiler)
             and compiler.is_file()
-            and compiler.read_bytes() == b"#!/bin/sh\nexec /usr/bin/cc \"$@\"\n"
+            and compiler.read_bytes() == Path("/usr/bin/cc").resolve().read_bytes()
             and header.is_file()
             and header.read_text() == f"#pragma once\n#define DEEPSTREAM_{backend.upper()}_TOOLCHAIN 1\n"
             and library.is_file()
@@ -3323,10 +3448,8 @@ def _refresh_toolchains(data):
             continue
         if root.exists():
             shutil.rmtree(root)
-        for path in (compiler, header, library):
+        for path in (header, library):
             path.parent.mkdir(parents=True, exist_ok=True)
-        compiler.write_text("#!/bin/sh\nexec /usr/bin/cc \"$@\"\n")
-        compiler.chmod(0o755)
         header.write_text(f"#pragma once\n#define DEEPSTREAM_{backend.upper()}_TOOLCHAIN 1\n")
         library.write_bytes(_elf_fixture(backend))
         version_execution = execute(
@@ -4564,10 +4687,37 @@ def test_runtime_unexpected_non_nvidia_mapping_is_rejected(tmp_path):
         _check_runtime_mapping_coverage(reviewed, [str(known), str(unexpected)])
 
 
+def test_runtime_python_transitive_imports_require_reviewed_non_nvidia_paths(tmp_path):
+    wheel_root = tmp_path / "wheel"
+    wheel_root.mkdir()
+    local = wheel_root / "pkg" / "__init__.py"
+    local.parent.mkdir()
+    local.write_text("")
+    rogue = tmp_path / "rogue.py"
+    rogue.write_text("value = 1\n")
+    imports = {
+        "pkg": {"file": str(local), "path": []},
+        "rogue": {"file": str(rogue), "path": []},
+    }
+    with pytest.raises(ParityError, match="unreviewed runtime Python import.*rogue"):
+        _check_runtime_python_import_inventory({"immutable_inputs": []}, wheel_root, imports, "wheel:pkg/__init__.py")
+    imports["rogue"] = {"file": None, "path": [str(tmp_path / "rogue-namespace")]}
+    (tmp_path / "rogue-namespace").mkdir()
+    with pytest.raises(ParityError, match="unreviewed runtime Python namespace path"):
+        _check_runtime_python_import_inventory({"immutable_inputs": []}, wheel_root, imports, "wheel:pkg/__init__.py")
+    imports.pop("rogue")
+    imports["nvidia"] = {"file": str(rogue), "path": []}
+    with pytest.raises(ParityError, match="imported an NVIDIA package"):
+        _check_runtime_python_import_inventory({"immutable_inputs": []}, wheel_root, imports, "wheel:pkg/__init__.py")
+    imports.pop("nvidia")
+    acceptance = {"immutable_inputs": [{"path": str(rogue), "digest": "sha256:" + hashlib.sha256(rogue.read_bytes()).hexdigest(), "kind": "system-python", "reviewer": "test"}]}
+    imports["reviewed"] = {"file": str(rogue), "path": []}
+    _check_runtime_python_import_inventory(acceptance, wheel_root, imports, "wheel:pkg/__init__.py")
+
+
 def test_production_compiler_requires_actual_executable_identity(tmp_path):
     compiler = tmp_path / "clang"
-    compiler.write_text("#!/bin/sh\nexec /usr/bin/cc \"$@\"\n")
-    compiler.chmod(0o755)
+    shutil.copy2(Path("/usr/bin/cc").resolve(), compiler)
     toolchain = {
         "compiler_path": str(compiler),
         "compiler_digest": "sha256:" + hashlib.sha256(compiler.read_bytes()).hexdigest(),
@@ -4579,6 +4729,13 @@ def test_production_compiler_requires_actual_executable_identity(tmp_path):
     }
     method = {"id": "build-amd-renamed", "method_type": "compilation", "dependency_file": str(tmp_path / "probe.d")}
     _check_production_compiler_invocation(method, invocation, toolchain)
+    wrapper = tmp_path / "wrapper-clang"
+    wrapper.write_text("#!/bin/sh\nexec /usr/bin/cc \"$@\"\n")
+    wrapper.chmod(0o755)
+    wrapped_toolchain = {"compiler_path": str(wrapper), "compiler_digest": "sha256:" + hashlib.sha256(wrapper.read_bytes()).hexdigest()}
+    wrapped_invocation = {**invocation, "argv": [str(wrapper), "-shared"], "executable_path": str(wrapper), "executable_digest": wrapped_toolchain["compiler_digest"]}
+    with pytest.raises(ParityError, match="compiler wrapper is not a physical ELF"):
+        _check_production_compiler_invocation(method, wrapped_invocation, wrapped_toolchain)
     substituted = {
         "argv": ["/bin/sh", "-c", f"echo {compiler}; /usr/bin/cc -shared probe.s"],
         "executable_path": "/bin/sh",
@@ -4589,8 +4746,34 @@ def test_production_compiler_requires_actual_executable_identity(tmp_path):
     substituted["argv"] = invocation["argv"]
     with pytest.raises(ParityError, match="compiler executable mismatch"):
         _check_production_compiler_invocation(method, substituted, toolchain)
-    with pytest.raises(ParityError, match="nested compiler launch"):
-        _check_production_compiler_invocation({**method, "method_type": "auxiliary"}, substituted, toolchain)
+    substituted["argv"] = ["/bin/sh", "-c", "/usr/bin/g++ -shared /tmp/hidden.cpp -o /tmp/libhidden.so"]
+    with pytest.raises(ParityError, match="disallowed native-finalize command"):
+        _check_production_compiler_invocation({**method, "method_type": "auxiliary", "operation": "native-finalize", "source_inputs": {}}, substituted, toolchain)
+
+
+def test_activity_trace_retains_nonblocking_and_preexisting_inputs(tmp_path):
+    trace = tmp_path / "activity.strace"
+    trace.write_text(
+        '123 openat(AT_FDCWD, "/tmp/hidden.s", O_RDONLY|O_NONBLOCK) = 3\n'
+        '123 openat(AT_FDCWD, "/tmp/existing.o", O_WRONLY|O_TRUNC) = 4\n'
+        '123 openat(AT_FDCWD, "/tmp/existing.o", O_RDONLY) = 5\n'
+        '123 openat(AT_FDCWD, "/tmp/new.o", O_WRONLY|O_CREAT|O_TRUNC, 0644) = 6\n'
+        '123 mkdir("/tmp/wheel-tmp", 0700) = 0\n'
+        '123 openat(AT_FDCWD, "/tmp/wheel-tmp", O_RDONLY|O_NONBLOCK|O_CLOEXEC) = 7\n'
+        '123 newfstatat(AT_FDCWD, "/tmp", {st_mode=S_IFDIR|0755}, 0) = 0\n'
+        '123 newfstatat(AT_FDCWD, "/tmp/metadata.o", {st_mode=S_IFREG|0755}, 0) = 0\n'
+    )
+    result = read_activity_trace(trace, tmp_path)
+    assert result["inputs"] == ["/tmp/existing.o", "/tmp/hidden.s", "/tmp/metadata.o"]
+    assert result["outputs"] == ["/tmp/existing.o", "/tmp/new.o"]
+
+
+def test_compiler_arguments_include_audit_objects(tmp_path):
+    audit = tmp_path / "libaudit.so"
+    audit.write_bytes(b"audit")
+    result = compiler_argument_inputs(["cc", "-x", "assembler", "-Wl,--audit," + str(audit), "probe.s"], tmp_path, [])
+    assert result["actual_inputs"] == [str(audit)]
+    assert result["link_inputs"] == [str(audit)]
 
 
 def _compile_production_fixture(tmp_path, decoy=False):
@@ -4671,6 +4854,123 @@ def test_production_compiler_input_closure_rejects_decoys_and_substitution(tmp_p
     _, decoy_manifest = _compile_production_fixture(decoy_root, decoy=True)
     with pytest.raises(ValueError, match="compiler input closure mismatch"):
         run_production(decoy_manifest)
+
+
+def test_auxiliary_copy_cannot_use_a_decoy_input_declaration(tmp_path):
+    manifest, manifest_path = _compile_production_fixture(tmp_path)
+    method = manifest["methods"][0]
+    prebuilt = tmp_path / "prebuilt.so"
+    shutil.copy2(tmp_path / "expected.so", prebuilt)
+    output = Path(method["root"]) / "libactual.so"
+    decoy = next(iter(method["source_inputs"].items()))
+    method.update({
+        "id": "build-amd-copy",
+        "method_type": "auxiliary",
+        "operation": "install-assets",
+        "argv": ["/bin/sh", "-c", shlex.join(["/bin/cp", str(prebuilt), str(output)])],
+        "source_inputs": {decoy[0]: decoy[1]},
+        "outputs": {"libactual.so": "sha256:" + hashlib.sha256(prebuilt.read_bytes()).hexdigest()},
+    })
+    method.pop("dependency_file")
+    method.pop("link_inputs")
+    manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+    with pytest.raises(ValueError, match="auxiliary actual/declared input closure mismatch"):
+        run_production(manifest_path)
+
+    output.unlink()
+    method["source_inputs"] = {str(prebuilt): "sha256:" + hashlib.sha256(prebuilt.read_bytes()).hexdigest()}
+    manifest["sealed_source_roots"].append(str(tmp_path))
+    manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+    result = run_production(manifest_path)
+    production = json.loads(Path(result["path"]).read_text())
+    assert production["methods"][0]["activity_inputs"] == [str(prebuilt)]
+
+
+@pytest.mark.parametrize("kind", ["object", "archive"])
+def test_response_file_and_linker_search_inputs_cannot_hide_objects(tmp_path, kind):
+    manifest, manifest_path = _compile_production_fixture(tmp_path)
+    method = manifest["methods"][0]
+    repository = Path(manifest["repository_root"])
+    hidden_source = repository / "hidden.s"
+    hidden_source.write_text(".section .text\n.globl hidden_entry\nhidden_entry:\nret\n")
+    hidden_object = tmp_path / "hidden.o"
+    subprocess.run(["/usr/bin/cc", "-c", "-nostdlib", "-x", "assembler", str(hidden_source), "-o", str(hidden_object)], check=True, capture_output=True)
+    hidden_input = hidden_object
+    if kind == "archive":
+        hidden_input = tmp_path / "libhidden.a"
+        subprocess.run(["/usr/bin/ar", "rcs", str(hidden_input), str(hidden_object)], check=True, capture_output=True)
+    arguments = [*method["argv"][1:], "-x", "none"]
+    arguments.append(str(hidden_input) if kind == "object" else f"-L{hidden_input.parent}")
+    if kind == "archive":
+        arguments.append("-l:libhidden.a")
+    response = tmp_path / "link.rsp"
+    response.write_text(shlex.join(arguments) + "\n")
+    method["argv"] = [method["argv"][0], f"@{response}"]
+    manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+    with pytest.raises(ValueError, match="compiler link-input declaration mismatch"):
+        run_production(manifest_path)
+
+
+def test_response_file_with_sealed_object_is_accepted(tmp_path):
+    manifest, manifest_path = _compile_production_fixture(tmp_path)
+    method = manifest["methods"][0]
+    repository = Path(manifest["repository_root"])
+    extra_source = repository / "extra.s"
+    extra_source.write_text(".section .text\n.globl extra_entry\nextra_entry:\nret\n")
+    extra_object = tmp_path / "extra.o"
+    subprocess.run(["/usr/bin/cc", "-c", "-nostdlib", "-x", "assembler", str(extra_source), "-o", str(extra_object)], check=True, capture_output=True)
+    arguments = [*method["argv"][1:], "-x", "none", str(extra_object)]
+    expected = tmp_path / "expected-with-extra.so"
+    output = Path(method["root"]) / "libactual.so"
+    expected_arguments = [str(expected) if value == str(output) else value for value in arguments]
+    subprocess.run([method["argv"][0], *expected_arguments], check=True, capture_output=True)
+    response = tmp_path / "sealed-link.rsp"
+    response.write_text(shlex.join(arguments) + "\n")
+    method["argv"] = [method["argv"][0], f"@{response}"]
+    method["link_inputs"] = [str(extra_object)]
+    method["source_inputs"].update({
+        str(response): "sha256:" + hashlib.sha256(response.read_bytes()).hexdigest(),
+        str(extra_object): "sha256:" + hashlib.sha256(extra_object.read_bytes()).hexdigest(),
+    })
+    method["outputs"]["libactual.so"] = "sha256:" + hashlib.sha256(expected.read_bytes()).hexdigest()
+    manifest["sealed_source_roots"].append(str(tmp_path))
+    manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+    result = run_production(manifest_path)
+    production = json.loads(Path(result["path"]).read_text())
+    assert set(production["methods"][0]["compiler_inputs"]) == set(method["source_inputs"])
+
+
+def test_native_wheel_builder_preserves_traced_compiler_closure(tmp_path):
+    manifest, manifest_path = _compile_production_fixture(tmp_path)
+    repository = Path(manifest["repository_root"])
+    builder = repository / "build" / "fixture_wheel_worker.py"
+    builder.parent.mkdir()
+    builder.write_bytes(Path(__file__).with_name("fixture_wheel_worker.py").read_bytes())
+    _test_git(repository, "add", "build/fixture_wheel_worker.py")
+    _test_git(repository, "commit", "-q", "-m", "tracked native wheel builder")
+    manifest["evaluation_commit"] = _test_git(repository, "rev-parse", "HEAD")
+    expected = tmp_path / "expected-wheel.whl"
+    environment = {"PATH": "/usr/bin:/bin", "CC": "/usr/bin/cc", "STRIP": "/usr/bin/strip"}
+    wheel_arguments = [
+        "--name", "py", "--version", "1+amd", "--tag", "cp312-cp312-linux_x86_64",
+        "--backend", "amd", "--native",
+    ]
+    subprocess.run(["/usr/bin/python3", str(builder), "--output", str(expected), *wheel_arguments], check=True, capture_output=True, env=environment)
+    output = Path(manifest["methods"][0]["root"]) / "py-1+amd-cp312-cp312-linux_x86_64.whl"
+    manifest["methods"] = [{
+        "id": "build-amd-native-wheel", "kind": "build", "method_type": "auxiliary", "operation": "wheel-build",
+        "depends_on": [], "root": manifest["methods"][0]["root"], "cwd": str(repository), "environment": environment,
+        "argv": ["/usr/bin/python3", str(builder), "--output", str(output), *wheel_arguments],
+        "outputs": {output.name: "sha256:" + hashlib.sha256(expected.read_bytes()).hexdigest()}, "links": {},
+        "source_inputs": {str(builder): "sha256:" + hashlib.sha256(builder.read_bytes()).hexdigest()},
+    }]
+    manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+    result = run_production(manifest_path)
+    production = json.loads(Path(result["path"]).read_text())
+    record = production["methods"][0]
+    assert record["activity_inputs"] == [str(builder)]
+    assert any(item["path"].endswith(("/as", "-as")) for item in record["activity_executions"])
+    assert any(item["path"].endswith(("/ld", "-ld", "/ld.bfd", "-ld.bfd")) for item in record["activity_executions"])
 
 
 @pytest.mark.parametrize("owner", ["libprobe.so", "py-1.0-py3-none-any.whl:lib/libprobe.so"])
@@ -5697,10 +5997,10 @@ def test_production_producer_rejects_unchanged_preexisting_symlink(tmp_path):
         "evidence_root": str(evidence),
         "production_path": str(evidence / "production-output.json"),
         "methods": [{
-            "id": "link-method", "kind": "build", "method_type": "auxiliary", "depends_on": [], "root": str(output),
+            "id": "link-method", "kind": "build", "method_type": "auxiliary", "operation": "link-assets", "depends_on": [], "root": str(output),
             "cwd": str(repository), "environment": {"PATH": "/usr/bin:/bin"},
-            "argv": ["/bin/sh", "-c", "true"], "outputs": {}, "links": {"current": "target"},
-            "source_inputs": {str(source): "sha256:" + hashlib.sha256(source.read_bytes()).hexdigest()},
+            "argv": ["/bin/sh", "-c", "/usr/bin/true"], "outputs": {}, "links": {"current": "target"},
+            "source_inputs": {},
         }],
     }
     manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
@@ -5774,10 +6074,12 @@ def test_production_producer_rejects_chmod_and_empty_directory_removal(tmp_path)
             "acceptance_run_id": "acceptance", "parent_execution_id": "driver",
             "repository_root": str(repository), "evidence_root": str(evidence),
             "production_path": str(evidence / "production-output.json"),
+            "sealed_source_roots": [str(root)],
             "methods": [{
-                "id": f"metadata-{name}", "kind": "build", "method_type": "auxiliary", "depends_on": [], "root": str(root),
+                "id": f"metadata-{name}", "kind": "build", "method_type": "auxiliary", "operation": "metadata", "depends_on": [], "root": str(root),
                 "cwd": str(repository), "environment": {"PATH": "/usr/bin:/bin"},
-                "argv": argv, "outputs": {}, "links": {}, "source_inputs": {str(source): source_digest},
+                "argv": argv, "outputs": {}, "links": {},
+                "source_inputs": {str(artifact): "sha256:" + hashlib.sha256(artifact.read_bytes()).hexdigest()} if name == "chmod" else {},
             }],
         }
         manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
@@ -6854,6 +7156,8 @@ def test_third_party_native_wheel_does_not_require_deepstream_notes():
             replacement["from"] = "libext.so"
             replacement["external_evidence"].update(digest=third_party_digest, location="libext.so")
     refresh_catalog(data)
+    _materialize_container_manifests(data)
+    _refresh_repository_metadata(data)
     validate_ledger(data, full_parity=True)
 
 
@@ -7196,6 +7500,12 @@ def test_stress_requires_digest_bound_overlap_and_rejects_serialized_workers():
     _refresh_stress_sessions(data)
     raw = data["stress_evidence"][runs[0]["stress"]["raw_digest"]]
     session = data["stress_sessions"][raw["session_id"]]
+    released = min(worker["coordinator_started_wall_ns"] for worker in session["workers"])
+    session["barrier"]["released_wall_ns"] = released
+    for worker in session["workers"]:
+        worker["coordinator_ready_wall_ns"] = released
+    session["record_digest"] = _digest({key: value for key, value in session.items() if key != "record_digest"})
+    Path(session["evidence_path"]).write_bytes(json.dumps(session, sort_keys=True, separators=(",", ":")).encode())
     starts = [worker["started_wall_ns"] for worker in session["workers"]]
     ends = [worker["ended_wall_ns"] for worker in session["workers"]]
     assert max(starts) >= min(ends)
@@ -7216,6 +7526,38 @@ def test_stress_requires_digest_bound_overlap_and_rejects_serialized_workers():
     assert max(starts) < min(ends)
     with pytest.raises(ParityError, match="stress orchestration execution interval mismatch"):
         validate_ledger(data)
+
+    nvidia = next(run for run in runs if run["backend"] == "nvidia")
+    amd = next(run for run in runs if run["backend"] == "amd")
+    nvidia_invocation = json.loads(Path(nvidia["execution"]["invocation_path"]).read_text())
+    amd_terminal = json.loads(Path(amd["execution"]["terminal_path"]).read_text())
+    clock_offset_ns = nvidia_invocation["started_wall_ns"] - amd_terminal["ended_wall_ns"] + 1_000_000_000
+    assert clock_offset_ns > 0
+    for kind in ("invocation", "terminal"):
+        path = Path(nvidia["execution"][f"{kind}_path"])
+        document = json.loads(path.read_text())
+        for field in ("started_wall_ns", "ended_wall_ns", "process_exit_wall_ns"):
+            if document.get(field) is not None:
+                document[field] -= clock_offset_ns
+        document["record_digest"] = _digest({key: value for key, value in document.items() if key != "record_digest"})
+        path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+        nvidia["execution"][f"{kind}_digest"] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    _refresh_stress_sessions(data)
+    raw = data["stress_evidence"][runs[0]["stress"]["raw_digest"]]
+    session = data["stress_sessions"][raw["session_id"]]
+    released = min(worker["coordinator_started_wall_ns"] for worker in session["workers"])
+    session["barrier"]["released_wall_ns"] = released
+    for worker in session["workers"]:
+        worker["coordinator_ready_wall_ns"] = released
+    session["record_digest"] = _digest({key: value for key, value in session.items() if key != "record_digest"})
+    Path(session["evidence_path"]).write_bytes(json.dumps(session, sort_keys=True, separators=(",", ":")).encode())
+    local_intervals = [(worker["started_wall_ns"], worker["ended_wall_ns"]) for worker in session["workers"]]
+    coordinator_intervals = [(worker["coordinator_started_wall_ns"], worker["coordinator_ended_wall_ns"]) for worker in session["workers"]]
+    assert max(started for started, _ in local_intervals) < min(ended for _, ended in local_intervals)
+    assert max(started for started, _ in coordinator_intervals) >= min(ended for _, ended in coordinator_intervals)
+    assert all(run["stress"]["duration_seconds"] >= STRESS_DURATION_SECONDS and run["stress"]["dynamic_cycles"] == 100 for run in runs)
+    with pytest.raises(ParityError, match="stress workers did not overlap"):
+        _check_stress_concurrency(data["components"][0], data["components"][0]["behaviors"][0], data["stress_evidence"], data["stress_sessions"])
 
 
 def test_canonical_nvidia_sanity_is_required():
@@ -8375,6 +8717,37 @@ def test_acceptance_rejects_dirty_nested_gitlink():
         validate_ledger(data, full_parity=True)
 
 
+def test_shared_bare_mirror_can_back_two_gitlink_paths(tmp_path):
+    nested = tmp_path / "nested"
+    root = tmp_path / "root"
+    for repository in (nested, root):
+        repository.mkdir()
+        _test_git(repository, "init", "-q")
+        _test_git(repository, "config", "user.name", "Parity Test")
+        _test_git(repository, "config", "user.email", "parity@example.invalid")
+    (nested / "payload.txt").write_text("shared mirror payload\n")
+    _test_git(nested, "add", "payload.txt")
+    _test_git(nested, "commit", "-q", "-m", "shared nested revision")
+    nested_revision = _test_git(nested, "rev-parse", "HEAD")
+    bare = tmp_path / "shared.git"
+    _test_git(nested, "clone", "--bare", "-q", str(nested), str(bare))
+    for path in ("vendor/a", "vendor/b"):
+        _test_git(root, "update-index", "--add", "--cacheinfo", f"160000,{nested_revision},{path}")
+    _test_git(root, "commit", "-q", "-m", "two logical paths share one mirror")
+    root_revision = _test_git(root, "rev-parse", "HEAD")
+    root_mirror = tmp_path / "root.git"
+    _test_git(root, "clone", "--bare", "-q", str(root), str(root_mirror))
+    mirrors = {"vendor/a": str(bare), "vendor/b": str(bare)}
+    consumed = _verify_physical_repository(root_mirror, root_revision, mirrors)
+    assert consumed == set(mirrors)
+    records = _source_inventory(
+        root_mirror, root_revision, mirrors,
+        owner_rules=[{"prefix": "", "component_id": "probe", "behavior_id": "probe/artifact"}],
+        frontend={"path": shutil.which("clang") or "/usr/bin/clang", "arguments": []},
+    )
+    assert {record["id"] for record in records if record["category"] == "gitlink"} == {"gitlink/vendor/a", "gitlink/vendor/b"}
+
+
 def test_dependency_mirror_requires_physical_git_and_offline_coverage():
     data = ledger()
     make_full_acceptance(data)
@@ -8860,6 +9233,107 @@ def test_file_uri_forms_resolve_canonically():
     binding = {"source": "samples/configs/deepstream-app/source4.txt"}
     assert _execution_input_path(binding, "file:/models/foo.engine") == "models/foo.engine"
     assert _execution_input_path(binding, "file://../../streams/sample.mp4") == "samples/streams/sample.mp4"
+
+
+def _oci_native_image(members, **updates):
+    image = {
+        "file_digests": {path: DIGEST for path, _ in members},
+        "rootfs_entries": [],
+        "native_elf_members": [{"path": path, "inspection": inspection} for path, inspection in members],
+    }
+    image.update(updates)
+    return image
+
+
+def _oci_inspection(backend, soname, needed=(), rpath=(), runpath=()):
+    inspection = inspect_elf_bytes(_elf_fixture(backend, soname), soname)
+    inspection.update(needed=list(needed), soname=soname, rpath=list(rpath), runpath=list(runpath))
+    return inspection
+
+
+def test_oci_absolute_internal_symlink_is_image_confined_and_escape_fails(tmp_path):
+    layout = tmp_path / "absolute"
+    manifest_digest, _, _, _ = _nested_zstd_oci_layout(layout, (
+        {"path": "usr/bin/app", "content": b"application"},
+        {"path": "bin", "type": "symlink", "target": "/usr/bin"},
+    ))
+    inspection = inspect_oci_layout(layout, expected_manifest_digest=manifest_digest)
+    assert next(entry for entry in inspection["rootfs_entries"] if entry["path"] == "bin")["target"] == "usr/bin"
+    escaping = tmp_path / "escaping"
+    manifest_digest, _, _, _ = _nested_zstd_oci_layout(escaping, (
+        {"path": "bin", "type": "symlink", "target": "../../host"},
+    ))
+    with pytest.raises(ValueError, match="escaping symlink target"):
+        inspect_oci_layout(escaping, expected_manifest_digest=manifest_digest)
+
+
+def test_oci_working_directory_cannot_escape_temporary_root(tmp_path):
+    escape = tmp_path / "parity-escape"
+    image = _oci_native_image([], config={"config": {"WorkingDir": f"/../../{str(escape).lstrip('/')}"}})
+    with pytest.raises(ParityError, match="noncanonical or escaping config.config.WorkingDir"):
+        _check_oci_native_closure(image)
+    assert not escape.exists()
+    image["config"]["config"]["WorkingDir"] = "/work"
+    _check_oci_native_closure(image)
+
+
+def test_oci_loader_rejects_cross_lineage_provider_conflicts():
+    members = [
+        ("bin/a", _oci_inspection("amd", "liba.so", ["libc.so"], ["$ORIGIN/../a"])),
+        ("bin/b", _oci_inspection("amd", "libb.so", ["libc.so"], ["$ORIGIN/../b"])),
+        ("usr/lib/libc.so", _oci_inspection("amd", "libc.so", ["libx.so"])),
+        ("a/libx.so", _oci_inspection("amd", "libx.so")),
+        ("b/libx.so", _oci_inspection("amd", "libx.so")),
+    ]
+    with pytest.raises(ParityError, match="conflicting OCI provider selection.*libc.so:libx.so"):
+        _check_oci_native_closure(_oci_native_image(members))
+
+
+def test_oci_loader_audit_edge_retains_inherited_rpath_and_closes_dependencies():
+    application = _oci_inspection("amd", "application", [], ["$ORIGIN/../rootlib"])
+    application["dt_audit"] = ["libaudit.so"]
+    members = [
+        ("bin/application", application),
+        ("rootlib/libaudit.so", _oci_inspection("amd", "libaudit.so", ["libtransitive.so"])),
+        ("rootlib/libtransitive.so", _oci_inspection("amd", "libtransitive.so")),
+    ]
+    image = _oci_native_image(members)
+    _check_oci_native_closure(image)
+    members[1][1]["dt_audit"] = ["libtransitive.so"]
+    members[1][1]["needed"].append("libmissing.so")
+    with pytest.raises(ParityError, match="libmissing.so"):
+        _check_oci_native_closure(_oci_native_image(members))
+
+
+def test_oci_ld_library_path_accepts_colon_and_semicolon_separators():
+    default = _oci_inspection("amd", "libwrong.so")
+    members = [
+        ("usr/lib/libconsumer.so", _oci_inspection("amd", "libconsumer.so", ["libfoo.so"])),
+        ("trusted/libfoo.so", _oci_inspection("amd", "libfoo.so")),
+        ("usr/lib/libfoo.so", default),
+    ]
+    image = _oci_native_image(members, environment={"LD_LIBRARY_PATH": "/trusted;/fallback"})
+    _check_oci_native_closure(image)
+
+
+def test_nvidia_oci_worker_uses_native_devices_and_cuda_closure():
+    devices = {"/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia0"}
+    _check_oci_device_policy("nvidia", devices)
+    with pytest.raises(ParityError, match="inspected NVIDIA device exposure missing"):
+        _check_oci_device_policy("nvidia", set())
+    image = _oci_native_image([
+        ("usr/lib/libconsumer.so", _oci_inspection("nvidia", "libconsumer.so", ["libcuda.so.1"])),
+        ("usr/lib/libcuda.so.1", _oci_inspection("nvidia", "libcuda.so.1")),
+    ])
+    _check_oci_native_closure(image, backend="nvidia")
+    with pytest.raises(ParityError, match="NVIDIA OCI dependency"):
+        _check_oci_native_closure(image)
+    without_cuda = _oci_native_image([
+        ("usr/lib/libconsumer.so", _oci_inspection("nvidia", "libconsumer.so", ["libfoo.so"])),
+        ("usr/lib/libfoo.so", _oci_inspection("nvidia", "libfoo.so")),
+    ])
+    with pytest.raises(ParityError, match="NVIDIA OCI CUDA closure missing"):
+        _check_oci_native_closure(without_cuda, backend="nvidia")
 
 
 def test_oci_native_closure_visits_disconnected_cycles():
@@ -9349,6 +9823,41 @@ def _nvidia_activity_fixture(root):
     }
     platform = {"id": "nvidia-test", "backend": "nvidia", "device": device, "host": host, "host_id": host_id}
     return run, platform
+
+
+@pytest.mark.parametrize("copy_kind", ["DeviceToDevice", "hipMemcpyDeviceToDevice", "3"])
+def test_rocprofiler_accepts_same_device_d2d_and_rejects_cross_device(copy_kind):
+    def agent(handle, ordinal, uuid_value):
+        values = uuid_value.to_bytes(16, "little")
+        return {
+            "type": 2, "id": {"handle": handle}, "gpu_index": ordinal,
+            "uuid": {"bytes": {f"value{index}": value for index, value in enumerate(values)}},
+            "name": "gfx90a", "product_name": "AMD Test GPU",
+        }
+
+    device = {"uuid": "AMD-0x1234", "architecture": "gfx90a", "marketing_name": "AMD Test GPU"}
+    document = {
+        "rocprofiler-sdk-tool": [{
+            "metadata": {"node": {"hostname": "test-host", "machine_id": "test-machine"}, "pid": 100, "init_time": 0, "fini_time": 1000},
+            "agents": [agent(1, 0, 0x1234), agent(2, 1, 0x5678)],
+            "strings": {"buffer_records": [{"kind": "HIP_RUNTIME_API", "operations": ["hipSetDevice", "hipMemcpyAsync"]}]},
+            "buffer_records": {
+                "hip_api": [
+                    {"operation": 0, "thread_id": 101, "args": [{"name": "deviceId", "value": "0"}], "correlation_id": {"internal": 0}, "start_timestamp": 1, "end_timestamp": 2},
+                    {"operation": 1, "thread_id": 101, "args": [{"name": "kind", "value": copy_kind}, {"name": "srcDevice", "value": "0"}, {"name": "dstDevice", "value": "0"}], "correlation_id": {"internal": 1}, "start_timestamp": 3, "end_timestamp": 4},
+                ],
+                "kernel_dispatch": [],
+            },
+            "kernel_symbols": [],
+        }],
+    }
+    _, records = _parse_rocprof_activity(document, device, "test-host", "test-machine")
+    assert len(records) == 1 and records[0]["copy_kind"] == copy_kind
+    cross = copy.deepcopy(document)
+    copy_record = cross["rocprofiler-sdk-tool"][0]["buffer_records"]["hip_api"][1]
+    copy_record["args"][-1]["value"] = "1"
+    with pytest.raises(ParityError, match="D2D source/destination device mismatch"):
+        _parse_rocprof_activity(cross, device, "test-host", "test-machine")
 
 
 def test_workload_gpu_activity_binds_profiler_process(tmp_path):
@@ -10414,6 +10923,20 @@ def test_source_url_semantics_use_each_occurrence_position(tmp_path, url, messag
         _source_inventory(**arguments)
 
 
+@pytest.mark.parametrize("command", ["curl --fail --location", "wget --output-document model.onnx", "docker pull"])
+def test_multiline_shell_downloads_require_offline_non_archive_inputs(tmp_path, command):
+    source = f"{command} \\\n  https://example.invalid/model.onnx\n"
+    arguments = _inventory_source_arguments(tmp_path, source)
+    with pytest.raises(ParityError, match="missing offline input asset"):
+        _source_inventory(**arguments)
+
+
+def test_multiline_docker_pull_uses_logical_container_instruction(tmp_path):
+    arguments = _inventory_source_arguments(tmp_path, "docker pull \\\n  registry.example.invalid/rocm/image:1.0\n")
+    records = _source_inventory(**arguments)
+    assert any(record["category"] == "container-base" and record["origin"] == "base:instructions.sh:registry.example.invalid/rocm/image:1.0" for record in records)
+
+
 def test_git_clone_checkout_sequence_binds_locked_revision():
     first = "1" * 40
     second = "2" * 40
@@ -10968,13 +11491,90 @@ def test_package_legal_manifest_generates_notice_license_and_offer(tmp_path):
     assert f"legal_manifest_digest: {_digest(manifest)}" in _source_offer_text(metadata)
 
 
-def test_standalone_third_party_elf_uses_independent_provenance(tmp_path):
+@pytest.mark.parametrize("native", [False, True])
+def test_third_party_stock_pure_and_native_wheel_versions_are_preserved(tmp_path, native):
+    name = "PyYAML"
+    version = "6.0.2"
+    tag = "cp312-cp312-linux_x86_64" if native else "py3-none-any"
+    native_content = _third_party_elf_fixture() if native else None
+    content = _wheel_fixture("amd", native=native, name=name, version=version, tag=tag, native_content=native_content)
+    artifact_path = f"{name}-{version}-{tag}.whl"
+    (tmp_path / artifact_path).write_bytes(content)
+    native_members = []
+    if native:
+        inspection = inspect_elf_bytes(native_content, "lib/libext.so")
+        native_members.append({
+            "path": "lib/libext.so", "digest": "sha256:" + hashlib.sha256(native_content).hexdigest(),
+            "elf_needed": inspection["needed"], "rpath": inspection["rpath"], "runpath": inspection["runpath"],
+        })
+    artifact = {
+        "path": artifact_path, "digest": "sha256:" + hashlib.sha256(content).hexdigest(), "component_id": "probe",
+        "file_type": "wheel", "origin": "third-party", "wheel_name": name, "wheel_version": version,
+        "wheel_tags": [tag], "requires_dist": [], "native_members": native_members,
+    }
+    manifest = {"backend": "amd", "root": str(tmp_path)}
+    _check_binary_artifact(manifest, artifact)
+    with pytest.raises(ParityError, match="wheel backend local-version mismatch"):
+        _check_binary_artifact(manifest, {**artifact, "origin": "deepstream"})
+
+
+def test_third_party_native_member_grants_are_signed_and_digest_bound(tmp_path):
+    revision = "3" * 40
+    license_path = tmp_path / "LICENSE"
+    license_path.write_text("Proprietary vendor license and permitted AMD terms\n")
+    lock = {
+        "repository": "https://example.invalid/vendor.git", "revision": revision, "tree_id": "4" * 40,
+        "checkout_digest": DIGEST, "license_path": str(license_path), "license_member": "LICENSE",
+        "license_evidence": "sha256:" + hashlib.sha256(license_path.read_bytes()).hexdigest(), "lfs_objects": {},
+    }
+    artifact_path = "vendor-1.0-cp312-cp312-linux_x86_64.whl"
+    artifact_digest = "sha256:" + hashlib.sha256(b"wheel").hexdigest()
+    member_digest = "sha256:" + hashlib.sha256(b"vendor-native").hexdigest()
+    artifact = {"path": artifact_path, "digest": artifact_digest, "file_type": "wheel", "origin": "third-party", "native_members": [{"path": "libvendor.so", "digest": member_digest}]}
+    callsite = "wheelhouse:amd:vendor"
+    uri = f"https://example.invalid/{artifact_path}"
+    evidence = {
+        "backend": "amd", "artifact_path": artifact_path, "path": str(tmp_path / artifact_path), "digest": artifact_digest,
+        "uri": uri, "license": "LicenseRef-NVIDIA-Proprietary", "reviewer": "test",
+        "source_lock": "vendor-lock", "source_callsite": callsite,
+    }
+    packaged = {
+        "path": artifact_path, "digest": artifact_digest, "component_id": "probe", "source_repository": lock["repository"],
+        "source_revision": revision, "source_lock": "vendor-lock", "source_callsite": callsite,
+    }
+    record = {"backend": "amd", "install_manifest_id": "amd-manifest", "artifacts": [packaged], "asset_payloads": [], "package_metadata": []}
+    data = {
+        "evaluation_commit": COMMIT,
+        "baseline_catalog": {"source_tree_digest": DIGEST, "trusted_grant_fingerprints": {}},
+        "components": [], "container_records": [], "package_records": [record],
+        "install_manifests": [{"id": "amd-manifest", "backend": "amd", "artifacts": [artifact]}],
+        "acceptance_run": {
+            "id": "acceptance", "driver_execution": {"execution_id": "driver"},
+            "source_repository": "https://example.invalid/root.git", "source_gitlink_mirrors": {},
+            "dependency_locks": {"vendor-lock": lock}, "resolved_urls": {callsite: uri}, "wheelhouse": {"vendor": evidence},
+        },
+    }
+    with pytest.raises(ParityError, match="third-party artifact lacks license_evidence permission evidence"):
+        _canonical_package_legal_manifest(record, data, {})
+    _refresh_asset_documents(data)
+    grant_digest = evidence["amd_use_grant"]
+    _refresh_asset_documents(data)
+    assert evidence["amd_use_grant"] == grant_digest
+    manifest = _canonical_package_legal_manifest(record, data, {})
+    assert manifest["artifacts"][0]["license"] == "LicenseRef-NVIDIA-Proprietary"
+    artifact["native_members"][0]["digest"] = DIGEST
+    with pytest.raises(ParityError, match="third-party native-member grant scope mismatch"):
+        _canonical_package_legal_manifest(record, data, {})
+
+
+def test_standalone_third_party_elf_uses_independent_provenance(tmp_path, monkeypatch):
     content = _third_party_elf_fixture()
     artifact_path = "libext.so"
     (tmp_path / artifact_path).write_bytes(content)
     digest = "sha256:" + hashlib.sha256(content).hexdigest()
     manifest = {"backend": "amd", "root": str(tmp_path)}
-    artifact = {"path": artifact_path, "digest": digest, "component_id": "probe", "file_type": "elf", "origin": "third-party"}
+    inspection = inspect_elf_bytes(content, artifact_path)
+    artifact = {"path": artifact_path, "digest": digest, "component_id": "probe", "file_type": "elf", "origin": "third-party", "elf_needed": inspection["needed"], "rpath": inspection["rpath"], "runpath": inspection["runpath"]}
     _check_manifest_artifact_identity(manifest, artifact)
     _check_binary_artifact(manifest, artifact)
     with pytest.raises(ParityError, match="artifact backend note mismatch"):
@@ -11001,6 +11601,19 @@ def test_standalone_third_party_elf_uses_independent_provenance(tmp_path):
         "artifacts": [{**artifact, "source_repository": lock["repository"], "source_revision": revision, "source_lock": "third-party-lock"}],
         "asset_payloads": [], "package_metadata": [],
     }
+    with pytest.raises(ParityError, match="third-party artifact lacks uri permission evidence"):
+        _canonical_package_legal_manifest(record, data, {})
+    record["artifacts"][0].update({
+        "uri": "https://example.invalid/libext.so", "license": "LicenseRef-NVIDIA-Proprietary",
+        "license_evidence": DIGEST, "amd_use_grant": DIGEST, "redistribution_grant": DIGEST, "reviewer": "test",
+    })
+
+    def permission_document(_data, _digest, _expected, document_type):
+        if document_type == "license":
+            return {"license_text": "Third-party license\n"}
+        return {"amd_use": True, "redistribution": True, "member_digests": {}, "reviewers": ["test"], "redistribution_terms": "Permitted", "conditions": ["Notice"]}
+
+    monkeypatch.setattr("scripts.validate_rocm_parity._permission_document", permission_document)
     legal = _canonical_package_legal_manifest(record, data, {})
     assert legal["artifacts"][0]["source_repository"] == lock["repository"]
     record["artifacts"][0].pop("source_lock")
@@ -11053,7 +11666,7 @@ def test_bare_nested_mirror_uses_sealed_lfs_payloads(tmp_path):
         _source_inventory(**arguments)
 
 
-def test_third_party_wheel_requires_independent_provenance(tmp_path):
+def test_third_party_wheel_requires_independent_provenance(tmp_path, monkeypatch):
     license_path = tmp_path / "THIRD_PARTY_LICENSE"
     license_path.write_text("Independent third-party license\n")
     revision = "3" * 40
@@ -11077,7 +11690,7 @@ def test_third_party_wheel_requires_independent_provenance(tmp_path):
             "source_gitlink_mirrors": {},
             "dependency_locks": {"third-party-lock": lock},
             "resolved_urls": {callsite: uri},
-            "wheelhouse": {"third": {"backend": "amd", "artifact_path": wheel_path, "source_lock": "third-party-lock", "source_callsite": callsite, "uri": uri}},
+            "wheelhouse": {"third": {"backend": "amd", "artifact_path": wheel_path, "source_lock": "third-party-lock", "source_callsite": callsite, "uri": uri, "license": "LicenseRef-NVIDIA-Proprietary", "reviewer": "test"}},
         },
         "install_manifests": [{"id": "amd-manifest", "artifacts": [{"path": wheel_path, "file_type": "wheel", "origin": "third-party"}]}],
     }
@@ -11090,10 +11703,25 @@ def test_third_party_wheel_requires_independent_provenance(tmp_path):
         _canonical_package_legal_manifest(record, data, {})
     packaged = record["artifacts"][0]
     packaged.update(source_repository=lock["repository"], source_revision=revision, source_lock="third-party-lock", source_callsite=callsite)
+    with pytest.raises(ParityError, match="third-party artifact lacks license_evidence permission evidence"):
+        _canonical_package_legal_manifest(record, data, {})
+    evidence = data["acceptance_run"]["wheelhouse"]["third"]
+    evidence.update(license_evidence=DIGEST, amd_use_grant=DIGEST, redistribution_grant=DIGEST)
+
+    def permission_document(_data, _digest, _expected, document_type):
+        if document_type == "license":
+            return {"license_text": "Third-party license\n"}
+        return {"amd_use": True, "redistribution": True, "member_digests": {}, "reviewers": ["test"], "redistribution_terms": "Permitted", "conditions": ["Notice"]}
+
+    monkeypatch.setattr("scripts.validate_rocm_parity._permission_document", permission_document)
     manifest = _canonical_package_legal_manifest(record, data, {})
     assert manifest["artifacts"][0]["source_repository"] == lock["repository"]
     data["acceptance_run"]["resolved_urls"][callsite] = "https://example.invalid/substituted.whl"
     with pytest.raises(ParityError, match="not independently resolved"):
+        _canonical_package_legal_manifest(record, data, {})
+    data["acceptance_run"]["resolved_urls"][callsite] = uri
+    data["install_manifests"][0]["artifacts"][0]["native_members"] = [{"path": "libvendor.so", "digest": DIGEST}]
+    with pytest.raises(ParityError, match="third-party native-member grant scope mismatch"):
         _canonical_package_legal_manifest(record, data, {})
 
 

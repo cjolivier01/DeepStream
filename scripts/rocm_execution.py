@@ -2,10 +2,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import ast
 import errno
 import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import time
@@ -133,6 +135,7 @@ def execute(
     container_user: str | None = None,
     on_spawn: Callable[[subprocess.Popen], None] | None = None,
     on_complete: Callable[[subprocess.Popen], None] | None = None,
+    activity_trace: bool = False,
 ) -> dict[str, Any]:
     arguments = [str(argument) for argument in argv]
     if not arguments or not execution_id or not acceptance_run_id:
@@ -163,6 +166,25 @@ def execute(
     stderr_path = evidence_root / f"{file_identity}.stderr"
     invocation_path = evidence_root / f"{file_identity}.invocation.json"
     terminal_path = evidence_root / f"{file_identity}.terminal.json"
+    launch_arguments = arguments
+    launch_executable = executable_path
+    trace = None
+    if activity_trace:
+        tracer = Path("/usr/bin/strace").resolve(strict=True)
+        trace_path = evidence_root / f"{file_identity}.activity.strace"
+        trace_arguments = [
+            str(tracer), "-f", "-qq", "-s", "4096", "-e", "trace=%file,process",
+            "-o", str(trace_path), "--", *arguments,
+        ]
+        trace = {
+            "schema": "deepstream-rocm-activity-trace-v1",
+            "tool_path": str(tracer),
+            "tool_digest": file_digest(tracer),
+            "path": str(trace_path),
+            "argv": trace_arguments,
+        }
+        launch_arguments = trace_arguments
+        launch_executable = tracer
 
     common = {
         "schema_version": EXECUTION_SCHEMA_VERSION,
@@ -194,6 +216,7 @@ def execute(
         "devices": devices,
         "stdout_path": str(stdout_path),
         "stderr_path": str(stderr_path),
+        "activity_trace": trace,
     }
     started_wall_ns = time.time_ns()
     started_monotonic_ns = time.monotonic_ns()
@@ -217,8 +240,8 @@ def execute(
         spawn_error = None
         try:
             process = subprocess.Popen(
-                arguments,
-                executable=str(executable_path),
+                launch_arguments,
+                executable=str(launch_executable),
                 cwd=cwd,
                 env=environment,
                 stdin=subprocess.DEVNULL,
@@ -270,6 +293,7 @@ def execute(
             "signal": -returncode if returncode is not None and returncode < 0 else None,
             "stdout_digest": file_digest(stdout_path),
             "stderr_digest": file_digest(stderr_path),
+            "activity_trace_digest": file_digest(Path(trace["path"])) if trace is not None else None,
         }
         terminal_digest = _write_json(terminal_path, terminal)
         if spawn_error is not None:
@@ -284,6 +308,230 @@ def execute(
         "terminal_path": str(terminal_path),
         "terminal_digest": terminal_digest,
         "exit_code": returncode,
+    }
+
+
+def _trace_string(value: str) -> str:
+    try:
+        decoded = ast.literal_eval(f'"{value}"')
+    except (SyntaxError, ValueError) as error:
+        raise ValueError("invalid escaped path in activity trace") from error
+    if not isinstance(decoded, str) or "\0" in decoded:
+        raise ValueError("invalid path in activity trace")
+    return decoded
+
+
+def read_activity_trace(path: Path, cwd: Path) -> dict[str, list[str]]:
+    initial_cwd = Path(cwd).resolve(strict=True)
+    working_directories: dict[str, Path] = {}
+    pending: dict[tuple[str, str], str] = {}
+    reads: dict[str, int] = {}
+    writes: dict[str, int] = {}
+    first_write: set[str] = set()
+    directories: set[str] = set()
+    executions: dict[str, int] = {}
+    ordinal = 0
+
+    def resolve(pid: str, value: str, dirfd: str = "AT_FDCWD") -> str:
+        candidate = Path(value)
+        if candidate.is_absolute():
+            return str(candidate.resolve(strict=False))
+        if dirfd != "AT_FDCWD":
+            raise ValueError(f"relative dirfd path in activity trace: {value}")
+        return str((working_directories.get(pid, initial_cwd) / candidate).resolve(strict=False))
+
+    for line in Path(path).read_text().splitlines():
+        unfinished = re.match(r"^(\d+)\s+([A-Za-z0-9_]+)\((.*)\s+<unfinished \.\.\.>$", line)
+        if unfinished is not None:
+            pid, syscall, arguments = unfinished.groups()
+            if syscall in {"execve", "execveat", "open", "openat", "openat2", "creat", "chdir", "fchdir"}:
+                pending[(pid, syscall)] = arguments
+            continue
+        resumed = re.match(r"^(\d+)\s+<\.\.\.\s+([A-Za-z0-9_]+)\s+resumed>\).*\s+=\s+(.+)$", line)
+        if resumed is not None:
+            pid, syscall, result = resumed.groups()
+            arguments = pending.pop((pid, syscall), None)
+            if arguments is None:
+                if syscall in {"execve", "execveat", "open", "openat", "openat2", "creat", "chdir", "fchdir"}:
+                    raise ValueError(f"unpaired resumed syscall in activity trace: {line}")
+                continue
+        else:
+            complete = re.match(r"^(\d+)\s+([A-Za-z0-9_]+)\((.*)\)\s+=\s+(.+)$", line)
+            if complete is None:
+                continue
+            pid, syscall, arguments, result = complete.groups()
+        if result.startswith("-") or not result[:1].isdigit():
+            continue
+        strings = re.findall(r'"((?:\\.|[^"\\])*)"', arguments)
+        if syscall in {"execve", "execveat"} and strings:
+            executable = resolve(pid, _trace_string(strings[0]))
+            if executable not in executions:
+                executions[executable] = ordinal
+                ordinal += 1
+            continue
+        if syscall in {"chdir", "fchdir"}:
+            if syscall == "fchdir":
+                raise ValueError("fchdir is not supported in production activity traces")
+            if strings:
+                working_directories[pid] = Path(resolve(pid, _trace_string(strings[0])))
+            continue
+        if syscall in {"mkdir", "mkdirat"} and strings:
+            dirfd = arguments.split(",", 1)[0].strip() if syscall == "mkdirat" else "AT_FDCWD"
+            directories.add(resolve(pid, _trace_string(strings[0]), dirfd))
+            continue
+        if syscall in {"stat", "lstat", "newfstatat", "fstatat64", "statx"} and strings:
+            dirfd = arguments.split(",", 1)[0].strip() if syscall in {"newfstatat", "fstatat64", "statx"} else "AT_FDCWD"
+            filename = resolve(pid, _trace_string(strings[0]), dirfd)
+            if filename not in reads and filename not in directories and not Path(filename).is_dir():
+                reads[filename] = ordinal
+                ordinal += 1
+            continue
+        if syscall not in {"open", "openat", "openat2", "creat"} or not strings:
+            continue
+        path_index = 0
+        dirfd = arguments.split(",", 1)[0].strip() if syscall in {"openat", "openat2"} else "AT_FDCWD"
+        filename = resolve(pid, _trace_string(strings[path_index]), dirfd)
+        flags = arguments[arguments.rfind('"') + 1:]
+        if "O_DIRECTORY" in flags:
+            directories.add(filename)
+        writing = any(flag in flags for flag in ("O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC"))
+        reading = "O_WRONLY" not in flags and filename not in directories
+        creating = "O_CREAT" in flags
+        if reading and not creating and filename not in reads:
+            reads[filename] = ordinal
+            ordinal += 1
+        if writing:
+            if filename not in writes:
+                writes[filename] = ordinal
+                ordinal += 1
+            if creating and filename not in reads:
+                first_write.add(filename)
+    if pending:
+        raise ValueError("unfinished syscall in complete activity trace")
+    inputs = sorted(path for path in reads if path not in first_write)
+    return {
+        "inputs": inputs,
+        "outputs": sorted(writes),
+        "executions": sorted(executions, key=executions.get),
+    }
+
+
+def compiler_argument_inputs(argv: list[str], cwd: Path, actual_inputs: list[str]) -> dict[str, list[str]]:
+    working_directory = Path(cwd).resolve(strict=True)
+    actual = {str(Path(value).resolve(strict=False)): value for value in actual_inputs}
+    response_inputs: set[str] = set()
+
+    def path_argument(value: str) -> str:
+        candidate = Path(value)
+        return str((candidate if candidate.is_absolute() else working_directory / candidate).resolve(strict=False))
+
+    def expand(arguments: list[str], active: tuple[str, ...] = ()) -> list[str]:
+        expanded = []
+        for argument in arguments:
+            if not argument.startswith("@") or argument == "@":
+                expanded.append(argument)
+                continue
+            response = path_argument(argument[1:])
+            if response in active:
+                raise ValueError(f"recursive compiler response file: {response}")
+            response_path = Path(response)
+            if not response_path.is_file():
+                raise ValueError(f"missing compiler response file: {response}")
+            response_inputs.add(response)
+            try:
+                nested = shlex.split(response_path.read_text(), comments=False, posix=True)
+            except (OSError, UnicodeError, ValueError) as error:
+                raise ValueError(f"invalid compiler response file: {response}") from error
+            expanded.extend(expand(nested, (*active, response)))
+        return expanded
+
+    expanded = expand(list(argv)[1:])
+    linker_arguments = []
+    for argument in expanded:
+        if argument.startswith("-Wl,"):
+            linker_arguments.extend(argument[4:].split(","))
+    index = 0
+    while index < len(expanded):
+        if expanded[index] == "-Xlinker" and index + 1 < len(expanded):
+            linker_arguments.append(expanded[index + 1])
+            index += 2
+        else:
+            index += 1
+
+    explicit_inputs = set(response_inputs)
+    link_inputs: set[str] = set()
+    library_names = []
+
+    def add_file(value: str, linker_input: bool = False, allow_unread: bool = False) -> None:
+        resolved = path_argument(value)
+        if resolved not in actual:
+            if allow_unread and Path(resolved).is_file():
+                explicit_inputs.add(resolved)
+                link_inputs.add(resolved)
+            return
+        explicit_inputs.add(resolved)
+        if linker_input:
+            link_inputs.add(resolved)
+
+    def parse_search_arguments(arguments: list[str]) -> None:
+        index = 0
+        while index < len(arguments):
+            argument = arguments[index]
+            if argument in {"-L", "-l", "-T", "-specs"} and index + 1 < len(arguments):
+                value = arguments[index + 1]
+                index += 2
+            else:
+                value = None
+                index += 1
+            if argument == "-L" and value is not None:
+                continue
+            if argument.startswith("-L"):
+                continue
+            if argument == "-l" and value is not None:
+                library_names.append(value)
+                continue
+            if argument.startswith("-l") and argument != "-l":
+                library_names.append(argument[2:])
+                continue
+            if argument == "-T" and value is not None:
+                add_file(value, True)
+                continue
+            if argument.startswith("-T") and argument != "-T":
+                add_file(argument[2:], True)
+                continue
+            if argument == "-specs" and value is not None:
+                add_file(value, True)
+                continue
+            if argument.startswith("-specs="):
+                add_file(argument.split("=", 1)[1], True)
+                continue
+            if argument in {"--audit", "--depaudit", "--filter", "--auxiliary"} and index < len(arguments):
+                add_file(arguments[index], True, True)
+                index += 1
+                continue
+            if argument.startswith(("--audit=", "--depaudit=", "--filter=", "--auxiliary=")):
+                add_file(argument.split("=", 1)[1], True, True)
+
+    parse_search_arguments(expanded)
+    parse_search_arguments(linker_arguments)
+    build_suffixes = (".o", ".a", ".so", ".ld", ".s", ".S", ".c", ".cc", ".cpp", ".cxx", ".hip", ".cu")
+    for argument in expanded:
+        if argument.startswith("-") or argument.startswith("@"):
+            continue
+        if argument.endswith(build_suffixes) or ".so." in argument:
+            add_file(argument, argument.endswith((".o", ".a", ".so", ".ld")) or ".so." in argument)
+    for library in library_names:
+        expected = {library.removeprefix(":")} if library.startswith(":") else {f"lib{library}.so", f"lib{library}.a"}
+        matches = [path for path in actual if Path(path).name in expected]
+        if not matches:
+            raise ValueError(f"compiler linker input was not observed for -l{library}")
+        explicit_inputs.update(matches)
+        link_inputs.update(matches)
+    return {
+        "arguments": expanded,
+        "actual_inputs": sorted(explicit_inputs),
+        "link_inputs": sorted(link_inputs),
+        "response_inputs": sorted(response_inputs),
     }
 
 
@@ -347,6 +595,7 @@ def validate_execution_record(
         "container_environment", "container_working_dir", "container_user",
         "runtime_identity", "namespace_evidence", "mounts", "devices",
         "stdout_path", "stderr_path", "started_wall_ns", "started_monotonic_ns",
+        "activity_trace",
     )
     if any(invocation.get(field) != terminal.get(field) for field in common_fields):
         raise ValueError(f"invocation/terminal identity mismatch for {execution_id}")
@@ -390,6 +639,24 @@ def validate_execution_record(
         raise ValueError(f"resolved executable identity mismatch for {execution_id}")
     if not Path(invocation["executable_path"]).is_absolute():
         raise ValueError(f"resolved executable path mismatch for {execution_id}")
+    trace = invocation.get("activity_trace")
+    if trace is not None:
+        if not isinstance(trace, dict) or trace.get("schema") != "deepstream-rocm-activity-trace-v1":
+            raise ValueError(f"invalid activity trace identity for {execution_id}")
+        tracer = mapped_path(trace["tool_path"])
+        if not tracer.is_absolute() or file_digest(tracer) != trace["tool_digest"]:
+            raise ValueError(f"activity tracer identity mismatch for {execution_id}")
+        trace_path = mapped_path(trace["path"])
+        expected_trace_argv = [
+            str(tracer), "-f", "-qq", "-s", "4096", "-e", "trace=%file,process",
+            "-o", str(trace_path), "--", *invocation["argv"],
+        ]
+        if trace.get("argv") != expected_trace_argv:
+            raise ValueError(f"activity trace argv mismatch for {execution_id}")
+        if file_digest(trace_path) != terminal.get("activity_trace_digest"):
+            raise ValueError(f"activity trace digest mismatch for {execution_id}")
+    elif terminal.get("activity_trace_digest") is not None:
+        raise ValueError(f"unexpected activity trace digest for {execution_id}")
     if invocation["environment_digest"] != canonical_digest(invocation["environment"]):
         raise ValueError(f"execution environment digest mismatch for {execution_id}")
     if invocation["container_argv"] is not None and invocation["container_command"] != shlex.join(invocation["container_argv"]):
