@@ -1156,11 +1156,20 @@
     },
     "stress_session": {
       "type": "object",
-      "required": ["schema", "session_id", "clock_id", "coordinator_id", "evidence_path", "barrier", "workers", "record_digest"],
+      "required": ["schema", "session_id", "clock_id", "clock_domain", "coordinator_id", "evidence_path", "barrier", "workers", "record_digest"],
       "properties": {
         "schema": { "const": "deepstream-rocm-stress-session-v1" },
         "session_id": { "type": "string", "minLength": 1 },
         "clock_id": { "const": "coordinator-wall" },
+        "clock_domain": {
+          "type": "object",
+          "required": ["host", "host_id"],
+          "properties": {
+            "host": { "type": "string", "minLength": 1 },
+            "host_id": { "type": "string", "minLength": 1 }
+          },
+          "additionalProperties": false
+        },
         "coordinator_id": { "type": "string", "minLength": 1 },
         "evidence_path": { "type": "string", "pattern": "^/" },
         "barrier": {

@@ -413,7 +413,9 @@ The CUPTI document contains `format`, `metadata`
 `operation`, `process_id`, `thread_id`, `correlation_id`, `start_timestamp`,
 `end_timestamp`, and device fields). NVIDIA kernels name `device_uuid`; copies
 add `copy_kind` and the relevant `source_device_uuid` and
-`destination_device_uuid` values.
+`destination_device_uuid` values. In single-GPU scope, D2D requires both
+endpoint UUIDs to be present and equal to the selected device; missing or
+cross-device endpoints fail.
 
 The profiler's semantic target must equal `workload_argv` and the workload
 command. Direct profiling on a host uses the argv following `--`; attach-style
@@ -2369,13 +2371,16 @@ ancestry across `fork`/`vfork`/`clone`/`clone3`; `CLONE_FS` shares subsequent
 cwd changes, other children receive a copy, and unknown relative ancestry fails
 closed. Content reads are distinct from metadata-only `stat` dependencies:
 builders require content consumption, while chmod/link operations may declare
-metadata-only dependencies. Auxiliary methods declare a positive operation
+metadata-only dependencies. Non-truncating `O_CREAT` opens retain preexisting
+content as a potential input; only exclusive creation or content replacement
+can exclude subsequent reads from provenance. Auxiliary methods declare a positive operation
 (`native-finalize`, `wheel-build`, `install-assets`, `link-assets`, `metadata`,
 or `archive-package`) and reconcile the same actual input closure;
 link/metadata-only methods may have no file inputs. Shell command substitution
 is rejected, and every descendant executable must belong to the declared
-operation or the compiler's assembler/linker frontend chain, so script and ELF
-wrappers cannot smuggle another driver into the build.
+operation or the compiler's assembler/linker frontend chain, with a resolved
+physical ELF identity and allowlisted digest. Basename-only helpers and
+out-of-tree scripts named `as` cannot smuggle another driver into the build.
 Every compilation executes a physical ELF compiler directly without an
 interpreter/wrapper, emits a fresh dependency file, and reconciles actual
 compiler/link inputs with canonical tracked, gitlink, sealed dependency,
@@ -2417,7 +2422,10 @@ The populated ledger and generated-file manifest are detached and compared by
 content, avoiding commit self-reference. Full parity independently inspects
 install trees, real DEB/tar outputs and metadata, wheels and native members,
 and complete OCI layouts/config/layers/rootfs/execution identities. Full parity
-requires an inspected OCI-confined driver. Native Docker loads and successful
+requires an inspected OCI-confined driver. Both `docker buildx build` and
+classic `docker build` are accepted only with `network=none`, `pull=false`, the
+recorded definition/context/tag, and matching output identity; classic saves
+also require the exact archive arguments. Native Docker loads and successful
 converted loads require exact `docker load --input` executions. Exact
 `docker image inspect <reference>` stdout must match the selected config ID,
 manifest/rootfs identity, and launch record. `archive_inspection` binds
@@ -2452,7 +2460,9 @@ the execution census, where identical duplicates deduplicate and conflicting
 records or source identities fail.
 Digest-check OCI run and daemon inspection records and derive actual network,
 mount, capability, privilege, and backend-appropriate AMD/NVIDIA device state
-from them. A component-local compile or hand-written ledger cannot
+from them. PID/IPC/UTS/user/cgroup modes must be private rather than host or
+joined namespaces, and `seccomp=unconfined` fails both runtime inspection and
+ledger revalidation. A component-local compile or hand-written ledger cannot
 satisfy full parity. Generated absolute file references require manifest
 coverage unless they are digest-verified entries in the typed immutable-input
 registry.
@@ -2505,9 +2515,11 @@ content semantics are derived from each regex match's own source position, so
 documentation-first/download-second non-archive and mutable URLs cannot bypass
 offline evidence. Shell continuations are folded before associating URLs and
 image references with `curl`, `wget`, `docker pull`, and other download commands;
-continued non-archive payloads require sealed file evidence. Download variables
-use line-scoped reaching assignments or the typed resolver, expand Docker image
-identities, and fail closed when their values are unresolved. Git clone instructions are parsed with their destination,
+continued non-archive payloads require sealed file evidence. Every download
+variable reference must resolve, including commands with literal or commented
+decoy URLs. Expansion uses assignments reaching each exact occurrence, including
+FetchContent declarations, rather than after-call values or whole-file maps.
+Docker image identities are expanded and unresolved values fail closed. Git clone instructions are parsed with their destination,
 branch/tag, `cd`/`git -C`, and checkout sequence. Default HEAD and conflicting
 checkouts fail; every selected revision must equal the locked commit, with tags
 resolved only through the callsite's typed revision mapping and bound into the
@@ -2638,11 +2650,14 @@ Then run the complete ledger, including:
   session start/end must equal its validated invocation/terminal wall timestamps.
   Runner-issued ready, barrier-release, spawn, and completion executions bind the
   coordinator and target process IDs, exact observation code/output, parent
-  executions, and observed timestamps. These executions join the global census
-  and executable allowlist, so session JSON cannot forge coordinator time. The
+  executions, and observed timestamps. Spawn observations must fall inside the
+  worker's startup interval, and completion observations must fall between its
+  process-exit and runner-terminal timestamps. Every observation reports one
+  authenticated `clock_domain` (hostname and machine ID), which must match the
+  top-level host observation when present; cross-host skew cannot manufacture
+  overlap. These executions join the global census and executable allowlist. The
   common barrier must precede both coordinator-observed starts and those
-  intervals must have strictly positive overlap; cross-host clock skew cannot
-  manufacture overlap. Worker monotonic timestamps remain scoped to each worker's own execution;
+  intervals must have strictly positive overlap. Worker monotonic timestamps remain scoped to each worker's own execution;
   monotonic values are never compared across distinct physical hosts. The
   intentional two-second/100-cycle workload is unchanged, and serialized workers
   fail even when each worker passes its own duration checks.

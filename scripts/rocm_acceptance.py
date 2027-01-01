@@ -223,7 +223,7 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
         )
         invocation = evidence["invocation"]
         closure, activity_inputs, activity_metadata_inputs = _activity_inputs(Path(invocation["activity_trace"]["path"]), Path(invocation["cwd"]), invocation["argv"])
-        validate_activity_executions(method, invocation, closure["executions"])
+        validate_activity_executions(method, invocation, closure["executions"], manifest.get("executable_allowlist"))
         activity_executions = [
             {"path": value, "digest": _digest_file(Path(value))}
             for value in closure["executions"]

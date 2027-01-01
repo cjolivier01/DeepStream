@@ -662,9 +662,15 @@ def _verify_inspected_confinement(inspection: dict[str, Any]) -> None:
     host = inspection.get("HostConfig") or {}
     if host.get("NetworkMode") != "none" or host.get("ReadonlyRootfs") is not True:
         raise ValueError("inspected container does not have network=none and a read-only rootfs")
+    for field in ("PidMode", "IpcMode", "UTSMode", "UsernsMode", "CgroupnsMode"):
+        value = str(host.get(field) or "").lower()
+        if value == "host" or value == "shared" or value.startswith(("container:", "ns:")):
+            raise ValueError(f"inspected container has a host/shared namespace mode: {field}={host.get(field)}")
     if "ALL" not in (host.get("CapDrop") or []):
         raise ValueError("inspected container did not drop all capabilities")
     security_options = host.get("SecurityOpt") or []
+    if any(str(option).lower().replace(":", "=") == "seccomp=unconfined" for option in security_options):
+        raise ValueError("inspected container has seccomp=unconfined")
     if not any(str(option).startswith("no-new-privileges") for option in security_options):
         raise ValueError("inspected container lacks no-new-privileges")
 
@@ -1471,6 +1477,7 @@ def _run_container(
         cidfile.unlink()
     argv = [
         docker, "run", "--network=none", "--read-only",
+        "--ipc=private", "--cgroupns=private",
         "--cap-drop=ALL", "--security-opt=no-new-privileges",
         "--name", container_name, "--cidfile", str(cidfile),
     ]

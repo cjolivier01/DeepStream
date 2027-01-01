@@ -958,7 +958,7 @@ def _parse_cupti_activity(document: dict[str, Any], device: dict[str, Any], host
             elif copy_kind in {"DeviceToHost", "D2H"}:
                 _fail(source == device["uuid"], "CUPTI copy device mismatch")
             else:
-                _fail(device["uuid"] in {source, destination}, "CUPTI copy device mismatch")
+                _fail(source == device["uuid"] and destination == device["uuid"], "CUPTI D2D source/destination device mismatch")
         else:
             _fail(raw.get("device_uuid") == device["uuid"], "CUPTI kernel device mismatch")
         record = {
@@ -1373,6 +1373,14 @@ def _check_oci_launch_state(runtime: dict[str, Any], invocation: dict[str, Any],
     _fail(invocation.get("devices") == runtime.get("devices"), "OCI launch/outer requested device mismatch")
 
 
+def _check_oci_namespace_policy(host: dict[str, Any]) -> None:
+    for field in ("PidMode", "IpcMode", "UTSMode", "UsernsMode", "CgroupnsMode"):
+        value = str(host.get(field) or "").lower()
+        _fail(value != "host" and value != "shared" and not value.startswith(("container:", "ns:")), f"host/shared OCI namespace mode for {field}: {host.get(field)}")
+    security_options = host.get("SecurityOpt") or []
+    _fail(not any(str(option).lower().replace(":", "=") == "seccomp=unconfined" for option in security_options), "OCI seccomp=unconfined is not permitted")
+
+
 def _check_oci_device_policy(backend: str, inspected_devices: set[str]) -> None:
     if backend == "amd":
         _fail({"/dev/kfd", "/dev/dri"}.issubset(inspected_devices), "inspected AMD device exposure missing")
@@ -1435,6 +1443,7 @@ def _check_oci_runtime_evidence(runtime: dict[str, Any], acceptance_run_id: str,
     _fail(cidfile.is_absolute() and cidfile.is_file() and cidfile.read_text().strip() == container_id, "OCI cidfile container identity mismatch")
     _fail("--cidfile" in launch_argv[:image_index] and launch_argv[launch_argv.index("--cidfile") + 1] == str(cidfile), "OCI launch cidfile binding mismatch")
     host = inspection.get("HostConfig") or {}
+    _check_oci_namespace_policy(host)
     _fail(host.get("NetworkMode") == "none" and host.get("ReadonlyRootfs") is True, "OCI network/rootfs confinement mismatch")
     _fail(host.get("Privileged") is False and not host.get("CapAdd"), "OCI unexpected privilege/capability")
     _fail("ALL" in (host.get("CapDrop") or []), "OCI capability confinement mismatch")
@@ -2446,9 +2455,10 @@ def _stress_coordinator_observation_code(kind: str, coordinator_id: str, target_
         "target_process_id": target_process_id,
     }
     return (
-        "import json,os,time\n"
+        "import json,os,socket,time\n"
+        "from pathlib import Path\n"
         f"observation={observation!r}\n"
-        "observation.update(observed_wall_ns=time.time_ns(),observed_monotonic_ns=time.monotonic_ns(),observer_process_id=os.getpid())\n"
+        "observation.update(observed_wall_ns=time.time_ns(),observed_monotonic_ns=time.monotonic_ns(),observer_process_id=os.getpid(),observer_host=socket.gethostname(),observer_host_id=Path('/etc/machine-id').read_text().strip())\n"
         "print(json.dumps(observation,sort_keys=True,separators=(',',':')))\n"
     )
 
@@ -2473,6 +2483,7 @@ def _check_stress_coordinator_execution(
     coordinator_id: str,
     target_id: str,
     target_process_id: int,
+    clock_domain: dict[str, Any],
 ) -> dict[str, Any]:
     _fail(isinstance(record, dict) and bool(record), f"stress coordinator {kind} execution missing for {target_id}")
     evidence = _check_execution(
@@ -2493,6 +2504,7 @@ def _check_stress_coordinator_execution(
         "target_process_id": target_process_id,
     }
     _fail(all(output.get(key) == value for key, value in expected.items()), f"stress coordinator {kind} observation identity mismatch for {target_id}")
+    _fail(output.get("observer_host") == clock_domain.get("host") and output.get("observer_host_id") == clock_domain.get("host_id"), f"stress coordinator clock domain mismatch for {target_id}")
     _fail(output.get("observer_process_id") == terminal.get("process_id"), f"stress coordinator {kind} observer process mismatch for {target_id}")
     observed_wall = output.get("observed_wall_ns")
     observed_monotonic = output.get("observed_monotonic_ns")
@@ -2506,6 +2518,7 @@ def _check_stress_concurrency(
     behavior: dict[str, Any],
     stress_evidence: dict[str, Any],
     stress_sessions: dict[str, Any],
+    expected_clock_domain: dict[str, Any] | None = None,
 ) -> None:
     behavior_id = behavior["id"]
     runs = {
@@ -2527,6 +2540,10 @@ def _check_stress_concurrency(
             session = stress_sessions.get(session_id)
             _fail(isinstance(session, dict), f"missing stress orchestration session for {behavior_id}:{session_id}")
             _fail(session.get("schema") == "deepstream-rocm-stress-session-v1" and session.get("session_id") == session_id and session.get("clock_id") == "coordinator-wall" and isinstance(session.get("coordinator_id"), str) and bool(session["coordinator_id"]), f"stress orchestration identity mismatch for {behavior_id}")
+            clock_domain = session.get("clock_domain") or {}
+            _fail(isinstance(clock_domain.get("host"), str) and bool(clock_domain["host"]) and isinstance(clock_domain.get("host_id"), str) and bool(clock_domain["host_id"]), f"stress coordinator clock domain missing for {behavior_id}")
+            if expected_clock_domain is not None:
+                _fail(clock_domain.get("host") == expected_clock_domain.get("host") and clock_domain.get("host_id") == expected_clock_domain.get("host_id"), f"stress coordinator clock domain is not authenticated for {behavior_id}")
             evidence_path = Path(session.get("evidence_path", ""))
             _fail(evidence_path.is_absolute(), f"stress orchestration path is not absolute for {behavior_id}")
             physical = _json_evidence(evidence_path, _file_digest(evidence_path), f"stress orchestration for {behavior_id}")
@@ -2541,7 +2558,7 @@ def _check_stress_concurrency(
             release_execution = barrier.get("release_execution")
             _fail(isinstance(release_execution, dict), f"stress barrier release execution missing for {behavior_id}")
             release_observation = _check_stress_coordinator_execution(
-                release_execution, amd["execution"]["parent_execution_id"], "release", session["coordinator_id"], session_id, 0,
+                release_execution, amd["execution"]["parent_execution_id"], "release", session["coordinator_id"], session_id, 0, clock_domain,
             )
             released = release_observation["observed_wall_ns"]
             _fail(barrier.get("released_wall_ns") == released, f"stress barrier release timestamp mismatch for {behavior_id}")
@@ -2564,15 +2581,19 @@ def _check_stress_concurrency(
                 _fail(worker.get("coordinator_process_id") == execution["terminal"].get("process_id"), f"stress coordinator process identity mismatch for {behavior_id}:{run['run_id']}")
                 target_process_id = execution["terminal"]["process_id"]
                 ready_observation = _check_stress_coordinator_execution(
-                    worker.get("coordinator_ready_execution", {}), run["execution"]["parent_execution_id"], "ready", session["coordinator_id"], run["execution"]["execution_id"], 0,
+                    worker.get("coordinator_ready_execution", {}), run["execution"]["parent_execution_id"], "ready", session["coordinator_id"], run["execution"]["execution_id"], 0, clock_domain,
                 )
                 spawn_observation = _check_stress_coordinator_execution(
-                    worker.get("coordinator_spawn_execution", {}), run["execution"]["execution_id"], "spawn", session["coordinator_id"], run["execution"]["execution_id"], target_process_id,
+                    worker.get("coordinator_spawn_execution", {}), run["execution"]["execution_id"], "spawn", session["coordinator_id"], run["execution"]["execution_id"], target_process_id, clock_domain,
                 )
                 completion_observation = _check_stress_coordinator_execution(
-                    worker.get("coordinator_completion_execution", {}), run["execution"]["execution_id"], "completion", session["coordinator_id"], run["execution"]["execution_id"], target_process_id,
+                    worker.get("coordinator_completion_execution", {}), run["execution"]["execution_id"], "completion", session["coordinator_id"], run["execution"]["execution_id"], target_process_id, clock_domain,
                 )
                 _fail(worker.get("coordinator_ready_wall_ns") == ready_observation["observed_wall_ns"] and worker.get("coordinator_started_wall_ns") == spawn_observation["observed_wall_ns"] and worker.get("coordinator_ended_wall_ns") == completion_observation["observed_wall_ns"], f"stress coordinator observation timestamp mismatch for {behavior_id}:{run['run_id']}")
+                process_exit = execution["terminal"].get("process_exit_wall_ns")
+                _fail(isinstance(process_exit, int) and not isinstance(process_exit, bool), f"stress worker process-exit timestamp missing for {behavior_id}:{run['run_id']}")
+                _fail(execution["invocation"]["started_wall_ns"] <= spawn_observation["observed_wall_ns"] <= process_exit, f"stress spawn observation outside worker startup interval for {behavior_id}:{run['run_id']}")
+                _fail(process_exit <= completion_observation["observed_wall_ns"] <= execution["terminal"]["ended_wall_ns"], f"stress completion observation outside worker exit interval for {behavior_id}:{run['run_id']}")
                 _fail(coordinator_ready <= released <= coordinator_started < coordinator_ended, f"stress barrier/worker ordering mismatch for {behavior_id}:{run['run_id']}")
                 intervals.append((coordinator_started, coordinator_ended))
             _fail(max(started for started, _ in intervals) < min(ended for _, ended in intervals), f"stress workers did not overlap for {behavior_id}:{amd['run_id']}:{nvidia['run_id']}")
@@ -2772,7 +2793,7 @@ def _check_behavior(component: dict[str, Any], behavior: dict[str, Any], assets:
         elif run["kind"] == "stress":
             _check_stress(component, behavior, run, policies, stress_evidence)
     if behavior.get("stress_required"):
-        _check_stress_concurrency(component, behavior, stress_evidence, evaluation_data.get("stress_sessions", {}))
+        _check_stress_concurrency(component, behavior, stress_evidence, evaluation_data.get("stress_sessions", {}), evaluation_data["acceptance_run"].get("host_observation"))
 
 
 def _combine_status(statuses: set[str], implementation: bool) -> str:
@@ -5391,11 +5412,20 @@ def _source_inventory(
                 id_identity = re.sub(r"[^A-Za-z0-9._/-]+", "-", load_identity)
                 origin = f"dynamic:{path}:{load_identity}" if literal else f"dynamic-expression:{path}:{expression}"
                 records.append({"id": f"dynamic/{path}/{offset}/{id_identity}", "category": "dynamic", "origin": origin, "digest": _digest({"path": path, "library": literal, "expression": expression, "offset": offset})})
-            variables = {}
-            for match in re.finditer(r"(?m)^\s*(?:set\s*\(\s*|export\s+)?([A-Za-z_]\w*)[\s:=]+[\"']?([^\s\"')]+)", text):
-                variables[match.group(1)] = match.group(2)
-
-            def expand_url(value: str) -> str:
+            def expand_url(value: str, offset: int | None = None, source_text: str | None = None) -> str:
+                source = text if source_text is None else source_text
+                prefix = source if offset is None else source[:offset]
+                variables = {}
+                events = [
+                    (match.start(), match)
+                    for pattern in (r"(?m)^\s*(?:set\s*\(\s*|export\s+)?([A-Za-z_]\w*)[\s:=]+[\"']?([^\s\"')]+)", r"(?m)^\s*unset\s+([A-Za-z_]\w*)\s*$")
+                    for match in re.finditer(pattern, prefix)
+                ]
+                for _, assignment in sorted(events, key=lambda event: event[0]):
+                    if assignment.group(0).lstrip().startswith("unset"):
+                        variables.pop(assignment.group(1), None)
+                    else:
+                        variables[assignment.group(1)] = assignment.group(2)
                 for _ in range(16):
                     expanded = re.sub(r"\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)", lambda match: variables.get(match.group(1) or match.group(2), match.group(0)), value)
                     if expanded == value:
@@ -5408,8 +5438,8 @@ def _source_inventory(
                 repository_match = re.search(r"\bGIT_REPOSITORY\s+([^\s]+)", body)
                 tag_match = re.search(r"\bGIT_TAG\s+([^\s]+)", body)
                 _fail(repository_match is not None and tag_match is not None, f"incomplete FetchContent identity for {path}:{name}")
-                repository_url = expand_url(repository_match.group(1).strip("'\""))
-                tag = expand_url(tag_match.group(1).strip("'\""))
+                repository_url = expand_url(repository_match.group(1).strip("'\""), match.start())
+                tag = expand_url(tag_match.group(1).strip("'\""), match.start())
                 _fail(re.fullmatch(r"[0-9a-f]{40}", tag) is not None, f"mutable FetchContent revision for {path}:{name}:{tag}")
                 lock_key = f"{path}:{name}"
                 lock = (dependency_locks or {}).get(lock_key)
@@ -5436,6 +5466,24 @@ def _source_inventory(
             urls = []
             shell_variables = {}
             container_lines = []
+
+            def shell_command_text(line: str) -> str:
+                single = double = escaped = False
+                for index, character in enumerate(line):
+                    if escaped:
+                        escaped = False
+                        continue
+                    if character == "\\" and not single:
+                        escaped = True
+                        continue
+                    if character == "'" and not double:
+                        single = not single
+                    elif character == '"' and not single:
+                        double = not double
+                    elif character == "#" and not single and not double and (index == 0 or line[index - 1].isspace()):
+                        return line[:index]
+                return line
+
             for line in logical_text.splitlines():
                 assignment = re.match(r"^\s*(?:export\s+)?([A-Za-z_]\w*)=(?:\"([^\"]*)\"|'([^']*)'|([^\s]+))\s*$", line)
                 if assignment is not None:
@@ -5447,37 +5495,29 @@ def _source_inventory(
                     shell_variables.pop(unset.group(1), None)
                     container_lines.append(line)
                     continue
-                download = re.search(r"\b(?:curl|wget|docker\s+pull)\b", line)
-                expanded_line = line
+                expanded_line = shell_command_text(line)
+                download = re.search(r"\b(?:curl|wget|docker\s+pull)\b", expanded_line)
                 if download is not None:
-                    references = list(dict.fromkeys(re.findall(r"\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)", line)))
-                    if re.search(r"https?://", line) is None:
-                        for name_match in references:
-                            name = name_match[0] or name_match[1]
-                            value = shell_variables.get(name) or (resolved_urls or {}).get(f"{path}:${name}")
-                            _fail(bool(value), f"unresolved shell download URL for {path}:${name}")
-                            if "docker pull" not in line:
-                                _fail(urlsplit(value).scheme in {"http", "https"}, f"unsupported shell download URL for {path}:${name}")
-                            if "docker pull" not in line or urlsplit(value).scheme in {"http", "https"}:
-                                urls.append((value, logical_text.find(line)))
-                            expanded_line = re.sub(rf"\$\{{{name}\}}|\${name}\b", value, expanded_line)
-                        if not references and "docker pull" not in line:
-                            _fail(False, f"nonliteral shell download arguments for {path}:{line.strip()}")
-                    else:
-                        for name_match in references:
-                            name = name_match[0] or name_match[1]
-                            value = shell_variables.get(name) or (resolved_urls or {}).get(f"{path}:${name}")
-                            if value:
-                                expanded_line = re.sub(rf"\$\{{{name}\}}|\${name}\b", value, expanded_line)
+                    references = list(dict.fromkeys(re.findall(r"\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)", expanded_line)))
+                    for name_match in references:
+                        name = name_match[0] or name_match[1]
+                        value = shell_variables.get(name) or (resolved_urls or {}).get(f"{path}:${name}")
+                        _fail(bool(value), f"unresolved shell download URL for {path}:${name}")
+                        if "docker pull" not in expanded_line and re.search(r"https?://", expanded_line) is None:
+                            _fail(urlsplit(value).scheme in {"http", "https"}, f"unsupported shell download URL for {path}:${name}")
+                        expanded_line = re.sub(rf"\$\{{{name}\}}|\${name}\b", value, expanded_line)
+                    if not references and re.search(r"https?://", expanded_line) is None and "docker pull" not in expanded_line:
+                        _fail(False, f"nonliteral shell download arguments for {path}:{line.strip()}")
                 container_lines.append(expanded_line)
+                line_offset = logical_text.find(line)
+                for match in re.finditer(r"https?://[^\s\"'<>`]+", expanded_line):
+                    raw_url = match.group(0).rstrip(".,;")
+                    while raw_url.endswith(")") and raw_url.count(")") > raw_url.count("("):
+                        raw_url = raw_url[:-1]
+                    urls.append((raw_url, line_offset + match.start()))
             container_text = "\n".join(container_lines)
-            for match in re.finditer(r"https?://[^\s\"'<>`]+", logical_text):
-                raw_url = match.group(0).rstrip(".,;")
-                while raw_url.endswith(")") and raw_url.count(")") > raw_url.count("("):
-                    raw_url = raw_url[:-1]
-                urls.append((raw_url, match.start()))
             for index, (source_url, match_offset) in enumerate(urls):
-                url = expand_url(source_url)
+                url = expand_url(source_url, match_offset, logical_text)
                 if re.search(r"\$\{?[A-Za-z_]", url):
                     url = (resolved_urls or {}).get(f"{path}:{source_url}", url)
                 _fail(not re.search(r"\$\{?[A-Za-z_]", url), f"unresolved computed URL for {path}:{source_url}")
@@ -6029,8 +6069,16 @@ def _check_production_source_closure(record: dict[str, Any], method: dict[str, A
     invocation = evidence["invocation"]
     closure, activity_inputs, activity_metadata_inputs = _production_activity_inputs(Path(invocation["activity_trace"]["path"]), Path(invocation["cwd"]), invocation["argv"])
     _fail(record.get("activity_inputs") == sorted(activity_inputs) and record.get("activity_metadata_inputs") == sorted(activity_metadata_inputs), f"production activity input record mismatch for {method_id}")
+    executable_allowlist = None
+    if data["acceptance_run"].get("host_allowlist_path"):
+        allowlist_document = _json_evidence(data["acceptance_run"]["host_allowlist_path"], data["acceptance_run"]["host_allowlist_digest"], "host allowlist")
+        executable_allowlist = {}
+        for item in allowlist_document["executables"]:
+            path = Path(item["path"])
+            executable_allowlist[str(path)] = item["digest"]
+            executable_allowlist[str(path.resolve())] = item["digest"]
     try:
-        validate_activity_executions(method, invocation, closure["executions"])
+        validate_activity_executions(method, invocation, closure["executions"], executable_allowlist)
     except (OSError, ValueError) as error:
         raise ParityError(f"invalid production descendant closure for {method_id}: {error}") from error
     expected_executions = [
@@ -6059,6 +6107,43 @@ def _check_production_source_closure(record: dict[str, Any], method: dict[str, A
     _fail(set(record.get("link_inputs", [])) == set(arguments["link_inputs"]), f"compiler link-input declaration mismatch for {method_id}")
     _fail(inputs == declared and record.get("compiler_inputs") == sorted(inputs), f"compiler actual/declared input closure mismatch for {method_id}")
     _fail(invocation["started_wall_ns"] <= dependency_file.stat().st_mtime_ns <= evidence["terminal"]["ended_wall_ns"], f"compiler dependency file is stale for {method_id}")
+
+
+def _check_container_build_command(build_execution: dict[str, Any], build: dict[str, Any], save_execution: dict[str, Any] | None = None) -> None:
+    invocation = build_execution["invocation"]
+    argv = invocation["argv"]
+    identity = build["runtime_identity"]
+    label = build.get("image_id", build["image_reference"])
+    _fail(invocation["executable_path"] == identity["docker_cli_path"] and invocation["executable_digest"] == identity["docker_cli_digest"], f"container builder executable identity mismatch for {label}")
+    if argv[1:3] == ["buildx", "build"]:
+        buildx = True
+    elif argv[1:2] == ["build"]:
+        buildx = False
+    else:
+        _fail(False, f"container builder command mismatch for {label}")
+
+    def option_values(name: str) -> list[str]:
+        values = []
+        for index, argument in enumerate(argv):
+            if argument == name and index + 1 < len(argv):
+                values.append(argv[index + 1])
+            elif argument.startswith(name + "="):
+                values.append(argument.split("=", 1)[1])
+        return values
+
+    _fail(option_values("--network") == ["none"], f"container build network is not offline for {label}")
+    _fail(option_values("--pull") == ["false"], f"container build pull is not disabled for {label}")
+    _fail(option_values("--file") == [build["definition_path"]], f"container build definition argument mismatch for {label}")
+    _fail(option_values("--tag") == [build["image_reference"]], f"container build tag argument mismatch for {label}")
+    _fail(bool(argv) and argv[-1] == build["context_path"], f"container build context argument mismatch for {label}")
+    if buildx:
+        _fail(option_values("--output") == [f"type=oci,dest={build['oci_archive_path']}"], f"buildx output identity mismatch for {label}")
+        return
+    _fail(save_execution is not None, f"classic build save evidence missing for {label}")
+    save_invocation = save_execution["invocation"]
+    save_argv = save_invocation["argv"]
+    _fail(save_invocation["executable_path"] == identity["docker_cli_path"] and save_invocation["executable_digest"] == identity["docker_cli_digest"], f"classic build save executable mismatch for {label}")
+    _fail(save_argv[1:] == ["save", "--output", build["oci_archive_path"], build["image_reference"]], f"classic build save command mismatch for {label}")
 
 
 def _check_acceptance_production(data: dict[str, Any]) -> None:
@@ -6889,15 +6974,14 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             _fail(build_document["record_digest"] == _digest({key: value for key, value in build_document.items() if key != "record_digest"}), f"container build record digest mismatch for {record['image_id']}")
             _fail(build_document == build, f"container build content mismatch for {record['image_id']}")
             build_execution = _check_execution({"execution": build["execution"]}, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False)
-            _fail(build_execution["invocation"]["argv"][1] == "build", f"container builder command mismatch for {record['image_id']}")
+            save_execution = _check_execution({"execution": build["runtime_executions"]["save"]}, build["execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False) if "save" in build["runtime_executions"] else None
+            _check_container_build_command(build_execution, build, save_execution)
             context_identity, context_entries = _tree_identity(Path(build["context_path"]))
             _fail(context_identity == build["context_digest"] and context_entries == build["context_entries"], f"container build context mismatch for {record['image_id']}")
             _fail(_file_digest(Path(build["definition_path"])) == build["definition_digest"], f"container build definition mismatch for {record['image_id']}")
             _fail(_file_digest(Path(build["oci_archive_path"])) == build["oci_archive_digest"], f"container build archive mismatch for {record['image_id']}")
             _fail(build["oci_layout_path"] == record["oci_layout_path"] and build["image_manifest_digest"] == record["image_digest"] and build["image_config_digest"] == record["config_digest"], f"container build output identity mismatch for {record['image_id']}")
             _fail(build["layer_digests"] == record["layer_digests"] and build["diff_ids"] == record["diff_ids"], f"container build layer identity mismatch for {record['image_id']}")
-            if "save" in build["runtime_executions"]:
-                _check_execution({"execution": build["runtime_executions"]["save"]}, build["execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False)
             try:
                 context_path = Path(record["context_path"])
                 _fail(_file_digest(context_path) == record["context_digest"], f"container context digest mismatch for {record['image_id']}")

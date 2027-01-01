@@ -422,7 +422,7 @@ def read_activity_trace(path: Path, cwd: Path) -> dict[str, list[str]]:
             directories.add(filename)
         writing = any(flag in flags for flag in ("O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC"))
         reading = "O_WRONLY" not in flags and filename not in directories
-        creating = "O_CREAT" in flags
+        creating = "O_EXCL" in flags or "O_TRUNC" in flags
         if reading and not creating and filename not in reads:
             reads[filename] = ordinal
             ordinal += 1
@@ -454,7 +454,23 @@ def _compiler_descendant_role(path: Path) -> bool:
     return name in roles or any(name.endswith("-" + role) for role in roles)
 
 
-def validate_activity_executions(method: dict[str, Any], invocation: dict[str, Any], executions: list[str]) -> None:
+def _compiler_descendant_allowed(executable: Path, executable_allowlist: dict[str, str] | None) -> bool:
+    if not _compiler_descendant_role(executable) or not executable.is_file():
+        return False
+    try:
+        with executable.open("rb") as stream:
+            if stream.read(4) != b"\x7fELF":
+                return False
+    except OSError:
+        return False
+    if executable_allowlist is not None:
+        expected = executable_allowlist.get(str(executable))
+        return expected is not None and file_digest(executable) == expected
+    toolchain_roots = ("/usr/bin", "/usr/lib/gcc", "/usr/libexec/gcc", "/usr/local/bin", "/usr/local/swift/usr/bin")
+    return any(executable.is_relative_to(root) for root in toolchain_roots)
+
+
+def validate_activity_executions(method: dict[str, Any], invocation: dict[str, Any], executions: list[str], executable_allowlist: dict[str, str] | None = None) -> None:
     method_id = method["id"]
     method_type = method["method_type"]
     operation = method.get("operation")
@@ -489,7 +505,7 @@ def validate_activity_executions(method: dict[str, Any], invocation: dict[str, A
     elif method_type == "package":
         allowed.add(Path("/usr/bin/python3").resolve())
     for executable in actual:
-        if executable in allowed or _compiler_descendant_role(executable) and (method_type == "compilation" or operation == "wheel-build"):
+        if executable in allowed or _compiler_descendant_allowed(executable, executable_allowlist) and (method_type == "compilation" or operation == "wheel-build"):
             continue
         if any(compiler.name.startswith("nvcc") for compiler in compiler_roots) and executable in {
             Path("/usr/bin/cc").resolve(), Path("/usr/bin/gcc").resolve(),

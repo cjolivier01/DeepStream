@@ -13,6 +13,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import tarfile
 import tempfile
@@ -30,7 +31,7 @@ from scripts.rocm_binary_evidence import inspect_archive, inspect_elf_bytes, ins
 from scripts.rocm_config import canonicalize_configuration, canonicalize_pair, canonicalizer_digest
 from scripts.rocm_execution import compiler_argument_inputs, execute, read_activity_trace, validate_execution_record
 from scripts.rocm_acceptance import run_production
-from scripts.rocm_oci_runtime import _docker_archive_from_oci, _prepare_oci_archive_layout, _tree_identity, _verify_inspected_container_identity, build_image_classic, run_container, run_host_driver_confinement
+from scripts.rocm_oci_runtime import _docker_archive_from_oci, _prepare_oci_archive_layout, _tree_identity, _verify_inspected_confinement, _verify_inspected_container_identity, build_image, build_image_classic, run_container, run_host_driver_confinement
 from scripts.rocm_oci_evidence import _apply_layer, _final_regular_content, inspect_oci_layout
 from scripts.rocm_numerical import _hota_assignments, _match_frame, _structured_field_datatypes, _tracker_backend, _tracker_records, _validate_structured_values, compute_metric
 from scripts.rocm_loader import loader_dependencies, resolve_library
@@ -96,6 +97,8 @@ from scripts.validate_rocm_parity import (
     _git_blob_oid,
     _check_oci_native_closure,
     _check_oci_device_policy,
+    _check_oci_namespace_policy,
+    _check_container_build_command,
     _check_source4_topology,
     _check_workload_gpu_activity,
     _parse_rocprof_activity,
@@ -1161,6 +1164,13 @@ def _refresh_elf_scans(data):
             record.pop("dynamic_scan", None)
 
 
+def _stress_clock_domain(data):
+    observation = data["acceptance_run"].get("host_observation")
+    if observation is None:
+        return {"host": socket.gethostname(), "host_id": Path("/etc/machine-id").read_text().strip()}
+    return {"host": observation["host"], "host_id": observation["host_id"]}
+
+
 def _stress_session_id(data, run):
     identity = {
         "acceptance_run_id": run["acceptance_run_id"],
@@ -1215,6 +1225,7 @@ def _refresh_stress_sessions(data):
             "schema": "deepstream-rocm-stress-session-v1",
             "session_id": session_id,
             "clock_id": "coordinator-wall",
+            "clock_domain": orchestration["clock_domain"],
             "coordinator_id": orchestration["coordinator_id"],
             "evidence_path": str(_evidence_root(data) / f"{session_id}.json"),
             "barrier": {
@@ -1521,6 +1532,7 @@ def _shared_stress_execution(data, run, orchestration=None):
         orchestration = STRESS_ORCHESTRATIONS.setdefault(id(data), {
             "barrier": None, "lock": threading.Lock(), "ready": {}, "released": None,
             "observations": {}, "coordinator_id": f"fixture-coordinator-{os.getpid()}",
+            "clock_domain": _stress_clock_domain(data),
         })
     def coordinator_record(kind, record_id, parent_id, target_id, target_process_id):
         code = _stress_coordinator_observation_code(kind, orchestration["coordinator_id"], target_id, target_process_id)
@@ -1929,6 +1941,11 @@ def _production_manifest(data):
         "repository_root": str(repository),
         "evidence_root": str(root),
         "production_path": str(root / "rocm-production.json"),
+        "executable_allowlist": {
+            alias: entry["digest"]
+            for entry in json.loads(Path(acceptance["host_allowlist_path"]).read_text())["executables"]
+            for alias in {entry["path"], str(Path(entry["path"]).resolve())}
+        } if Path(acceptance["host_allowlist_path"]).is_file() else {},
         "sealed_source_roots": [
             str(repository),
             str(root),
@@ -2370,6 +2387,7 @@ def _refresh_execution_evidence(data):
             "released": None,
             "observations": {},
             "coordinator_id": f"fixture-coordinator-{os.getpid()}",
+            "clock_domain": _stress_clock_domain(data),
         }
         STRESS_ORCHESTRATIONS[id(data)] = orchestration
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(stress_runs)) as executor:
@@ -2936,6 +2954,10 @@ def _refresh_confinement(data):
         ),
         *(tool_path for platform in data["evaluation_platforms"] if "physical_evidence" in platform for tool_path in (platform["physical_evidence"]["info"]["tool_path"], platform["physical_evidence"]["info"]["device_tool_path"])),
     }
+    for value in HOST_RUNTIME_INPUTS:
+        candidate = Path(value)
+        if candidate.is_file() and os.access(candidate, os.X_OK) and candidate.read_bytes()[:4] == b"\x7fELF":
+            executable_paths.update((str(candidate), str(candidate.resolve())))
     allowlist = [
         {"path": path, "digest": "sha256:" + hashlib.sha256(Path(path).read_bytes()).hexdigest()}
         for path in sorted(executable_paths)
@@ -4810,18 +4832,20 @@ def test_activity_trace_retains_nonblocking_and_preexisting_inputs(tmp_path):
     trace = tmp_path / "activity.strace"
     trace.write_text(
         '123 openat(AT_FDCWD, "/tmp/hidden.s", O_RDONLY|O_NONBLOCK) = 3\n'
-        '123 openat(AT_FDCWD, "/tmp/existing.o", O_WRONLY|O_TRUNC) = 4\n'
+        '123 openat(AT_FDCWD, "/tmp/existing.o", O_WRONLY) = 4\n'
         '123 openat(AT_FDCWD, "/tmp/existing.o", O_RDONLY) = 5\n'
         '123 openat(AT_FDCWD, "/tmp/new.o", O_WRONLY|O_CREAT|O_TRUNC, 0644) = 6\n'
+        '123 openat(AT_FDCWD, "/tmp/nontruncate.o", O_RDWR|O_CREAT) = 7\n'
+        '123 openat(AT_FDCWD, "/tmp/exclusive.o", O_WRONLY|O_CREAT|O_EXCL, 0644) = 8\n'
         '123 mkdir("/tmp/wheel-tmp", 0700) = 0\n'
         '123 openat(AT_FDCWD, "/tmp/wheel-tmp", O_RDONLY|O_NONBLOCK|O_CLOEXEC) = 7\n'
         '123 newfstatat(AT_FDCWD, "/tmp", {st_mode=S_IFDIR|0755}, 0) = 0\n'
         '123 newfstatat(AT_FDCWD, "/tmp/metadata.o", {st_mode=S_IFREG|0755}, 0) = 0\n'
     )
     result = read_activity_trace(trace, tmp_path)
-    assert result["inputs"] == ["/tmp/existing.o", "/tmp/hidden.s"]
+    assert result["inputs"] == ["/tmp/existing.o", "/tmp/hidden.s", "/tmp/nontruncate.o"]
     assert result["metadata_inputs"] == ["/tmp/metadata.o"]
-    assert result["outputs"] == ["/tmp/existing.o", "/tmp/new.o"]
+    assert result["outputs"] == ["/tmp/exclusive.o", "/tmp/existing.o", "/tmp/new.o", "/tmp/nontruncate.o"]
 
 
 def test_activity_trace_propagates_cwd_across_fork_and_clone_fs(tmp_path):
@@ -5109,6 +5133,15 @@ def test_native_wheel_builder_preserves_traced_compiler_closure(tmp_path):
     assert record["activity_inputs"] == [str(builder)]
     assert any(item["path"].endswith(("/as", "-as")) for item in record["activity_executions"])
     assert any(item["path"].endswith(("/ld", "-ld", "/ld.bfd", "-ld.bfd")) for item in record["activity_executions"])
+
+    shadow_assembler = tmp_path / "as"
+    shadow_assembler.write_text("#!/bin/sh\nexec /usr/bin/as \"$@\"\n")
+    shadow_assembler.chmod(0o755)
+    output.unlink()
+    manifest["methods"][0]["environment"]["PATH"] = f"{tmp_path}:/usr/bin:/bin"
+    manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+    with pytest.raises(ValueError, match="unexpected descendant executable"):
+        run_production(manifest_path)
 
 
 @pytest.mark.parametrize("owner", ["libprobe.so", "py-1.0-py3-none-any.whl:lib/libprobe.so"])
@@ -7684,6 +7717,10 @@ def test_stress_requires_digest_bound_overlap_and_rejects_serialized_workers():
     nvidia_invocation = json.loads(Path(nvidia["execution"]["invocation_path"]).read_text())
     amd_terminal = json.loads(Path(amd["execution"]["terminal_path"]).read_text())
     clock_offset_ns = nvidia_invocation["started_wall_ns"] - amd_terminal["ended_wall_ns"] + 1_000_000_000
+    nvidia_worker = next(worker for worker in session["workers"] if worker["backend"] == "nvidia")
+    amd_worker = next(worker for worker in session["workers"] if worker["backend"] == "amd")
+    coordinator_offset_ns = nvidia_worker["coordinator_started_wall_ns"] - amd_worker["coordinator_ended_wall_ns"] + 2_000_000_000
+    clock_offset_ns = max(clock_offset_ns, coordinator_offset_ns)
     assert clock_offset_ns > 0
     for kind in ("invocation", "terminal"):
         path = Path(nvidia["execution"][f"{kind}_path"])
@@ -7702,14 +7739,85 @@ def test_stress_requires_digest_bound_overlap_and_rejects_serialized_workers():
     for worker, authenticated in zip(session["workers"], original["workers"]):
         worker["coordinator_ready_wall_ns"] = authenticated["coordinator_ready_wall_ns"]
         worker["coordinator_ready_execution"] = authenticated["coordinator_ready_execution"]
+    nvidia_worker = next(worker for worker in session["workers"] if worker["backend"] == "nvidia")
+    for field, timestamp_field in (("coordinator_spawn_execution", "coordinator_started_wall_ns"), ("coordinator_completion_execution", "coordinator_ended_wall_ns")):
+        record = nvidia_worker[field]
+        observed_wall_ns = None
+        for kind in ("invocation", "terminal"):
+            path = Path(record[f"{kind}_path"])
+            document = json.loads(path.read_text())
+            for name in ("started_wall_ns", "ended_wall_ns", "process_exit_wall_ns"):
+                if document.get(name) is not None:
+                    document[name] -= clock_offset_ns
+            output_path = Path(document["stdout_path"])
+            output = json.loads(output_path.read_text())
+            if kind == "terminal":
+                output["observed_wall_ns"] -= clock_offset_ns
+            observed_wall_ns = output["observed_wall_ns"]
+            output_path.write_bytes(json.dumps(output, sort_keys=True, separators=(",", ":")).encode())
+            if kind == "terminal":
+                document["stdout_digest"] = "sha256:" + hashlib.sha256(output_path.read_bytes()).hexdigest()
+            document["record_digest"] = _digest({key: value for key, value in document.items() if key != "record_digest"})
+            path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+            record[f"{kind}_digest"] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+        nvidia_worker[timestamp_field] = observed_wall_ns
     session["record_digest"] = _digest({key: value for key, value in session.items() if key != "record_digest"})
     Path(session["evidence_path"]).write_bytes(json.dumps(session, sort_keys=True, separators=(",", ":")).encode())
     local_intervals = [(worker["started_wall_ns"], worker["ended_wall_ns"]) for worker in session["workers"]]
     coordinator_intervals = [(worker["coordinator_started_wall_ns"], worker["coordinator_ended_wall_ns"]) for worker in session["workers"]]
     assert max(started for started, _ in local_intervals) < min(ended for _, ended in local_intervals)
-    assert max(started for started, _ in coordinator_intervals) >= min(ended for _, ended in coordinator_intervals)
     assert all(run["stress"]["duration_seconds"] >= STRESS_DURATION_SECONDS and run["stress"]["dynamic_cycles"] == 100 for run in runs)
-    with pytest.raises(ParityError, match="stress workers did not overlap"):
+
+    before_posthoc = copy.deepcopy(session)
+    for worker, run in zip(session["workers"], runs):
+        for kind in ("spawn", "completion"):
+            code = _stress_coordinator_observation_code(kind, session["coordinator_id"], run["execution"]["execution_id"], worker["coordinator_process_id"])
+            record = execute(
+                ["/usr/bin/python3", "-I", "-S", "-B", "-c", code],
+                cwd=_evidence_root(data), evidence_root=_evidence_root(data),
+                execution_id=f"posthoc-{run['run_id']}-{kind}", acceptance_run_id=run["acceptance_run_id"],
+                parent_execution_id=run["execution"]["execution_id"], environment=_runtime_probe_environment(),
+                source_commit=data["evaluation_commit"], source_tree_digest=data["baseline_catalog"]["source_tree_digest"],
+            )
+            output = json.loads(Path(json.loads(Path(record["terminal_path"]).read_text())["stdout_path"]).read_text())
+            worker[f"coordinator_{kind}_execution"] = record
+            worker[f"coordinator_{'started' if kind == 'spawn' else 'ended'}_wall_ns"] = output["observed_wall_ns"]
+    session["record_digest"] = _digest({key: value for key, value in session.items() if key != "record_digest"})
+    Path(session["evidence_path"]).write_bytes(json.dumps(session, sort_keys=True, separators=(",", ":")).encode())
+    with pytest.raises(ParityError, match="spawn observation outside worker startup interval"):
+        _check_stress_concurrency(data["components"][0], data["components"][0]["behaviors"][0], data["stress_evidence"], data["stress_sessions"])
+
+    session = data["stress_sessions"][raw["session_id"]] = before_posthoc
+    nvidia_worker = next(worker for worker in session["workers"] if worker["backend"] == "nvidia")
+    amd_worker = next(worker for worker in session["workers"] if worker["backend"] == "amd")
+    second_offset_ns = max(0, nvidia_worker["coordinator_started_wall_ns"] - amd_worker["coordinator_ended_wall_ns"] + 1_000_000_000)
+    for field, timestamp_field in (("coordinator_spawn_execution", "coordinator_started_wall_ns"), ("coordinator_completion_execution", "coordinator_ended_wall_ns")):
+        record = nvidia_worker[field]
+        observed_wall_ns = None
+        for kind in ("invocation", "terminal"):
+            path = Path(record[f"{kind}_path"])
+            document = json.loads(path.read_text())
+            for name in ("started_wall_ns", "ended_wall_ns", "process_exit_wall_ns"):
+                if document.get(name) is not None:
+                    document[name] -= second_offset_ns
+            output_path = Path(document["stdout_path"])
+            output = json.loads(output_path.read_text())
+            if kind == "terminal":
+                output["observed_wall_ns"] -= second_offset_ns
+            output["observer_host_id"] = "other-clock-domain"
+            observed_wall_ns = output["observed_wall_ns"]
+            output_path.write_bytes(json.dumps(output, sort_keys=True, separators=(",", ":")).encode())
+            if kind == "terminal":
+                document["stdout_digest"] = "sha256:" + hashlib.sha256(output_path.read_bytes()).hexdigest()
+            document["record_digest"] = _digest({key: value for key, value in document.items() if key != "record_digest"})
+            path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+            record[f"{kind}_digest"] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+        nvidia_worker[timestamp_field] = observed_wall_ns
+    session["record_digest"] = _digest({key: value for key, value in session.items() if key != "record_digest"})
+    Path(session["evidence_path"]).write_bytes(json.dumps(session, sort_keys=True, separators=(",", ":")).encode())
+    coordinator_intervals = [(worker["coordinator_started_wall_ns"], worker["coordinator_ended_wall_ns"]) for worker in session["workers"]]
+    assert max(started for started, _ in coordinator_intervals) < min(ended for _, ended in coordinator_intervals)
+    with pytest.raises(ParityError, match="stress coordinator clock domain mismatch"):
         _check_stress_concurrency(data["components"][0], data["components"][0]["behaviors"][0], data["stress_evidence"], data["stress_sessions"])
 
 
@@ -9539,6 +9647,112 @@ def test_nvidia_oci_runner_enumerates_devices_and_exports_daemon_image(tmp_path)
     _check_native_oci_load_evidence(result, "acceptance", {result["runtime_identity"]["docker_cli_path"]})
 
 
+def _secure_oci_host_config():
+    return {
+        "NetworkMode": "none", "ReadonlyRootfs": True, "CapDrop": ["ALL"],
+        "SecurityOpt": ["no-new-privileges"], "PidMode": "private", "IpcMode": "private",
+        "UTSMode": "private", "UsernsMode": "private", "CgroupnsMode": "private",
+    }
+
+
+@pytest.mark.parametrize("field,value", [
+    ("PidMode", "host"), ("IpcMode", "host"), ("UTSMode", "host"),
+    ("UsernsMode", "host"), ("CgroupnsMode", "host"), ("IpcMode", "container:abc"),
+])
+def test_oci_host_and_shared_namespaces_are_rejected(field, value):
+    inspection = {"HostConfig": {**_secure_oci_host_config(), field: value}}
+    with pytest.raises(ValueError, match="host/shared namespace mode"):
+        _verify_inspected_confinement(inspection)
+    with pytest.raises(ParityError, match="host/shared OCI namespace mode"):
+        _check_oci_namespace_policy(inspection["HostConfig"])
+
+
+def test_oci_seccomp_unconfined_is_rejected():
+    inspection = {"HostConfig": _secure_oci_host_config()}
+    _verify_inspected_confinement(inspection)
+    _check_oci_namespace_policy(inspection["HostConfig"])
+    inspection["HostConfig"]["SecurityOpt"].append("seccomp=unconfined")
+    with pytest.raises(ValueError, match="seccomp=unconfined"):
+        _verify_inspected_confinement(inspection)
+    with pytest.raises(ParityError, match="seccomp=unconfined"):
+        _check_oci_namespace_policy(inspection["HostConfig"])
+
+
+def test_buildx_and_classic_builder_commands_enforce_offline_identity(tmp_path):
+    context = tmp_path / "context"
+    context.mkdir()
+    application = context / "deepstream-app"
+    application.write_bytes(_static_app_fixture("amd"))
+    application.chmod(0o755)
+    (context / "Dockerfile").write_text('FROM scratch\nCOPY deepstream-app /usr/local/bin/deepstream-app\nENTRYPOINT ["/usr/local/bin/deepstream-app"]\n')
+    image_reference = f"parity-buildx:{hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16]}"
+    docker_shim = tmp_path / "buildx-shim"
+    docker_shim.write_text(
+        "#!/usr/bin/python3\n"
+        "import os,subprocess,sys\n"
+        "if sys.argv[1:3] == ['buildx','build']:\n"
+        "    arguments=sys.argv[3:]\n"
+        "    output=next(arguments[index+1] for index,value in enumerate(arguments) if value == '--output')\n"
+        "    archive=output.split('dest=',1)[1]\n"
+        "    definition=next(arguments[index+1] for index,value in enumerate(arguments) if value == '--file')\n"
+        "    tag=next(arguments[index+1] for index,value in enumerate(arguments) if value == '--tag')\n"
+        "    subprocess.run(['/usr/bin/docker','build','--network=none','--pull=false','--file',definition,'--tag',tag,arguments[-1]],check=True)\n"
+        "    subprocess.run(['/usr/bin/docker','save','--output',archive,tag],check=True)\n"
+        "    import tarfile,tempfile\n"
+        "    from pathlib import Path\n"
+        f"    sys.path.insert(0,{str(Path(__file__).resolve().parents[2])!r})\n"
+        "    from scripts.rocm_oci_runtime import _prepare_oci_archive_layout\n"
+        "    with tempfile.TemporaryDirectory() as temporary:\n"
+        "        layout_path=Path(temporary)/'layout'\n"
+        "        _prepare_oci_archive_layout(Path(archive),tag,layout_path)\n"
+        "        import json\n"
+        "        index_path=layout_path/'index.json'\n"
+        "        index=json.loads(index_path.read_text())\n"
+        "        for manifest in index['manifests']:\n"
+        "            manifest.setdefault('annotations',{})['org.opencontainers.image.ref.name']=tag\n"
+        "        index_path.write_text(json.dumps(index,sort_keys=True,separators=(',',':')))\n"
+        "        with tarfile.open(archive+'.tmp','w') as output:\n"
+        "            for path in layout_path.rglob('*'):\n"
+        "                output.add(path,arcname=str(path.relative_to(layout_path)),recursive=False)\n"
+        "    os.replace(archive+'.tmp',archive)\n"
+        "    raise SystemExit(0)\n"
+        "os.execv('/usr/bin/docker',['/usr/bin/docker',*sys.argv[1:]])\n"
+    )
+    docker_shim.chmod(0o755)
+    build = build_image(
+        context_path=context,
+        definition_path=context / "Dockerfile",
+        output_archive=tmp_path / "buildx-image.tar",
+        output_layout=tmp_path / "buildx-layout",
+        evidence_root=tmp_path,
+        execution_id="buildx-image",
+        acceptance_run_id="acceptance",
+        parent_execution_id="driver",
+        environment={"PATH": "/usr/bin:/bin"},
+        docker=str(docker_shim),
+        image_reference=image_reference,
+        source_commit=COMMIT,
+        source_tree_digest=DIGEST,
+    )
+    execution = validate_execution_record(build["execution"], acceptance_run_id="acceptance", parent_execution_id="driver")
+    _check_container_build_command(execution, build)
+    docker = build["runtime_identity"]["docker_cli_path"]
+    classic_argv = [
+        docker, "build", "--network=none", "--pull=false", "--file", build["definition_path"],
+        "--tag", image_reference, build["context_path"],
+    ]
+    classic_execution = {"invocation": {**execution["invocation"], "argv": classic_argv}}
+    save_execution = {"invocation": {
+        "argv": [docker, "save", "--output", build["oci_archive_path"], image_reference],
+        "executable_path": docker,
+        "executable_digest": build["runtime_identity"]["docker_cli_digest"],
+    }}
+    _check_container_build_command(classic_execution, build, save_execution)
+    classic_execution["invocation"]["argv"][2] = "--network=host"
+    with pytest.raises(ParityError, match="container build network is not offline"):
+        _check_container_build_command(classic_execution, build, save_execution)
+
+
 def test_oci_runtime_requires_physical_archive_for_native_closure():
     with pytest.raises(ParityError, match="missing physical OCI image archive/layout"):
         _check_oci_archive_evidence({"image_archive": None, "archive_inspection": None, "requested_mounts": []})
@@ -10057,6 +10271,28 @@ def _nvidia_activity_fixture(root):
     }
     platform = {"id": "nvidia-test", "backend": "nvidia", "device": device, "host": host, "host_id": host_id}
     return run, platform
+
+
+def test_cupti_d2d_requires_both_selected_device_endpoints():
+    device = {"uuid": "GPU-selected", "architecture": "sm_86", "marketing_name": "NVIDIA Fixture GPU", "pci_bdf": "0000:01:00.0"}
+    document = {
+        "format": "cupti-activity-json-v1",
+        "metadata": {"hostname": "test-host", "machine_id": "test-machine", "pid": 100, "init_time": 0, "fini_time": 100},
+        "devices": [device],
+        "records": [{
+            "kind": "copy", "operation": "memcpy-d2d", "copy_kind": "DeviceToDevice",
+            "process_id": 100, "thread_id": 101, "correlation_id": 1,
+            "start_timestamp": 1, "end_timestamp": 2,
+            "source_device_uuid": device["uuid"], "destination_device_uuid": device["uuid"],
+        }],
+    }
+    _, records = _parse_cupti_activity(document, device, "test-host", "test-machine")
+    assert len(records) == 1
+    for field, value in (("destination_device_uuid", None), ("destination_device_uuid", "GPU-other"), ("source_device_uuid", "GPU-other")):
+        invalid = copy.deepcopy(document)
+        invalid["records"][0][field] = value
+        with pytest.raises(ParityError, match="CUPTI D2D source/destination device mismatch"):
+            _parse_cupti_activity(invalid, device, "test-host", "test-machine")
 
 
 @pytest.mark.parametrize("copy_kind", ["DeviceToDevice", "hipMemcpyDeviceToDevice", "3"])
@@ -11196,6 +11432,38 @@ def test_shell_download_typed_resolver_is_supported(tmp_path):
     arguments = _inventory_source_arguments(tmp_path, "curl -fL \"$PAYLOAD_URL\" -o payload.bin\n")
     arguments["resolved_urls"] = {"instructions.sh:$PAYLOAD_URL": url}
     with pytest.raises(ParityError, match="missing offline input asset"):
+        _source_inventory(**arguments)
+
+
+def test_download_decoy_comment_cannot_replace_expanded_payload_url(tmp_path):
+    source = (
+        "PAYLOAD_URL=https://example.invalid/actual-payload.tar\n"
+        "curl -fL \"$PAYLOAD_URL\" -o payload.tar # https://example.invalid/decoy-payload.tar\n"
+    )
+    arguments = _inventory_source_arguments(tmp_path, source)
+    with pytest.raises(ParityError, match="actual-payload.tar"):
+        _source_inventory(**arguments)
+
+
+def test_download_expansion_uses_assignment_reaching_exact_occurrence(tmp_path):
+    source = "VERSION=old\ncurl \"https://example.invalid/$VERSION/model.tar\"\nVERSION=new\n"
+    arguments = _inventory_source_arguments(tmp_path, source)
+    with pytest.raises(ParityError, match="example.invalid/old/model.tar"):
+        _source_inventory(**arguments)
+
+
+def test_fetchcontent_expansion_uses_assignment_reaching_declaration(tmp_path):
+    revision = "1" * 40
+    source = (
+        "set(VERSION old)\n"
+        "FetchContent_Declare(foo GIT_REPOSITORY https://example.invalid/$VERSION/repository.git GIT_TAG "
+        + revision + ")\nset(VERSION new)\n"
+    )
+    arguments = _inventory_source_arguments(tmp_path, source)
+    arguments["dependency_locks"] = {
+        "instructions.sh:foo": {"repository": "https://example.invalid/new/repository.git", "revision": revision},
+    }
+    with pytest.raises(ParityError, match="dependency lock identity mismatch"):
         _source_inventory(**arguments)
 
 
