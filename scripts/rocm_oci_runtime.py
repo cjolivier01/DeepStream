@@ -1353,6 +1353,10 @@ def _verify_userns_confinement(host: Mapping[str, Any], evidence: Mapping[str, A
 
 def _verify_inspected_confinement(inspection: dict[str, Any], namespace_evidence: Mapping[str, Any] | None = None, daemon_remapping: bool = False) -> None:
     host = inspection.get("HostConfig") or {}
+    if host.get("DeviceRequests"):
+        raise ValueError("inspected container has CDI/device requests, which are not permitted")
+    if host.get("Tmpfs"):
+        raise ValueError("inspected container has tmpfs mounts, which are not permitted")
     if host.get("NetworkMode") != "none" or host.get("ReadonlyRootfs") is not True:
         raise ValueError("inspected container does not have network=none and a read-only rootfs")
     for field in ("PidMode", "IpcMode", "UTSMode", "UsernsMode", "CgroupnsMode"):

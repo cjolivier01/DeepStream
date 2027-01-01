@@ -416,16 +416,17 @@ process-scoped metadata; every operation separately retains its real worker
 `thread_id`. AMD copies require a GPU direction and an observed thread-local
 `hipSetDevice`-to-agent correlation, including attach-style profiling; missing
 association cannot default to GPU 0. Named and numeric device-to-device forms
-are accepted only with both source and destination ordinals, and both must
-select the same manifested agent; host-to-host-only activity, missing endpoints,
-and cross-device copies fail. Every accepted HIP API record must carry a
+validate source and destination agents through their correlated completion;
+explicit ordinal pairs, when present, must be complete and select the same
+manifested agent. Host-to-host-only activity, missing endpoints, and cross-device
+copies fail. Every accepted HIP API record must carry a
 successful return status. Async copies and memsets additionally require exactly
 one matching correlation completion on the selected agent. `memory_copy` requires
 both endpoint IDs: H2D/D2H bind the selected GPU endpoint and require a manifested
 host agent at the other, D2D requires both endpoints to select that GPU, and
 memset requires its destination on that GPU. `Device` is memset-only; memcpy and
-async memcpy require an explicit memcpy direction, including D2D ordinal and
-completion endpoint validation. `kernel_dispatch` covers
+async memcpy require an explicit memcpy direction, including D2D completion
+endpoint validation and validation of any explicitly supplied ordinals. `kernel_dispatch` covers
 kernel-backed operations. Both forms bind the HIP call's
 worker thread and require completed device-side timestamps no earlier than the
 call. Present completion statuses accept only supported integer/string success
@@ -2424,7 +2425,10 @@ non-link directory paths and fully scanned directory coverage for its working
 tree, executable/argument paths, target chains, and recursive tool/runtime search locations. Relative search
 entries anchor at the execution cwd, and symlinked directory targets are scanned
 with device/inode cycle protection without traversing virtual filesystems or
-unrelated root/home trees. Pathname metadata operations follow or preserve the
+unrelated root/home trees. Enumeration failures in directories the traced UID
+can modify fail snapshot creation with the path and OS error; missing paths,
+non-directory targets, and stable unmodifiable or excluded subtrees do not.
+Pathname metadata operations follow or preserve the
 final symlink according to their syscall flags; a trailing slash or `/.` forces
 directory-link traversal even with `O_NOFOLLOW`. `linkat(AT_SYMLINK_FOLLOW)`
 charges the source target, and `openat2` honors `RESOLVE_IN_ROOT` and
@@ -2456,8 +2460,10 @@ close-on-exec behavior, while descriptor xattr and other mutations resolve
 through the same table. Successful closes related to an unfinished open are
 applied when that open resumes, even for previously unknown descriptors, so a
 closed result cannot be revived for `fchdir` or descriptor mutations and later
-reuse still works. Unfinished descriptor mutations and exec activity with
-ambiguous resume ordering fail closed. Descriptor tables are copied across
+reuse still works. Descriptor generations prevent a resumed old close from
+removing a descriptor already reused by another thread; duplicate open and
+replacement ambiguities still fail closed. Unfinished descriptor mutations and
+exec activity with ambiguous resume ordering fail closed. Descriptor tables are copied across
 process creation and
 shared for `CLONE_FILES`; successful exec unshares that table before close-on-exec
 handling. `dup`/`dup2`/`dup3`, descriptor duplication `fcntl`, `close`, and
@@ -2601,8 +2607,19 @@ inspection. Validation binds that identity and output, and also matches an
 explicit `--builder` argument when supplied. Build records preserve `--target`;
 provenance resolves that selected stage and its ancestor chain rather than always
 following the Dockerfile's final stage, and validation recomputes and compares
-the recorded chain. Build arguments are preserved and matched to the invocation,
-and every `FROM` expansion resolves to a recorded base selection or fails. ARG
+the recorded chain. Build arguments are preserved and matched to the invocation.
+Build commands are also compared as complete ordered argv sequences. The buildx
+sequence is `docker buildx build --network=none --pull=false --output
+type=oci,dest=<archive> --tag <image> --file <definition> --provenance=false
+--progress=plain [--builder <name>] [sorted --build-arg <name=value>...]
+[--target <stage>] [--platform <platform>] <context>`. The classic sequence is
+`docker build --network=none --pull=false --file <definition> --tag <image>
+--iidfile <path> [sorted --build-arg <name=value>...] [--platform <platform>]
+<context>`. At most one nonempty platform value is accepted and the produced
+image remains subject to the linux/amd64 OCI checks. Every additional, missing,
+or misordered argument fails, including `--secret`, `--ssh`, `--cache-from`,
+`--cache-to`, `--build-context`, and every other unauthenticated input channel.
+Every `FROM` expansion resolves to a recorded base selection or fails. ARG
 processing is sequential and distinguishes global, stage-local, and command-line
 values, so a later stage-local default cannot retroactively change an earlier
 base. Source inventory retains the unexpanded
@@ -2667,7 +2684,13 @@ Digest-check OCI run and daemon inspection records and derive actual network,
 mount, capability, privilege, and backend-appropriate AMD/NVIDIA device state
 from them. AMD inspection permits exactly `/dev/kfd` and `/dev/dri`; NVIDIA
 permits `/dev/nvidiactl`, `/dev/nvidia-uvm`, and numbered `/dev/nvidia<N>` nodes,
-with no cross-backend or unrelated additions. PID/IPC/UTS/user/cgroup modes must be private rather than host or
+with no cross-backend or unrelated additions. `HostConfig.DeviceRequests` must
+be absent, null, or empty, so CDI cannot inject devices outside the explicit
+path-device census. The pre-image launch `--device <source>:<target>` sequence
+must exactly match the requested path devices and inspected `Devices`.
+`HostConfig.Tmpfs` must also be absent, null, or empty: the bounded confinement
+policy rejects every initial-empty tmpfs shadow rather than admitting an
+unmodeled writable filesystem into native closure. PID/IPC/UTS/user/cgroup modes must be private rather than host or
 joined namespaces. Empty/default `UsernsMode` additionally requires a
 container `/proc/<pid>/ns/user` identity distinct from the host, authenticated
 Docker daemon user-namespace remapping, or a numeric nonzero-UID workload with
@@ -2714,7 +2737,12 @@ merges cannot rewrite a call site's revision, and ambiguous values require the
 separately typed resolver map. Single-file downloads require matching file
 evidence; snapshot downloads and remote `from_pretrained` calls require
 recursive cache-tree manifests with per-member content and legal identities.
-The tree API URL strips model/dataset/Space web prefixes correctly.
+Imported and assignment aliases preserve the typed Hugging Face callable,
+including bound `from_pretrained` aliases, so file downloads cannot acquire
+snapshot evidence or vice versa. Conditional repository and filename
+alternatives emit every statically known URL with independent release and
+immutable-revision requirements. The tree API URL strips model/dataset/Space
+web prefixes correctly.
 
 Generic HTTP discovery handles `url=`/`uri=` keywords, request-method
 positional URLs, common session/client forms, and imported requests/httpx/

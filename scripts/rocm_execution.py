@@ -257,6 +257,7 @@ def _activity_symlink_snapshot(cwd: Path, additional_paths: Iterable[Path] = (),
     allowed_home_roots = {cwd.resolve(strict=False)}
 
     def scan(directory: Path) -> None:
+        details = None
         try:
             directory = directory.resolve(strict=True)
             details = directory.stat()
@@ -265,29 +266,38 @@ def _activity_symlink_snapshot(cwd: Path, additional_paths: Iterable[Path] = (),
                 return
             scanned_directories.add(identity)
             entries = os.scandir(directory)
-        except (OSError, RuntimeError):
+        except PermissionError as error:
+            if (details is not None and details.st_uid == os.getuid()) or os.access(directory.parent, os.W_OK):
+                raise ValueError(f"cannot enumerate activity snapshot directory {directory}: {error}") from error
             return
-        with entries:
-            for entry in entries:
-                path = Path(entry.path)
-                if entry.is_symlink():
-                    target = capture(path)
-                    if target is not None:
-                        replacement = Path(target)
-                        if not replacement.is_absolute():
-                            replacement = path.parent / replacement
-                        try:
-                            resolved = replacement.resolve(strict=False)
-                        except (OSError, RuntimeError):
-                            continue
-                        if resolved == Path("/") or any(resolved.is_relative_to(root) for root in ("/proc", "/sys", "/dev")):
-                            continue
-                        if resolved.is_relative_to("/home") and not any(resolved.is_relative_to(root) for root in allowed_home_roots):
-                            continue
-                        scan(resolved)
-                elif entry.is_dir(follow_symlinks=False):
-                    non_symlinks.add(str(path))
-                    scan(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        except (OSError, RuntimeError) as error:
+            raise ValueError(f"cannot enumerate activity snapshot directory {directory}: {error}") from error
+        try:
+            with entries:
+                for entry in entries:
+                    path = Path(entry.path)
+                    if entry.is_symlink():
+                        target = capture(path)
+                        if target is not None:
+                            replacement = Path(target)
+                            if not replacement.is_absolute():
+                                replacement = path.parent / replacement
+                            try:
+                                resolved = replacement.resolve(strict=False)
+                            except (OSError, RuntimeError):
+                                continue
+                            if resolved == Path("/") or any(resolved.is_relative_to(root) for root in ("/proc", "/sys", "/dev")):
+                                continue
+                            if resolved.is_relative_to("/home") and not any(resolved.is_relative_to(root) for root in allowed_home_roots):
+                                continue
+                            scan(resolved)
+                    elif entry.is_dir(follow_symlinks=False):
+                        non_symlinks.add(str(path))
+                        scan(path)
+        except OSError as error:
+            raise ValueError(f"cannot enumerate activity snapshot directory {directory}: {error}") from error
         sealed_directories.add(str(directory))
 
     capture_chain(cwd)
@@ -612,6 +622,8 @@ def read_activity_trace(
     descriptor_tables: dict[str, dict[int, dict[str, Any]]] = {}
     inherited_descriptors = {int(fd): dict(entry) for fd, entry in (initial_descriptors or {}).items()}
     pending: dict[tuple[str, str], str] = {}
+    pending_close_generations = {}
+    descriptor_generations = {}
     closed_pending_opens = {}
     reads: dict[str, int] = {}
     metadata_inputs: dict[str, int] = {}
@@ -928,6 +940,13 @@ def read_activity_trace(
         table = descriptor_tables[pid]
         return table is descriptor_tables.get(parent) or table is unshared_tables.get(parent)
 
+    def descriptor_generation(table, number: int) -> int:
+        return descriptor_generations.get(id(table), {}).get(number, 0)
+
+    def advance_descriptor_generation(table, number: int) -> None:
+        generations = descriptor_generations.setdefault(id(table), {})
+        generations[number] = generations.get(number, 0) + 1
+
     for line in Path(path).read_text().splitlines():
         pid_prefix = re.match(r"^\[pid\s+(\d+)\]\s+(.+)$", line)
         if pid_prefix is not None:
@@ -981,6 +1000,12 @@ def read_activity_trace(
             note_pid(pid)
             if syscall in pending_syscalls:
                 pending[(pid, syscall)] = arguments
+                if syscall == "close":
+                    descriptor_match = re.match(r"\s*(\d+)", arguments)
+                    if descriptor_match is not None:
+                        number = int(descriptor_match.group(1))
+                        table = descriptor_tables[pid]
+                        pending_close_generations[(pid, syscall)] = (table, number, descriptor_generation(table, number))
                 if syscall in process_syscalls:
                     pending_inheritance[pid] = (
                         working_directories[pid] if "CLONE_FS" in arguments else {"cwd": working_directories[pid]["cwd"]},
@@ -1009,6 +1034,7 @@ def read_activity_trace(
             pid, syscall, arguments, result = complete.groups()
             note_pid(pid)
         closed_during_open = closed_pending_opens.pop((pid, syscall), set()) if syscall in descriptor_opens else set()
+        close_generation = pending_close_generations.pop((pid, syscall), None) if syscall == "close" else None
         if result.startswith("-") or not result[:1].isdigit():
             if syscall in {"execve", "execveat", "close_range"} and pid in unshared_tables:
                 descriptor_tables[pid] = unshared_tables.pop(pid)
@@ -1152,6 +1178,7 @@ def read_activity_trace(
             if entry is None:
                 raise ValueError(f"unresolved descriptor duplication for PID {pid}: {arguments}")
             result_number = returned_descriptor(result)
+            advance_descriptor_generation(descriptor_tables[pid], result_number)
             descriptor_tables[pid][result_number] = {
                 "path": entry["path"],
                 "cloexec": syscall == "dup3" and len(fields) > 2 and "O_CLOEXEC" in fields[2],
@@ -1171,7 +1198,9 @@ def read_activity_trace(
             if entry is None:
                 raise ValueError(f"unresolved descriptor fcntl for PID {pid}: {arguments}")
             if command in {"F_DUPFD", "F_DUPFD_CLOEXEC"}:
-                descriptor_tables[pid][returned_descriptor(result)] = {
+                result_number = returned_descriptor(result)
+                advance_descriptor_generation(descriptor_tables[pid], result_number)
+                descriptor_tables[pid][result_number] = {
                     "path": entry["path"], "cloexec": command == "F_DUPFD_CLOEXEC", "directory": entry.get("directory", False),
                 }
             elif command == "F_SETFD":
@@ -1199,11 +1228,16 @@ def read_activity_trace(
             if descriptor_match is None:
                 raise ValueError(f"unresolved descriptor close for PID {pid}: {arguments}")
             number = int(descriptor_match.group(1))
-            if number not in descriptor_tables[pid]:
+            table = descriptor_tables[pid]
+            if close_generation is not None:
+                table, number, generation = close_generation
+                if generation != descriptor_generation(table, number):
+                    continue
+            if number not in table:
                 for key in pending:
                     if key[1] in descriptor_opens and related_descriptor_state(pid, key):
                         closed_pending_opens.setdefault(key, set()).add(number)
-            descriptor_tables[pid].pop(number, None)
+            table.pop(number, None)
             continue
         if syscall not in {"open", "openat", "openat2", "creat"} or not strings:
             continue
@@ -1220,13 +1254,18 @@ def read_activity_trace(
         )
         directory_descriptor = "O_DIRECTORY" in flags or filename in directories
         result_number = returned_descriptor(result)
-        if result_number in descriptor_tables[pid] and (
+        reused_close = any(
+            number == result_number and generation == descriptor_generation(descriptor_tables[pid], result_number) and related_descriptor_state(pid, key)
+            for key, (_, number, generation) in pending_close_generations.items()
+        )
+        if result_number in descriptor_tables[pid] and not reused_close and (
             resumed is not None or any(related_descriptor_state(pid, key) for key in pending)
         ):
             raise ValueError("interleaved unfinished descriptor mutation has ambiguous descriptor state")
         if result_number in closed_during_open:
             descriptor_tables[pid].pop(result_number, None)
         else:
+            advance_descriptor_generation(descriptor_tables[pid], result_number)
             descriptor_tables[pid][result_number] = {
                 "path": filename, "cloexec": "O_CLOEXEC" in flags, "directory": directory_descriptor,
             }
