@@ -531,7 +531,33 @@ def docker_logical_instructions(text: str) -> list[tuple[int, str, str]]:
     return instructions
 
 
+def _docker_literal_dollars(text: str) -> str:
+    result = []
+    quote = None
+    escaped = False
+    for character in text:
+        if escaped:
+            result.append("\0" if character == "$" else character)
+            escaped = False
+            continue
+        if character == "\\" and quote != "'":
+            result.append(character)
+            escaped = True
+            continue
+        if character == "'" and quote != '"':
+            quote = None if quote == "'" else "'"
+            result.append(character)
+            continue
+        if character == '"' and quote != "'":
+            quote = None if quote == '"' else '"'
+            result.append(character)
+            continue
+        result.append("\0" if character == "$" and quote == "'" else character)
+    return "".join(result)
+
+
 def _docker_argument(declaration: str, current: dict[str, str | None], inherited: dict[str, str | None], build_args: Mapping[str, str]) -> tuple[str, str | None]:
+    declaration = _docker_literal_dollars(declaration)
     try:
         tokens = shlex.split(declaration, comments=True, posix=True)
     except ValueError as error:
@@ -551,7 +577,7 @@ def _docker_argument(declaration: str, current: dict[str, str | None], inherited
         value = inherited.get(name)
     if value is not None and separator and name not in build_args:
         value = _docker_expand(value, current, False, "ARG", unset_value="")
-    return name, value
+    return name, value.replace("\0", "$") if value is not None else value
 
 
 def _docker_expand(value: str, arguments: Mapping[str, str | None], require_resolved: bool, label: str, depth: int = 0, unset_value: str | None = None) -> str:
@@ -676,20 +702,34 @@ def docker_stages(text: str, build_args: Mapping[str, str] | None = None, requir
     return stages
 
 
+def docker_syntax_references(text: str) -> list[str]:
+    references = []
+    for line in text.lstrip("\ufeff").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            break
+        match = re.fullmatch(r"(?i)(?:#|//)\s*syntax\s*=\s*(.+)", stripped)
+        if match is not None:
+            try:
+                tokens = shlex.split(match.group(1), comments=True, posix=True)
+            except ValueError as error:
+                raise ValueError("invalid # syntax frontend reference") from error
+            if len(tokens) != 1:
+                raise ValueError("invalid # syntax frontend reference")
+            references.append(tokens[0])
+            continue
+        if re.fullmatch(r"(?i)#\s*(?:escape|check)\s*=\s*.+", stripped):
+            continue
+        break
+    return references
+
+
 def docker_external_image_references(text: str, build_args: Mapping[str, str] | None = None) -> list[str]:
     build_args = build_args or {}
     stages = docker_stages(text, build_args, require_resolved=True)
     stages_by_offset = {stage["offset"]: stage for stage in stages}
     references = [stage["image"] for stage in stages if stage["base"] is None and stage["image"] != "scratch"]
-    syntax_references = []
-    for match in re.finditer(r"(?im)^\s*#\s*syntax\s*=\s*(\S+)\s*$", text):
-        try:
-            tokens = shlex.split(match.group(1), posix=True)
-        except ValueError as error:
-            raise ValueError("invalid # syntax frontend reference") from error
-        if len(tokens) != 1:
-            raise ValueError("invalid # syntax frontend reference")
-        syntax_references.append(tokens[0])
+    syntax_references = [build_args["BUILDKIT_SYNTAX"]] if "BUILDKIT_SYNTAX" in build_args else docker_syntax_references(text)
     references = [*syntax_references, *references]
     global_arguments: dict[str, str | None] = {}
     arguments: dict[str, str | None] = {}

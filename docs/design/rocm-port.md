@@ -2417,8 +2417,9 @@ intermediate symlink before applying `..`, and same-inode symlink hard-link
 renames preserve both names. Process creation carries cwd
 ancestry across `fork`/`vfork`/`clone`/`clone3`; `CLONE_FS` shares subsequent
 cwd changes, other children receive a copy, and unknown relative ancestry fails
-closed. Delayed process completion preserves child cwd and descriptor state
-established before a parent `vfork` resume. Descriptor-only syscalls are traced
+closed. Pending process creation captures inheritance at clone time; early child
+activity uses that context, and completion reconciles shared cwd/descriptors
+without relinking exec/unshare-separated state. Descriptor-only syscalls are traced
 explicitly, and inherited standard I/O descriptors have recorded evidence paths.
 `fchdir` updates the shared
 `CLONE_FS` cwd and establishes directory state; generic `unshare`, including
@@ -2531,8 +2532,9 @@ annotations fail. Every non-scratch external stage base requires a sealed local
 OCI layout and a pre-build `docker image inspect` proving that the daemon's
 local config ID and ordered diff IDs equal that layout. `--pull=false` alone is
 not local-base or registry-confinement proof. The same proof covers external
-images named by `COPY --from`, `RUN --mount from=`, and BuildKit `# syntax`
-frontend directives. Dockerfile instructions
+images named by `COPY --from`, `RUN --mount from=`, and active BuildKit `# syntax`
+or `// syntax` directives in the initial directive region, including BOM and
+trailing-comment forms and `BUILDKIT_SYNTAX` overrides. Dockerfile instructions
 are parsed case-insensitively as logical lines with token-preserving
 continuations and quote/arithmetic/parameter/command-substitution-aware heredoc
 boundaries. Only nested `${` starts increase parameter-brace depth. Delimiters
@@ -2541,10 +2543,10 @@ start no expansion, and shell double-quote backslash rules that preserve ordinar
 escaped characters. Docker `$$` image-reference expansion resolves to the
 selected image. Stage aliases and targets are case-insensitive. ARG defaults are
 expanded recursively against arguments in scope at declaration, with unset
-variables empty and CLI overrides preserved literally through dependent
-substitutions, including when the declaration has a default. External-image
-operands expand at their instruction position using only stage-visible
-arguments. Expansion follows
+variables empty, single-quoted/backslash-escaped dollars preserved literally,
+and CLI overrides preserved literally through dependent substitutions,
+including when the declaration has a default. External-image operands expand at
+their instruction position using only stage-visible arguments. Expansion follows
 quoted and empty ARG defaults, the `-`, `:-`, `+`, and `:+` operators,
 balanced nested defaults with suffixes, stage-local declarations,
 and inherited stage arguments. Every effective buildx builder, including the implicit
@@ -2689,9 +2691,10 @@ or `client_config` data; real `httpx._api` functions remain in scope, and
 `http_client_factory`/`http_session_factory` forms are recognized. Conditional
 receivers containing constructors retain compatible instances. Mixed
 bound/unbound `request`/`get`/`stream` calls use receiver compatibility rather
-than arity, preserving optional arguments and method-first URLs while resolving
-method constants and unions including `TRACE` and `CONNECT` without treating an
-HTTP verb as a download URL.
+than arity, preserving optional arguments. Method-first handling applies to
+`request` and actual HTTPX `stream` APIs, while URL-first wrappers retain their
+first URL argument. Method constants and unions including `TRACE` and `CONNECT`
+resolve without treating an HTTP verb as a download URL.
 Docker info proof must finish no later than the launch it authenticates.
 Comprehension targets stay comprehension-local, loop-else bodies retain lexical
 parents, and methods and class-body lambdas skip every class namespace.

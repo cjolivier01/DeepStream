@@ -545,11 +545,20 @@ def read_activity_trace(
         raise ValueError("initial activity symlink paths must be absolute")
     untracked = object()
     ordinal = 0
+    pending_inheritance = {}
+    exec_unshared = set()
+    cwd_unshared = set()
 
     def note_pid(pid: str) -> None:
         if not working_directories:
             working_directories[pid] = {"cwd": initial_cwd}
             descriptor_tables[pid] = {fd: dict(entry) for fd, entry in inherited_descriptors.items()}
+        if pid not in working_directories and pending_inheritance:
+            if len(pending_inheritance) > 1:
+                raise ValueError("ambiguous process inheritance in activity trace")
+            parent_context, parent_descriptors, arguments = next(reversed(pending_inheritance.values()))
+            working_directories[pid] = parent_context if "CLONE_FS" in arguments else {"cwd": parent_context["cwd"]}
+            descriptor_tables[pid] = parent_descriptors if "CLONE_FILES" in arguments else dict(parent_descriptors)
         descriptor_tables.setdefault(pid, {})
 
     def current_symlink_target(path: Path | str) -> str | None:
@@ -833,6 +842,8 @@ def read_activity_trace(
             note_pid(pid)
             if syscall in pending_syscalls:
                 pending[(pid, syscall)] = arguments
+                if syscall in process_syscalls:
+                    pending_inheritance[pid] = (working_directories[pid], descriptor_tables[pid], arguments)
             continue
         resumed = re.match(r"^(\d+)\s+<\.\.\.\s+([A-Za-z0-9_]+)\s+resumed>\).*\s+=\s+(.+)$", line)
         if resumed is not None:
@@ -856,8 +867,10 @@ def read_activity_trace(
             if "CLONE_FS" in arguments or "CLONE_NEWNS" in arguments or "CLONE_NEWUSER" in arguments:
                 if pid not in working_directories:
                     raise ValueError(f"cannot establish cwd ancestry for unshare PID {pid}")
+                cwd_unshared.add(pid)
                 working_directories[pid] = {"cwd": working_directories[pid]["cwd"]}
             if "CLONE_FILES" in arguments:
+                exec_unshared.add(pid)
                 descriptor_tables[pid] = dict(descriptor_tables[pid])
             continue
         if syscall in process_syscalls:
@@ -866,18 +879,23 @@ def read_activity_trace(
             child = result.split()[0]
             if not child.isdigit() or int(child) <= 0:
                 raise ValueError(f"invalid child PID in activity trace: {line}")
+            pending_inheritance.pop(pid, None)
             if child in working_directories:
-                continue
-            parent_context = working_directories[pid]
-            working_directories[child] = parent_context if "CLONE_FS" in arguments else {"cwd": parent_context["cwd"]}
-            if "CLONE_FILES" in arguments:
+                if "CLONE_FS" in arguments and child not in cwd_unshared:
+                    working_directories[pid] = working_directories[child]
+            else:
+                parent_context = working_directories[pid]
+                working_directories[child] = parent_context if "CLONE_FS" in arguments else {"cwd": parent_context["cwd"]}
+            if "CLONE_FILES" in arguments and child not in exec_unshared:
                 descriptor_tables[child] = descriptor_tables.get(child, descriptor_tables[pid])
+                descriptor_tables[pid] = descriptor_tables[child]
             else:
                 descriptor_tables.setdefault(child, dict(descriptor_tables[pid]))
             continue
         if syscall in {"execve", "execveat"} and strings:
             dirfd = _trace_arguments(arguments)[0].strip() if syscall == "execveat" else "AT_FDCWD"
             executable = resolve(pid, _trace_string(strings[0]), dirfd)
+            exec_unshared.add(pid)
             descriptor_tables[pid] = dict(descriptor_tables[pid])
             for number, entry in list(descriptor_tables[pid].items()):
                 if entry["cloexec"]:

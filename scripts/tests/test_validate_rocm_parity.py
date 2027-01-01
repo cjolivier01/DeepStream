@@ -5426,6 +5426,36 @@ def test_delayed_vfork_preserves_child_state(tmp_path):
     assert result["outputs"] == [str(outside / "escaped")]
 
 
+@pytest.mark.parametrize("kind", ["cwd", "descriptors"])
+def test_delayed_clone_reconciles_shared_state(tmp_path, kind):
+    method = tmp_path / "method"
+    outside = tmp_path / "outside"
+    method.mkdir()
+    outside.mkdir()
+    trace = tmp_path / f"delayed-clone-{kind}.strace"
+    if kind == "cwd":
+        trace.write_text(
+            f'100 openat(AT_FDCWD, "{outside}", O_RDONLY|O_DIRECTORY) = 4\n'
+            '100 clone(child_stack=NULL, flags=CLONE_FS|CLONE_VFORK|SIGCHLD <unfinished ...>\n'
+            '101 fchdir(4) = 0\n'
+            '100 <... clone resumed>) = 101\n'
+            '100 openat(AT_FDCWD, "escaped", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 6\n'
+        )
+    else:
+        trace.write_text(
+            f'100 openat(AT_FDCWD, "{outside}", O_RDONLY|O_DIRECTORY) = 4\n'
+            '100 clone(child_stack=NULL, flags=CLONE_FILES|SIGCHLD <unfinished ...>\n'
+            f'101 openat(AT_FDCWD, "{method}", O_RDONLY|O_DIRECTORY) = 5\n'
+            '101 fchdir(5) = 0\n'
+            '100 <... clone resumed>) = 101\n'
+            '100 dup2(4, 5) = 5\n'
+            '101 fchdir(5) = 0\n'
+            '101 openat(AT_FDCWD, "escaped", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 6\n'
+        )
+    result = read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
+    assert result["outputs"] == [str(outside / "escaped")]
+
+
 def test_unfinished_descriptor_xattr_fails_closed(tmp_path):
     method = tmp_path / "method"
     outside = tmp_path / "outside"
@@ -11070,6 +11100,16 @@ def test_external_image_arguments_follow_stage_scope_and_heredocs():
 
 def test_docker_syntax_preserves_token_and_stage_identity():
     assert docker_external_image_references("# syntax=debian:12\nFROM scratch\n") == ["debian:12"]
+    assert docker_external_image_references("\ufeff# syntax=debian:12 # comment\nFROM scratch\n") == ["debian:12"]
+    assert docker_external_image_references("// syntax=debian:12\nFROM scratch\n") == ["debian:12"]
+    assert docker_external_image_references("FROM scratch\nRUN <<EOF\n# syntax=evil.invalid/frontend:1\nEOF\n") == []
+    assert docker_external_image_references("# ordinary comment\n# syntax=evil.invalid/frontend:1\nFROM scratch\n") == []
+    assert docker_external_image_references("FROM scratch\n", {"BUILDKIT_SYNTAX": "debian:12"}) == ["debian:12"]
+    assert docker_external_image_references("# syntax=alpine:3.20\nFROM scratch\n", {"BUILDKIT_SYNTAX": "debian:12"}) == ["debian:12"]
+    quoted_arg = "ARG B=\nARG A='$B'\nARG C=${A:+debian:12}\nFROM ${C:-scratch}\n"
+    assert docker_stages(quoted_arg, require_resolved=True)[0]["image"] == "debian:12"
+    assert docker_external_image_references(quoted_arg) == ["debian:12"]
+    assert docker_stages(quoted_arg.replace("'$B'", "\\$B"), require_resolved=True)[0]["image"] == "debian:12"
     quoted = 'FROM scratch\nRUN echo "<<EOF"\nCOPY --from=busybox /etc/passwd /passwd\nRUN echo done \\\nEOF\n'
     assert docker_external_image_references(quoted) == ["busybox"]
     continued = "FROM scr\\\natch\nCOPY --from=busy\\\nbox /etc/passwd /passwd\n"
@@ -13706,6 +13746,9 @@ def test_http_factories_stream_and_conditional_receivers():
         "    return requests.Session()\n"
         "http_session_factory().get('https://example.invalid/session-factory.bin')\n"
         "httpx._api.stream('GET', 'https://example.invalid/stream.bin')\n"
+        "client = object()\n"
+        "client.stream('https://example.invalid/url-first.bin')\n"
+        "httpx.Client().stream('GET', 'https://example.invalid/actual-stream.bin')\n"
         "s = requests.Session()\n"
         "z_url = 'https://example.invalid/conditional-receiver.bin'\n"
         "f = s.get if flag else requests.Session.get\n"
@@ -13716,9 +13759,11 @@ def test_http_factories_stream_and_conditional_receivers():
         "https://example.invalid/client-factory.bin",
         "https://example.invalid/session-factory.bin",
         "https://example.invalid/stream.bin",
+        "https://example.invalid/url-first.bin",
+        "https://example.invalid/actual-stream.bin",
         "https://example.invalid/conditional-receiver.bin",
     }
-    assert len(downloads) == 4
+    assert len(downloads) == 6
 
 
 def test_http_aliases_reanalyze_module_and_converge_competing_writers():

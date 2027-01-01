@@ -5129,6 +5129,12 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return http_receiver_fallback(node.func)
         return False
 
+    def httpx_stream_marker(marker) -> bool:
+        return marker[1] in {"httpx", "httpx._api", "httpx.Client", "httpx.AsyncClient"} or marker[1].startswith("httpx._api.")
+
+    def httpx_stream_receiver(value: str) -> bool:
+        return value in {"httpx", "httpx._api", "httpx.Client", "httpx.AsyncClient"} or value.startswith("httpx._api.")
+
     def http_call(node: python_ast.Call, constants: ScopeState) -> set[tuple[str, int]]:
         name = python_ast.unparse(node.func)
         syntactic_api = name.rsplit(".", 1)[-1]
@@ -5138,6 +5144,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             api = marker[2].rsplit(".", 1)[-1] if marker[2] else syntactic_api
             offset = 1 if marker[0] == "http-unbound-method" else 0
             if api in methods:
+                if api == "stream" and not httpx_stream_marker(marker):
+                    api = url_first_stream_api
                 interpretations.add((api, offset))
         if syntactic_api not in methods:
             return interpretations
@@ -5145,11 +5153,18 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             interpretations.add((syntactic_api, 0))
         if isinstance(node.func, python_ast.Attribute) and not interpretations and http_receiver_fallback(node.func.value):
             receiver = python_ast.unparse(node.func.value)
-            interpretations.add((syntactic_api, 1 if receiver in supported_constructors else 0))
+            offset = 1 if receiver in supported_constructors else 0
+            if syntactic_api == "stream" and not httpx_stream_receiver(receiver):
+                interpretations.add((url_first_stream_api, offset))
+                if len(node.args) > offset + 1:
+                    interpretations.add((syntactic_api, offset))
+            else:
+                interpretations.add((syntactic_api, offset))
         return interpretations
 
     http_methods = {"get", "post", "put", "patch", "delete", "head", "options", "request", "download", "stream", "urlretrieve", "urlopen"}
     method_first_apis = {"request", "stream"}
+    url_first_stream_api = "stream-url-first"
     http_namespaces = {"requests", "requests.api", "requests.sessions", "httpx", "httpx._api", "urllib", "urllib.request"}
     supported_constructors = {"requests.Session", "requests.sessions.Session", "httpx.Client", "httpx.AsyncClient", "urllib.request.Session"}
 
