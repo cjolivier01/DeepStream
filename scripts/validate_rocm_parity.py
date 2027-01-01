@@ -5132,20 +5132,47 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
     def httpx_stream_marker(marker) -> bool:
         return marker[1] in {"httpx", "httpx._api", "httpx.Client", "httpx.AsyncClient"} or marker[1].startswith("httpx._api.")
 
-    def httpx_stream_receiver(value: str) -> bool:
-        return value in {"httpx", "httpx._api", "httpx.Client", "httpx.AsyncClient"} or value.startswith("httpx._api.")
+    def proven_httpx_stream_receiver(node: python_ast.AST, constants: ScopeState) -> bool:
+        if isinstance(node, python_ast.Name):
+            values = possible_expression_values(node, constants)
+            return bool(values) and all(isinstance(value, tuple) and len(value) == 3 and httpx_stream_marker(value) for value in values)
+        if isinstance(node, python_ast.IfExp):
+            return proven_httpx_stream_receiver(node.body, constants) and proven_httpx_stream_receiver(node.orelse, constants)
+        if isinstance(node, (python_ast.Call, python_ast.Attribute)):
+            markers = http_attribute(node, constants)
+            return bool(markers) and all(httpx_stream_marker(marker) for marker in markers)
+        return False
+
+    def literal_non_string(node: python_ast.AST) -> bool:
+        try:
+            value = python_ast.literal_eval(node)
+        except (ValueError, TypeError, SyntaxError):
+            return False
+        return not isinstance(value, str)
+
+    def ambiguous_stream_method_first(node: python_ast.Call, receiver_offset: int, constants: ScopeState) -> bool:
+        if len(node.args) <= receiver_offset + 1 or literal_non_string(node.args[receiver_offset + 1]):
+            return False
+        method_values = possible_expression_values(node.args[receiver_offset], constants)
+        return any(not isinstance(method, str) or method.upper() in http_verbs for method in method_values)
 
     def http_call(node: python_ast.Call, constants: ScopeState) -> set[tuple[str, int]]:
         name = python_ast.unparse(node.func)
         syntactic_api = name.rsplit(".", 1)[-1]
         methods = http_methods
         interpretations = set()
+        stream_receiver = node.func.value if isinstance(node.func, python_ast.Attribute) else node.func
+        proven_httpx = syntactic_api == "stream" and proven_httpx_stream_receiver(stream_receiver, constants)
         for marker in http_attribute(node.func, constants):
             api = marker[2].rsplit(".", 1)[-1] if marker[2] else syntactic_api
             offset = 1 if marker[0] == "http-unbound-method" else 0
             if api in methods:
                 if api == "stream" and not httpx_stream_marker(marker):
                     api = url_first_stream_api
+                elif api == "stream" and not proven_httpx:
+                    interpretations.add((url_first_stream_api, offset))
+                    if not ambiguous_stream_method_first(node, offset, constants):
+                        continue
                 interpretations.add((api, offset))
         if syntactic_api not in methods:
             return interpretations
@@ -5154,15 +5181,16 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if isinstance(node.func, python_ast.Attribute) and not interpretations and http_receiver_fallback(node.func.value):
             receiver = python_ast.unparse(node.func.value)
             offset = 1 if receiver in supported_constructors else 0
-            if syntactic_api == "stream" and not httpx_stream_receiver(receiver):
+            if syntactic_api == "stream" and not proven_httpx:
                 interpretations.add((url_first_stream_api, offset))
-                if len(node.args) > offset + 1:
+                if ambiguous_stream_method_first(node, offset, constants):
                     interpretations.add((syntactic_api, offset))
             else:
                 interpretations.add((syntactic_api, offset))
         return interpretations
 
     http_methods = {"get", "post", "put", "patch", "delete", "head", "options", "request", "download", "stream", "urlretrieve", "urlopen"}
+    http_verbs = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"}
     method_first_apis = {"request", "stream"}
     url_first_stream_api = "stream-url-first"
     http_namespaces = {"requests", "requests.api", "requests.sessions", "httpx", "httpx._api", "urllib", "urllib.request"}
@@ -5289,7 +5317,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if name.endswith("CDLL") and node.args:
             load_results[node] = ((node.lineno, node.col_offset), python_ast.unparse(node.args[0]))
         http_apis = http_call(node, constants)
-        methods = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"}
+        methods = http_verbs
         positional_methods = set()
         for http_api, receiver_offset in http_apis:
             if http_api not in method_first_apis or len(node.args) <= receiver_offset + 1:
@@ -5308,6 +5336,10 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             elif compatibility is False:
                 incompatible_receivers.add(receiver_offset)
         for http_api, receiver_offset in sorted(http_apis):
+            if http_api == url_first_stream_api and any(api == "stream" for api, _ in http_apis):
+                values = possible_expression_values(node.args[receiver_offset], constants)
+                if not any(isinstance(value, str) for value in values):
+                    continue
             if clear_receivers and receiver_offset not in clear_receivers:
                 continue
             if receiver_offset in incompatible_receivers:

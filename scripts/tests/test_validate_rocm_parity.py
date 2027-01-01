@@ -5407,6 +5407,60 @@ def test_implicit_unshare_separates_cwd(tmp_path, flags):
     assert result["outputs"] == [str(outside / "escaped")]
 
 
+def test_nonsharing_delayed_clone_uses_clone_time_snapshot(tmp_path):
+    method = tmp_path / "method"
+    outside = tmp_path / "outside"
+    method.mkdir()
+    outside.mkdir()
+    trace = tmp_path / "nonsharing-clone.strace"
+    trace.write_text(
+        f'100 openat(AT_FDCWD, "{outside}", O_RDONLY|O_DIRECTORY) = 4\n'
+        f'100 openat(AT_FDCWD, "{method}", O_RDONLY|O_DIRECTORY) = 5\n'
+        '100 clone(child_stack=NULL, flags=CLONE_FILES|SIGCHLD) = 101\n'
+        '100 clone(child_stack=NULL, flags=SIGCHLD <unfinished ...>\n'
+        '101 dup2(5, 4) = 4\n'
+        '102 openat(4, "escaped", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 6\n'
+        '100 <... clone resumed>) = 102\n'
+    )
+    result = read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
+    assert result["outputs"] == [str(outside / "escaped")]
+
+
+@pytest.mark.parametrize("kind", ["exec", "close_range"])
+def test_delayed_clone_unshare_is_not_relinked(tmp_path, kind):
+    method = tmp_path / "method"
+    outside = tmp_path / "outside"
+    method.mkdir()
+    outside.mkdir()
+    trace = tmp_path / f"delayed-unshare-{kind}.strace"
+    if kind == "exec":
+        trace.write_text(
+            f'100 openat(AT_FDCWD, "{outside}", O_RDONLY|O_DIRECTORY) = 6\n'
+            f'100 openat(AT_FDCWD, "{method}", O_RDONLY|O_DIRECTORY) = 7\n'
+            '100 clone(child_stack=NULL, flags=CLONE_FILES|CLONE_VFORK|SIGCHLD <unfinished ...>\n'
+            '101 dup2(6, 20) = 20\n'
+            '101 execve("/worker", ["worker"], NULL <unfinished ...>\n'
+            '100 <... clone resumed>) = 101\n'
+            '100 dup2(7, 20) = 20\n'
+            '101 <... execve resumed>) = 0\n'
+            '101 fchdir(20) = 0\n'
+            '101 openat(AT_FDCWD, "escaped", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 6\n'
+        )
+    else:
+        trace.write_text(
+            f'100 openat(AT_FDCWD, "{method}", O_RDONLY|O_DIRECTORY) = 4\n'
+            '100 clone(child_stack=NULL, flags=CLONE_FILES|SIGCHLD <unfinished ...>\n'
+            '101 close_range(5, 5, CLOSE_RANGE_UNSHARE) = 0\n'
+            f'101 openat(AT_FDCWD, "{outside}", O_RDONLY|O_DIRECTORY) = 5\n'
+            '100 <... clone resumed>) = 101\n'
+            '100 dup2(4, 5) = 5\n'
+            '101 fchdir(5) = 0\n'
+            '101 openat(AT_FDCWD, "escaped", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 6\n'
+        )
+    result = read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
+    assert result["outputs"] == [str(outside / "escaped")]
+
+
 def test_delayed_vfork_preserves_child_state(tmp_path):
     method = tmp_path / "method"
     outside = tmp_path / "outside"
@@ -11102,6 +11156,9 @@ def test_docker_syntax_preserves_token_and_stage_identity():
     assert docker_external_image_references("# syntax=debian:12\nFROM scratch\n") == ["debian:12"]
     assert docker_external_image_references("\ufeff# syntax=debian:12 # comment\nFROM scratch\n") == ["debian:12"]
     assert docker_external_image_references("// syntax=debian:12\nFROM scratch\n") == ["debian:12"]
+    assert docker_external_image_references("#!/usr/bin/env dockerfile\n# syntax=debian:12\nFROM scratch\n") == ["debian:12"]
+    assert docker_external_image_references("// escape=\\\n// syntax=debian:12\nFROM scratch\n") == ["debian:12"]
+    assert docker_external_image_references("# syntax=alpine:3.20\nFROM scratch\n", {"BUILDKIT_SYNTAX": "dockerfile.v0"}) == []
     assert docker_external_image_references("FROM scratch\nRUN <<EOF\n# syntax=evil.invalid/frontend:1\nEOF\n") == []
     assert docker_external_image_references("# ordinary comment\n# syntax=evil.invalid/frontend:1\nFROM scratch\n") == []
     assert docker_external_image_references("FROM scratch\n", {"BUILDKIT_SYNTAX": "debian:12"}) == ["debian:12"]
@@ -13764,6 +13821,33 @@ def test_http_factories_stream_and_conditional_receivers():
         "https://example.invalid/conditional-receiver.bin",
     }
     assert len(downloads) == 6
+
+
+def test_http_ambiguous_stream_receivers():
+    source = (
+        "class Wrapper:\n"
+        "    def stream(self, url):\n"
+        "        return url\n"
+        "httpx = Wrapper()\n"
+        "httpx.stream('https://example.invalid/shadowed.bin')\n"
+        "c = httpx.Client()\n"
+        "def cleanup():\n"
+        "    global c\n"
+        "    c = Wrapper()\n"
+        "cleanup()\n"
+        "c.stream('https://example.invalid/competing.bin')\n"
+        "client = Wrapper()\n"
+        "client.stream(method, 'https://example.invalid/dynamic.bin')\n"
+        "client.stream('https://example.invalid/payload.bin', 30)\n"
+    )
+    _, downloads = _python_dynamic_inventory("ambiguous_stream.py", source)
+    assert {download["url"] for download in downloads} == {
+        "https://example.invalid/shadowed.bin",
+        "https://example.invalid/competing.bin",
+        "https://example.invalid/dynamic.bin",
+        "https://example.invalid/payload.bin",
+    }
+    assert len(downloads) == 4
 
 
 def test_http_aliases_reanalyze_module_and_converge_competing_writers():

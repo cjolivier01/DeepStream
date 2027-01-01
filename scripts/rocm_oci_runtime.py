@@ -708,6 +708,8 @@ def docker_syntax_references(text: str) -> list[str]:
         stripped = line.strip()
         if not stripped:
             break
+        if stripped.startswith("#!"):
+            continue
         match = re.fullmatch(r"(?i)(?:#|//)\s*syntax\s*=\s*(.+)", stripped)
         if match is not None:
             try:
@@ -718,7 +720,7 @@ def docker_syntax_references(text: str) -> list[str]:
                 raise ValueError("invalid # syntax frontend reference")
             references.append(tokens[0])
             continue
-        if re.fullmatch(r"(?i)#\s*(?:escape|check)\s*=\s*.+", stripped):
+        if re.fullmatch(r"(?i)(?:#|//)\s*(?:escape|check)\s*=\s*.+", stripped):
             continue
         break
     return references
@@ -729,7 +731,12 @@ def docker_external_image_references(text: str, build_args: Mapping[str, str] | 
     stages = docker_stages(text, build_args, require_resolved=True)
     stages_by_offset = {stage["offset"]: stage for stage in stages}
     references = [stage["image"] for stage in stages if stage["base"] is None and stage["image"] != "scratch"]
-    syntax_references = [build_args["BUILDKIT_SYNTAX"]] if "BUILDKIT_SYNTAX" in build_args else docker_syntax_references(text)
+    if build_args.get("BUILDKIT_SYNTAX") == "dockerfile.v0":
+        syntax_references = []
+    elif "BUILDKIT_SYNTAX" in build_args:
+        syntax_references = [build_args["BUILDKIT_SYNTAX"]]
+    else:
+        syntax_references = docker_syntax_references(text)
     references = [*syntax_references, *references]
     global_arguments: dict[str, str | None] = {}
     arguments: dict[str, str | None] = {}

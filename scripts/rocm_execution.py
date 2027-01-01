@@ -548,6 +548,7 @@ def read_activity_trace(
     pending_inheritance = {}
     exec_unshared = set()
     cwd_unshared = set()
+    unshared_tables = {}
 
     def note_pid(pid: str) -> None:
         if not working_directories:
@@ -843,7 +844,15 @@ def read_activity_trace(
             if syscall in pending_syscalls:
                 pending[(pid, syscall)] = arguments
                 if syscall in process_syscalls:
-                    pending_inheritance[pid] = (working_directories[pid], descriptor_tables[pid], arguments)
+                    pending_inheritance[pid] = (
+                        working_directories[pid] if "CLONE_FS" in arguments else {"cwd": working_directories[pid]["cwd"]},
+                        descriptor_tables[pid] if "CLONE_FILES" in arguments else {fd: dict(entry) for fd, entry in descriptor_tables[pid].items()},
+                        arguments,
+                    )
+                if syscall in {"execve", "execveat"} or (syscall == "close_range" and "CLOSE_RANGE_UNSHARE" in arguments):
+                    unshared_tables[pid] = descriptor_tables[pid]
+                    exec_unshared.add(pid)
+                    descriptor_tables[pid] = dict(unshared_tables[pid])
             continue
         resumed = re.match(r"^(\d+)\s+<\.\.\.\s+([A-Za-z0-9_]+)\s+resumed>\).*\s+=\s+(.+)$", line)
         if resumed is not None:
@@ -861,6 +870,10 @@ def read_activity_trace(
             pid, syscall, arguments, result = complete.groups()
             note_pid(pid)
         if result.startswith("-") or not result[:1].isdigit():
+            if syscall in {"execve", "execveat", "close_range"}:
+                if pid in unshared_tables:
+                    descriptor_tables[pid] = unshared_tables.pop(pid)
+                exec_unshared.discard(pid)
             continue
         strings = re.findall(r'"((?:\\.|[^"\\])*)"', arguments)
         if syscall == "unshare":
@@ -896,6 +909,7 @@ def read_activity_trace(
             dirfd = _trace_arguments(arguments)[0].strip() if syscall == "execveat" else "AT_FDCWD"
             executable = resolve(pid, _trace_string(strings[0]), dirfd)
             exec_unshared.add(pid)
+            unshared_tables.pop(pid, None)
             descriptor_tables[pid] = dict(descriptor_tables[pid])
             for number, entry in list(descriptor_tables[pid].items()):
                 if entry["cloexec"]:
@@ -1027,6 +1041,8 @@ def read_activity_trace(
                 raise ValueError(f"unresolved close_range for PID {pid}: {arguments}")
             first, last = int(fields[0]), int(fields[1])
             if "CLOSE_RANGE_UNSHARE" in arguments:
+                exec_unshared.add(pid)
+                unshared_tables.pop(pid, None)
                 descriptor_tables[pid] = dict(descriptor_tables[pid])
             table = descriptor_tables[pid]
             for descriptor in list(table):
