@@ -25,7 +25,7 @@ import zipfile
 from email.parser import Parser
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -5114,18 +5114,24 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         )
 
     non_http_instance_attributes = {}
+    possibly_http_instance_attributes = {}
     for definitions in class_definitions.values():
         for definition in definitions:
             attributes = set()
+            http_attributes = set()
             for candidate in python_ast.walk(definition):
-                if isinstance(candidate, python_ast.AnnAssign) and isinstance(candidate.target, python_ast.Attribute) and queue_type_syntax(candidate.annotation):
+                if isinstance(candidate, python_ast.AnnAssign) and isinstance(candidate.target, python_ast.Attribute) and candidate.value is None and queue_type_syntax(candidate.annotation):
                     attributes.add(candidate.target.attr)
                 if not isinstance(candidate, (python_ast.Assign, python_ast.AnnAssign)) or candidate.value is None:
                     continue
                 targets = candidate.targets if isinstance(candidate, python_ast.Assign) else [candidate.target]
+                attribute_names = {target.attr for target in targets if isinstance(target, python_ast.Attribute)}
                 if isinstance(candidate.value, python_ast.Call) and queue_type_syntax(candidate.value.func):
-                    attributes.update(target.attr for target in targets if isinstance(target, python_ast.Attribute))
+                    attributes.update(attribute_names)
+                else:
+                    http_attributes.update(attribute_names)
             non_http_instance_attributes[definition] = attributes
+            possibly_http_instance_attributes[definition] = http_attributes
     load_results = {}
     download_results = {}
     deferred = {}
@@ -5170,17 +5176,31 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         def __repr__(self):
             return f"ReachingValues({sorted(self.values, key=repr)!r})"
 
+    class LiteralValue:
+        def __init__(self, value):
+            self.value = value
+
+        def __eq__(self, other):
+            return isinstance(other, LiteralValue) and self.value == other.value
+
+        def __hash__(self):
+            return hash(self.value)
+
+        def __repr__(self):
+            return f"LiteralValue({self.value!r})"
+
     class MappingValue:
         def __init__(self, entries, open=False, open_keys=()):
             self.entries = tuple(sorted(entries, key=lambda entry: (repr(entry[0]), repr(entry[1]), entry[2])))
+            self.ordered_entries = tuple(entries)
             self.open = open
             self.open_keys = frozenset(open_keys)
 
         def __eq__(self, other):
-            return isinstance(other, MappingValue) and self.entries == other.entries and self.open == other.open and self.open_keys == other.open_keys
+            return isinstance(other, MappingValue) and self.entries == other.entries and self.ordered_entries == other.ordered_entries and self.open == other.open and self.open_keys == other.open_keys
 
         def __hash__(self):
-            return hash((self.entries, self.open, self.open_keys))
+            return hash((self.entries, self.ordered_entries, self.open, self.open_keys))
 
         def __repr__(self):
             return f"MappingValue({self.entries!r}, open={self.open!r}, open_keys={sorted(self.open_keys, key=repr)!r})"
@@ -5291,7 +5311,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         return any(isinstance(candidate, (MappingValue, SequenceValue)) for candidate in value_possibilities(value))
 
     def known_non_http_value(value):
-        return isinstance(value, (str, MappingValue, SequenceValue)) or value == non_http_value
+        return isinstance(value, (str, LiteralValue, MappingValue, SequenceValue)) or value == non_http_value
 
     def known_http_url(value):
         if not isinstance(value, str):
@@ -5709,6 +5729,31 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         store_location(parent, updated_value, constants)
         update_container_location(parent, updated_value, target, constants)
 
+    def update_request_url(location, value, target, constants):
+        if not isinstance(target, python_ast.Attribute) or target.attr not in {"url", "full_url"}:
+            return
+        scope, name, path = location
+        parent = abstract_location(scope, name, path[:-1])
+        found, current = read_location_values({parent}, constants)
+        if not found:
+            return
+        updated = []
+        for candidate in value_possibilities(current):
+            if not python_value_marker(candidate, "http-request"):
+                updated.append(candidate)
+                continue
+            constructor = candidate[1]
+            compatible = (
+                target.attr == "full_url" and constructor == "urllib.request.Request"
+                or target.attr == "url" and constructor in {"requests.Request", "httpx.Request"}
+            )
+            if not compatible:
+                updated.append(candidate)
+                continue
+            for url in value_possibilities(value):
+                updated.append(("http-request", constructor, url if isinstance(url, str) else None))
+        store_location(parent, reaching_values(*updated), constants)
+
     def assign_location(target, value, constants):
         locations = location_for(target, constants)
         if locations:
@@ -5716,6 +5761,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 snapshot_aliases_for_rebind(location, constants)
                 invalidate_location_descendants(location, value, constants)
                 store_location(location, value, constants)
+                update_request_url(location, value, target, constants)
                 if isinstance(target, python_ast.Subscript):
                     update_container_location(location, value, target, constants)
             return
@@ -5979,12 +6025,19 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         return False
 
     def known_non_http_expression(node: python_ast.AST, constants: ScopeState) -> bool:
+        values = possible_expression_values(node, constants)
+        if values and all(known_non_http_value(value) for value in values):
+            return True
+        if reaching_http_markers(values) or http_request_markers(values):
+            return False
         if isinstance(node, python_ast.Attribute) and isinstance(node.value, python_ast.Name) and node.value.id == "self":
             for definition, attributes in non_http_instance_attributes.items():
-                if node.attr in attributes and definition.lineno <= node.lineno <= (definition.end_lineno or definition.lineno):
+                if (
+                    node.attr in attributes and node.attr not in possibly_http_instance_attributes[definition]
+                    and definition.lineno <= node.lineno <= (definition.end_lineno or definition.lineno)
+                ):
                     return True
-        values = possible_expression_values(node, constants)
-        return bool(values) and all(known_non_http_value(value) for value in values)
+        return False
 
     def http_receiver_fallback(node: python_ast.AST, constants: ScopeState) -> bool:
         return not known_non_http_expression(node, constants) and http_receiver_syntax(node)
@@ -6182,6 +6235,126 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         "importlib": {"import_module"},
     }
 
+    dynamic_params = object()
+
+    def param_scalar_alternatives(value):
+        alternatives = []
+        for candidate in value_possibilities(value):
+            if isinstance(candidate, LiteralValue):
+                alternatives.append(candidate.value)
+            elif isinstance(candidate, (str, bytes, int, float, bool)) or candidate is None:
+                alternatives.append(candidate)
+            elif isinstance(candidate, SequenceValue):
+                if candidate.open or not candidate.ordered:
+                    alternatives.append(dynamic_params)
+                    continue
+                nested = [[]]
+                for element in candidate.elements:
+                    values = param_scalar_alternatives(element)
+                    if dynamic_params in values:
+                        return [dynamic_params]
+                    nested = [[*prefix, item] for prefix in nested for item in values]
+                alternatives.extend(nested)
+            else:
+                alternatives.append(dynamic_params)
+        return list({repr(value): value for value in alternatives}.values())
+
+    def param_pair_alternatives(entries):
+        alternatives = [[]]
+        for key, value in entries:
+            values = param_scalar_alternatives(value)
+            if dynamic_params in values:
+                return [dynamic_params]
+            alternatives = [[*prefix, (key, item)] for prefix in alternatives for item in values]
+            if len(alternatives) > 256:
+                return [dynamic_params]
+        return alternatives
+
+    def params_alternatives(value):
+        alternatives = []
+        for candidate in value_possibilities(value):
+            if isinstance(candidate, LiteralValue) and candidate.value is None:
+                alternatives.append(None)
+            elif isinstance(candidate, MappingValue):
+                if candidate.open or candidate.open_keys:
+                    alternatives.append(dynamic_params)
+                    continue
+                alternatives.extend(param_pair_alternatives((key, value) for key, value, _ in candidate.ordered_entries))
+            elif isinstance(candidate, SequenceValue):
+                if candidate.open or not candidate.ordered:
+                    alternatives.append(dynamic_params)
+                    continue
+                pairs = []
+                valid = True
+                for element in candidate.elements:
+                    if not isinstance(element, SequenceValue) or element.open or not element.ordered or len(element.elements) != 2:
+                        valid = False
+                        break
+                    pairs.append((element.elements[0], element.elements[1]))
+                alternatives.extend(param_pair_alternatives(pairs) if valid else [dynamic_params])
+            else:
+                alternatives.append(dynamic_params)
+        return list({repr(value): value for value in alternatives}.values())
+
+    def parameter_argument(node, constants):
+        for keyword in node.keywords:
+            if keyword.arg == "params":
+                return True, params_alternatives(http_value(keyword.value, constants))
+        present = False
+        alternatives = []
+        for keyword in node.keywords:
+            if keyword.arg is not None:
+                continue
+            expansion = http_value(keyword.value, constants)
+            for candidate in value_possibilities(expansion):
+                if not isinstance(candidate, MappingValue):
+                    present = True
+                    alternatives.append(dynamic_params)
+                    continue
+                matches = [value for key, value, _ in candidate.ordered_entries if key == "params"]
+                if matches:
+                    present = True
+                    for value in matches:
+                        alternatives.extend(params_alternatives(value))
+                if candidate.open or "params" in candidate.open_keys:
+                    present = True
+                    alternatives.append(dynamic_params)
+        return present, list({repr(value): value for value in alternatives}.values())
+
+    def httpx_param_value(value):
+        if isinstance(value, list):
+            return [httpx_param_value(item) for item in value]
+        if value is None:
+            return ""
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        return str(value)
+
+    def apply_query_params(url, params, style):
+        if params is None:
+            return url
+        if style == "httpx":
+            pairs = [(httpx_param_value(key), httpx_param_value(value)) for key, value in params]
+        else:
+            pairs = [(key, value) for key, value in params if value is not None]
+        query = urlencode(pairs, doseq=True)
+        parts = urlsplit(url)
+        if style == "httpx":
+            return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
+        query = parts.query + "&" + query if parts.query and query else parts.query or query
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
+
+    def urls_with_params(arguments, present, alternatives, styles):
+        if not present:
+            return arguments
+        result = []
+        for value, expression in arguments:
+            for style in styles:
+                for params in alternatives:
+                    resolved = apply_query_params(value, params, style) if isinstance(value, str) and params is not dynamic_params else None
+                    result.append((resolved, expression))
+        return list(dict.fromkeys(result))
+
     def request_values(constructor, node, constants):
         arguments, unknown_arguments = expanded_keyword_arguments(node, constants, {"url"})
         url_index = request_constructors[constructor]
@@ -6192,6 +6365,9 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 arguments = unknown_arguments
         if not arguments:
             arguments = [(None, "")]
+        present, alternatives = parameter_argument(node, constants)
+        styles = {"requests"} if constructor == "requests.Request" else {"httpx"} if constructor == "httpx.Request" else set()
+        arguments = urls_with_params(arguments, present, alternatives, styles) if styles else arguments
         return {("http-request", constructor, value) for value, _ in arguments}
 
     def http_constructor(node: python_ast.AST, constants: ScopeState) -> set[tuple[str, str, str]]:
@@ -6559,8 +6735,20 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     arguments = expression_arguments(node.args[index], constants, request_objects)
                 else:
                     arguments = unknown_arguments
+            if constructor == "httpx.Request":
+                present, alternatives = parameter_argument(node, constants)
+                arguments = urls_with_params(arguments, present, alternatives, {"httpx"})
             built_requests.extend(("http-request", constructor, value) for value, _ in arguments)
         return True, reaching_values(*built_requests) if built_requests else non_http_value
+
+    def httpx_url_value(node: python_ast.AST, constants: ScopeState):
+        if not (
+            isinstance(node, python_ast.Call) and python_ast.unparse(node.func) == "httpx.URL"
+            and len(node.args) == 1 and not node.keywords
+        ):
+            return False, None
+        arguments = expression_arguments(node.args[0], constants)
+        return True, reaching_values(*(value for value, _ in arguments))
 
     def import_value(node: python_ast.AST, constants: ScopeState):
         if not (
@@ -6685,6 +6873,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
     def http_value(node: python_ast.AST, constants: ScopeState) -> Any:
         if isinstance(node, EvaluatedExpression):
             return node.value
+        if isinstance(node, python_ast.Constant) and not isinstance(node.value, str):
+            return LiteralValue(node.value)
         if isinstance(node, python_ast.NamedExpr):
             return name_value(node.target, constants)
         if isinstance(node, (python_ast.IfExp, python_ast.BoolOp)):
@@ -6737,7 +6927,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return dictionary_value(node, constants)
         elif isinstance(node, (python_ast.List, python_ast.Tuple, python_ast.Set)):
             return sequence_value(node, constants)
-        for handler in (sequence_conversion_value, getattr_value, request_prepare_value, request_builder_value, import_value, import_module_value, partial_value):
+        for handler in (sequence_conversion_value, getattr_value, request_prepare_value, request_builder_value, httpx_url_value, import_value, import_module_value, partial_value):
             handled, value = handler(node, constants)
             if handled:
                 return value
@@ -6760,6 +6950,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
     def possible_expression_values(node: python_ast.AST, constants: ScopeState) -> set[Any]:
         if isinstance(node, EvaluatedExpression):
             return value_possibilities(node.value)
+        if isinstance(node, python_ast.Constant):
+            return value_possibilities(http_value(node, constants))
         if isinstance(node, python_ast.NamedExpr):
             return value_possibilities(http_value(node, constants))
         if isinstance(node, (python_ast.IfExp, python_ast.BoolOp)):
@@ -6858,6 +7050,18 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return list(dict.fromkeys(expanded)), []
         return [], list(dict.fromkeys(unknown))
 
+    def http_parameter_styles(node, constants):
+        styles = set()
+        urllib_only = False
+        for marker in http_attribute(node.func, constants):
+            if marker[1] == "requests" or marker[1].startswith("requests."):
+                styles.add("requests")
+            elif marker[1] == "httpx" or marker[1].startswith("httpx."):
+                styles.add("httpx")
+            elif marker[1] == "urllib" or marker[1].startswith("urllib."):
+                urllib_only = True
+        return styles or (set() if urllib_only else {"requests"})
+
     def emit_call(node: python_ast.Call, constants: ScopeState, result_node=None, partial_depth=0) -> None:
         target = result_node or node
         if result_node is None:
@@ -6871,12 +7075,35 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             _fail(partial_depth < 16, f"nested Python partial analysis did not converge for {path}:{target.lineno}")
             for partial in sorted(partials, key=repr):
                 if partial.open_expression:
-                    expression = partial.open_expression
-                    resolution_key = f"{path}:http:{target.lineno}:{target.col_offset}:{expression}"
-                    download_results[(target, "http", expression, None)] = {
-                        "url": None, "expression": expression, "offset": (target.lineno, target.col_offset),
-                        "resolution_key": resolution_key,
+                    huggingface_markers = {
+                        marker for marker in huggingface_value_markers(partial.function)
+                        if marker[0] == "hf-callable"
                     }
+                    if huggingface_markers:
+                        function = EvaluatedExpression(partial.function, partial.function_expression, partial.function_origin)
+                        arguments = [EvaluatedExpression(value, expression, origin) for value, expression, origin in partial.arguments]
+                        keywords = [
+                            python_ast.keyword(arg=name, value=EvaluatedExpression(value, expression, origin))
+                            for name, value, expression, origin in partial.keywords
+                        ]
+                        if partial.open_expression.startswith("**"):
+                            keywords.append(python_ast.keyword(
+                                arg=None,
+                                value=EvaluatedExpression(None, partial.open_expression[2:], None),
+                            ))
+                        synthetic = python_ast.Call(
+                            func=function,
+                            args=[*arguments, *node.args],
+                            keywords=[*keywords, *node.keywords],
+                        )
+                        emit_call(synthetic, constants, target, partial_depth + 1)
+                    else:
+                        expression = partial.open_expression
+                        resolution_key = f"{path}:http:{target.lineno}:{target.col_offset}:{expression}"
+                        download_results[(target, "http", expression, None)] = {
+                            "url": None, "expression": expression, "offset": (target.lineno, target.col_offset),
+                            "resolution_key": resolution_key,
+                        }
                     continue
                 function = EvaluatedExpression(partial.function, partial.function_expression, partial.function_origin)
                 arguments = [EvaluatedExpression(value, expression, origin) for value, expression, origin in partial.arguments]
@@ -6964,6 +7191,9 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 and any(candidate_api in method_first_apis for candidate_api, _ in http_apis)
             ):
                 arguments = [(value, expression) for value, expression in arguments if not valid_http_method(value)]
+            if not request_objects:
+                present, alternatives = parameter_argument(node, constants)
+                arguments = urls_with_params(arguments, present, alternatives, http_parameter_styles(node, constants))
             for value, expression in arguments:
                 resolution_key = f"{path}:http:{target.lineno}:{target.col_offset}:{expression}"
                 download_results[(target, "http", expression, value)] = {
@@ -7029,19 +7259,124 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 return None, unknown[0][1]
             return None, ""
 
+        packaged_dataset_builders = {
+            "arrow", "audiofolder", "conll", "csv", "eval", "fasta", "fastq", "genbank", "harbor", "hdf5",
+            "iceberg", "imagefolder", "json", "lance", "meshfolder", "mmcif", "niftifolder", "pandas", "parquet",
+            "pdb", "pdffolder", "sql", "text", "tsfile", "videofolder", "vortex", "webdataset", "xml",
+        }
+
+        def structured_argument(names, index):
+            explicit = explicit_argument(names, index)
+            if explicit is not None:
+                return [(http_value(explicit, constants), expression_text(explicit))]
+            values = []
+            for keyword in node.keywords:
+                if keyword.arg is not None:
+                    continue
+                expression = "**" + expression_text(keyword.value)
+                for candidate in value_possibilities(http_value(keyword.value, constants)):
+                    if not isinstance(candidate, MappingValue):
+                        values.append((None, expression))
+                        continue
+                    matched_keys = {key for key, _, _ in candidate.entries if key in names}
+                    values.extend((value, value_expression) for key, value, value_expression in candidate.entries if key in names)
+                    if matched_keys & candidate.open_keys or not matched_keys and candidate.open:
+                        values.append((None, expression))
+            return values or [(None, "")]
+
+        def emit_data_files():
+            values = structured_argument({"data_files"}, -1)
+            pending = list(values)
+            while pending:
+                value, expression = pending.pop(0)
+                for candidate in value_possibilities(value):
+                    if isinstance(candidate, str):
+                        if known_http_url(candidate):
+                            resolution_key = f"{path}:load_dataset-data-file:{target.lineno}:{target.col_offset}:{expression}"
+                            url = (resolved_urls or {}).get(resolution_key, candidate)
+                            download_results[(target, "huggingface-data-file", expression, url)] = {
+                                "url": url, "expression": expression, "offset": (target.lineno, target.col_offset),
+                                "resolution_key": resolution_key, "kind": "file", "api": "load_dataset", "data_file": True,
+                            }
+                    elif isinstance(candidate, MappingValue):
+                        pending.extend((entry_value, entry_expression) for _, entry_value, entry_expression in candidate.entries)
+                        if candidate.open:
+                            pending.append((None, expression))
+                    elif isinstance(candidate, SequenceValue):
+                        pending.extend((element, expression) for element in candidate.elements)
+                        if candidate.open:
+                            pending.append((None, expression))
+                    elif expression:
+                        resolution_key = f"{path}:load_dataset-data-file:{target.lineno}:{target.col_offset}:{expression}"
+                        download_results[(target, "huggingface-data-file", expression, None)] = {
+                            "url": None, "expression": expression, "offset": (target.lineno, target.col_offset),
+                            "resolution_key": resolution_key, "kind": "file", "api": "load_dataset", "data_file": True,
+                        }
+
         for api in sorted(hf_apis):
             repository_names = {
                 "load_dataset": {"path", "repo_id"},
                 "create_model_from_pretrained": {"model_name"},
             }.get(api, {"repo_id", "model_id", "pretrained_model_name_or_path"})
             repositories = alternative_argument(repository_names, 0, class_attributes=True)
+            if api == "load_dataset":
+                emit_data_files()
+                repositories = [item for item in repositories if item[0] not in packaged_dataset_builders]
             if all(repository and repository.startswith((".", "/")) for repository, _ in repositories):
                 continue
             filenames = alternative_argument({"filename", "path"}, 1) if api == "hf_hub_download" else [(None, "")]
             subfolders = alternative_argument({"subfolder"}, -1) if api == "hf_hub_download" else [("", "")]
             subfolders = [(subfolder, expression) if expression else ("", expression) for subfolder, expression in subfolders]
+            if any(subfolder is None and expression for subfolder, expression in subfolders):
+                subfolders.insert(0, ("", ""))
             endpoints = alternative_argument({"endpoint"}, -1)
             endpoints = [(endpoint, expression) if expression else ("https://huggingface.co", expression) for endpoint, expression in endpoints]
+            if any(endpoint is None and expression for endpoint, expression in endpoints):
+                endpoints.insert(0, ("https://huggingface.co", ""))
+            if api == "create_model_from_pretrained":
+                pretrained_sources = alternative_argument({"pretrained"}, 1)
+                for repository, expression in repositories:
+                    if repository and repository.startswith(("local-dir:", ".", "/")):
+                        continue
+                    include_config = False
+                    selected = False
+                    repository_identity = repository
+                    if repository and repository.startswith("hf-hub:"):
+                        repository_identity = repository.removeprefix("hf-hub:")
+                        include_config = True
+                        selected = True
+                    else:
+                        for pretrained, pretrained_expression in pretrained_sources:
+                            if pretrained is None and pretrained_expression in {"", "None"}:
+                                continue
+                            if pretrained and pretrained.startswith((".", "/")):
+                                continue
+                            _fail(
+                                (repository, pretrained) == ("ViT-B-32", "openai"),
+                                f"unsupported OpenCLIP model/pretrained source for {path}:{expression}",
+                            )
+                            repository_identity = "timm/vit_base_patch32_clip_224.openai"
+                            selected = True
+                        if not selected:
+                            continue
+                    filenames = [
+                        *(("open_clip_config.json",) if include_config else ()),
+                        "open_clip_model.safetensors",
+                        "open_clip_pytorch_model.bin",
+                    ]
+                    resolution_key = f"{path}:{api}:{target.lineno}:{target.col_offset}:{expression}:"
+                    resolved_revision = (resolved_revisions or {}).get(resolution_key)
+                    for filename in filenames:
+                        for endpoint, endpoint_expression in endpoints:
+                            url = None
+                            if repository_identity and resolved_revision and endpoint is not None:
+                                url = f"{endpoint}/{repository_identity}/resolve/{quote(resolved_revision, safe='')}/{quote(filename)}"
+                            download_results[(target, "huggingface", api, expression, filename, endpoint_expression, resolved_revision, url)] = {
+                                "url": url, "expression": expression, "offset": (target.lineno, target.col_offset),
+                                "revision": resolved_revision, "revision_expression": "",
+                                "resolution_key": resolution_key, "kind": "file", "api": api,
+                            }
+                continue
             revision, revision_expression = scalar_argument({"revision", "commit_hash", "commit"}, -1, "revision")
             repo_type, repo_type_expression = scalar_argument({"repo_type"}, len(node.args), "repository type")
             _fail(repo_type is not None or not repo_type_expression, f"unresolved Hugging Face repository type for {path}:{repo_type_expression}")
@@ -8814,41 +9149,82 @@ def _check_container_base_inputs(build: dict[str, Any], build_execution: dict[st
         _fail(output_path == Path(execution["terminal"]["stdout_path"]) and _file_digest(output_path) == entry["inspection_stdout_digest"] == execution["terminal"]["stdout_digest"], f"local base inspection output binding mismatch for {entry['reference']}")
         local = json.loads(output_path.read_text())
         _fail(local == entry["local_inspection"] and local.get("Id") == entry["image_config_digest"] and local.get("RootFS", {}).get("Layers") == entry["diff_ids"], f"local base daemon identity mismatch for {entry['reference']}")
-        expected_build_reference = _docker_manifest_build_reference(entry["image_manifest_digest"])
+        expected_build_reference = _docker_manifest_build_reference(entry["image_manifest_digest"], build["execution_id"])
         _fail(entry.get("build_reference") == expected_build_reference, f"local base build reference mismatch for {entry['reference']}")
-        pin_record = entry.get("pin_execution")
-        _fail(isinstance(pin_record, dict) and build["runtime_executions"].get(f"base_pin_{index}") == pin_record, f"local base pin census binding mismatch for {entry['reference']}")
-        pin_evidence = _check_execution(
-            {"execution": pin_record}, build["parent_execution_id"],
-            acceptance_run_id=build["acceptance_run_id"], check_command=False,
-        )
-        pin_invocation = pin_evidence["invocation"]
-        _fail(pin_invocation["argv"][1:] == ["tag", entry["image_config_digest"], expected_build_reference], f"local base pin argv mismatch for {entry['reference']}")
-        _fail(pin_invocation["executable_path"] == identity["docker_cli_path"] and pin_invocation["executable_digest"] == identity["docker_cli_digest"], f"local base pin executable mismatch for {entry['reference']}")
-        _fail(pin_invocation["environment"] == build_execution["invocation"]["environment"] and pin_invocation["cwd"] == build_execution["invocation"]["cwd"], f"local base pin execution context mismatch for {entry['reference']}")
-        _fail(execution["terminal"]["ended_monotonic_ns"] <= pin_invocation["started_monotonic_ns"] and pin_evidence["terminal"]["ended_monotonic_ns"] <= build_execution["invocation"]["started_monotonic_ns"], f"local base pin is not between inspection and build for {entry['reference']}")
-        for phase in ("pre", "post"):
-            proof = entry.get(f"{phase}_build_inspection")
-            _fail(isinstance(proof, dict), f"missing {phase}-build local base alias proof for {entry['reference']}")
-            alias_record = proof.get("execution")
-            _fail(isinstance(alias_record, dict) and build["runtime_executions"].get(f"base_pin_{phase}_{index}") == alias_record, f"{phase}-build local base alias census mismatch for {entry['reference']}")
-            expected_parent = build["parent_execution_id"] if phase == "pre" else build["execution"]["execution_id"]
-            alias_evidence = _check_execution(
-                {"execution": alias_record}, expected_parent,
+        if entry.get("frontend"):
+            _fail(entry.get("build_context") is None, f"frontend must use its execution-scoped alias rather than a local rootfs context for {entry['reference']}")
+            frontend_pin = entry.get("frontend_pin_execution")
+            _fail(isinstance(frontend_pin, dict) and build["runtime_executions"].get(f"base_frontend_pin_{index}") == frontend_pin, f"frontend pin census mismatch for {entry['reference']}")
+            frontend_pin_evidence = _check_execution(
+                {"execution": frontend_pin}, build["parent_execution_id"],
                 acceptance_run_id=build["acceptance_run_id"], check_command=False,
             )
-            alias_invocation = alias_evidence["invocation"]
-            _fail(alias_invocation["argv"][1:] == ["image", "inspect", "--format", "{{json .}}", expected_build_reference], f"{phase}-build local base alias argv mismatch for {entry['reference']}")
-            _fail(alias_invocation["executable_path"] == identity["docker_cli_path"] and alias_invocation["executable_digest"] == identity["docker_cli_digest"], f"{phase}-build local base alias executable mismatch for {entry['reference']}")
-            _fail(alias_invocation["environment"] == build_execution["invocation"]["environment"] and alias_invocation["cwd"] == build_execution["invocation"]["cwd"], f"{phase}-build local base alias context mismatch for {entry['reference']}")
-            alias_output = Path(proof["stdout_path"])
-            _fail(alias_output == Path(alias_evidence["terminal"]["stdout_path"]) and _file_digest(alias_output) == proof["stdout_digest"] == alias_evidence["terminal"]["stdout_digest"], f"{phase}-build local base alias output mismatch for {entry['reference']}")
-            alias_local = json.loads(alias_output.read_text())
-            _fail(alias_local == proof["local_inspection"] and alias_local.get("Id") == entry["image_config_digest"] and alias_local.get("RootFS", {}).get("Layers") == entry["diff_ids"], f"{phase}-build local base alias identity mismatch for {entry['reference']}")
-            if phase == "pre":
-                _fail(pin_evidence["terminal"]["ended_monotonic_ns"] <= alias_invocation["started_monotonic_ns"] and alias_evidence["terminal"]["ended_monotonic_ns"] <= build_execution["invocation"]["started_monotonic_ns"], f"pre-build local base alias proof is not between pin and build for {entry['reference']}")
-            else:
-                _fail(build_execution["terminal"]["ended_monotonic_ns"] <= alias_invocation["started_monotonic_ns"], f"post-build local base alias proof predates build completion for {entry['reference']}")
+            frontend_pin_invocation = frontend_pin_evidence["invocation"]
+            _fail(frontend_pin_invocation["argv"][1:] == ["tag", entry["image_config_digest"], expected_build_reference], f"frontend pin argv mismatch for {entry['reference']}")
+            _fail(frontend_pin_invocation["executable_path"] == identity["docker_cli_path"] and frontend_pin_invocation["executable_digest"] == identity["docker_cli_digest"], f"frontend pin executable mismatch for {entry['reference']}")
+            _fail(frontend_pin_invocation["environment"] == build_execution["invocation"]["environment"] and frontend_pin_invocation["cwd"] == build_execution["invocation"]["cwd"], f"frontend pin context mismatch for {entry['reference']}")
+            _fail(execution["terminal"]["ended_monotonic_ns"] <= frontend_pin_invocation["started_monotonic_ns"] and frontend_pin_evidence["terminal"]["ended_monotonic_ns"] <= build_execution["invocation"]["started_monotonic_ns"], f"frontend pin is not between inspection and build for {entry['reference']}")
+            frontend_inspection = entry.get("frontend_inspection")
+            _fail(isinstance(frontend_inspection, dict), f"missing frontend post-build identity proof for {entry['reference']}")
+            frontend_inspect_record = frontend_inspection.get("execution")
+            _fail(isinstance(frontend_inspect_record, dict) and build["runtime_executions"].get(f"base_frontend_inspect_{index}") == frontend_inspect_record, f"frontend post-build inspection census mismatch for {entry['reference']}")
+            frontend_inspect_evidence = _check_execution(
+                {"execution": frontend_inspect_record}, build["execution"]["execution_id"],
+                acceptance_run_id=build["acceptance_run_id"], check_command=False,
+            )
+            frontend_inspect_invocation = frontend_inspect_evidence["invocation"]
+            _fail(frontend_inspect_invocation["argv"][1:] == ["image", "inspect", "--format", "{{json .}}", expected_build_reference], f"frontend post-build inspection argv mismatch for {entry['reference']}")
+            _fail(frontend_inspect_invocation["environment"] == build_execution["invocation"]["environment"] and frontend_inspect_invocation["cwd"] == build_execution["invocation"]["cwd"], f"frontend post-build inspection context mismatch for {entry['reference']}")
+            _fail(build_execution["terminal"]["ended_monotonic_ns"] <= frontend_inspect_invocation["started_monotonic_ns"], f"frontend post-build inspection predates build completion for {entry['reference']}")
+            frontend_output = Path(frontend_inspection["stdout_path"])
+            _fail(frontend_output == Path(frontend_inspect_evidence["terminal"]["stdout_path"]) and _file_digest(frontend_output) == frontend_inspection["stdout_digest"] == frontend_inspect_evidence["terminal"]["stdout_digest"], f"frontend post-build inspection output mismatch for {entry['reference']}")
+            frontend_local = json.loads(frontend_output.read_text())
+            _fail(frontend_local == frontend_inspection["local_inspection"] and frontend_local.get("Id") == entry["image_config_digest"] and frontend_local.get("RootFS", {}).get("Layers") == entry["diff_ids"], f"post-build frontend alias identity mismatch for {entry['reference']}")
+            frontend_events = entry.get("frontend_events")
+            _fail(isinstance(frontend_events, dict), f"missing frontend tag-event proof for {entry['reference']}")
+            frontend_event_record = frontend_events.get("execution")
+            _fail(isinstance(frontend_event_record, dict) and build["runtime_executions"].get(f"base_frontend_events_{index}") == frontend_event_record, f"frontend tag-event census mismatch for {entry['reference']}")
+            frontend_event_evidence = _check_execution(
+                {"execution": frontend_event_record}, build["execution"]["execution_id"],
+                acceptance_run_id=build["acceptance_run_id"], check_command=False,
+            )
+            frontend_event_invocation = frontend_event_evidence["invocation"]
+            def event_timestamp(value: int) -> str:
+                return f"{value // 1_000_000_000}.{value % 1_000_000_000:09d}"
+            _fail(frontend_event_invocation["argv"][1:] == [
+                "events", "--since", event_timestamp(frontend_pin_evidence["invocation"]["started_wall_ns"]),
+                "--until", event_timestamp(build_execution["terminal"]["ended_wall_ns"]),
+                "--filter", "type=image", "--filter", "event=tag", "--format", "{{json .}}",
+            ], f"frontend tag-event argv mismatch for {entry['reference']}")
+            _fail(frontend_event_invocation["environment"] == build_execution["invocation"]["environment"] and frontend_event_invocation["cwd"] == build_execution["invocation"]["cwd"], f"frontend tag-event context mismatch for {entry['reference']}")
+            _fail(build_execution["terminal"]["ended_monotonic_ns"] <= frontend_event_invocation["started_monotonic_ns"], f"frontend tag-event proof predates build completion for {entry['reference']}")
+            frontend_event_output = Path(frontend_events["stdout_path"])
+            _fail(frontend_event_output == Path(frontend_event_evidence["terminal"]["stdout_path"]) and _file_digest(frontend_event_output) == frontend_events["stdout_digest"] == frontend_event_evidence["terminal"]["stdout_digest"], f"frontend tag-event output mismatch for {entry['reference']}")
+            recorded_events = [json.loads(line) for line in frontend_event_output.read_text().splitlines()]
+            matching_events = [
+                event for event in recorded_events
+                if isinstance(event, dict)
+                and (event.get("Actor") or {}).get("Attributes", {}).get("name") in {expected_build_reference, expected_build_reference + ":latest"}
+            ]
+            _fail(matching_events == frontend_events["events"] and len(matching_events) == 1 and matching_events[0].get("Action") == "tag" and (matching_events[0].get("Actor") or {}).get("ID") == entry["image_config_digest"], f"generated frontend alias was retagged during the build: {expected_build_reference}")
+        else:
+            build_rootfs = Path(entry["build_rootfs_path"])
+            build_rootfs_identity, build_rootfs_entries = _tree_identity(build_rootfs)
+            _fail(build_rootfs_identity == entry["build_rootfs_digest"] and build_rootfs_entries == entry["build_rootfs_entries"], f"local base sealed rootfs identity mismatch for {entry['reference']}")
+            _fail(entry.get("build_context") == f"{expected_build_reference}={build_rootfs}", f"local base build context mismatch for {entry['reference']}")
+            absence_record = entry.get("context_absence_execution")
+            _fail(isinstance(absence_record, dict) and build["runtime_executions"].get(f"base_context_absence_{index}") == absence_record, f"local base context-absence census mismatch for {entry['reference']}")
+            absence_evidence = _check_execution(
+                {"execution": absence_record}, build["execution"]["execution_id"],
+                acceptance_run_id=build["acceptance_run_id"], require_success=False, check_command=False,
+            )
+            absence_invocation = absence_evidence["invocation"]
+            _fail(absence_invocation["argv"][1:] == ["image", "inspect", expected_build_reference], f"local base context-absence argv mismatch for {entry['reference']}")
+            _fail(absence_invocation["executable_path"] == identity["docker_cli_path"] and absence_invocation["executable_digest"] == identity["docker_cli_digest"], f"local base context-absence executable mismatch for {entry['reference']}")
+            _fail(absence_invocation["environment"] == build_execution["invocation"]["environment"] and absence_invocation["cwd"] == build_execution["invocation"]["cwd"], f"local base context-absence context mismatch for {entry['reference']}")
+            _fail(build_execution["terminal"]["ended_monotonic_ns"] <= absence_invocation["started_monotonic_ns"], f"local base context-absence proof predates build completion for {entry['reference']}")
+            absence_stderr = Path(absence_evidence["terminal"]["stderr_path"]).read_bytes()
+            _fail(absence_evidence["terminal"]["exit_code"] != 0 and b"No such image:" in absence_stderr and expected_build_reference.encode() in absence_stderr, f"generated build context was retagged: {expected_build_reference}")
         if cache_execution is not None:
             invocation = cache_execution["invocation"]
             terminal = cache_execution["terminal"]
@@ -8883,7 +9259,7 @@ def _check_sealed_container_build_inputs(build: dict[str, Any]) -> None:
     try:
         original_text = Path(build["definition_path"]).read_text()
         sealed_text = Path(build["sealed_definition_path"]).read_text()
-        expected_text, expected_args = docker_pin_build_definition(original_text, build.get("build_args", {}), build.get("local_base_inputs", []))
+        expected_text, expected_args = docker_pin_build_definition(original_text, build.get("build_args", {}), build.get("local_base_inputs", []), build["execution_id"])
         expected_references = docker_external_image_references(expected_text, expected_args)
         actual_references = docker_external_image_references(sealed_text, build["sealed_build_args"])
         sealed_context_identity, sealed_context_entries = _tree_identity(Path(build["sealed_context_path"]))
@@ -8934,6 +9310,8 @@ def _check_container_build_command(build_execution: dict[str, Any], build: dict[
             supplied_build_args.append(argument.split("=", 1)[1])
     expected_build_args = [f"{key}={value}" for key, value in sorted((build.get("sealed_build_args") or {}).items())]
     _fail(supplied_build_args == expected_build_args, f"container build ARG evidence mismatch for {label}")
+    expected_build_contexts = [entry["build_context"] for entry in build.get("local_base_inputs", []) if not entry.get("frontend")]
+    _fail(option_values("--build-context") == expected_build_contexts, f"sealed container build-context census mismatch for {label}")
     _fail(bool(argv) and argv[-1] == build["sealed_context_path"], f"container build context argument mismatch for {label}")
     platform = option_values("--platform")
     _fail(len(platform) <= 1 and all(platform), f"container build platform argument mismatch for {label}")
@@ -8974,6 +9352,8 @@ def _check_container_build_command(build_execution: dict[str, Any], build: dict[
         ]
         if build.get("builder") is not None:
             expected_argv.extend(["--builder", build["builder"]])
+        for build_context in expected_build_contexts:
+            expected_argv.extend(["--build-context", build_context])
         for argument in expected_build_args:
             expected_argv.extend(["--build-arg", argument])
         if build.get("target") is not None:
@@ -8998,6 +9378,8 @@ def _check_container_build_command(build_execution: dict[str, Any], build: dict[
         argv[0], "build", "--network=none", "--pull=false", "--file", build["sealed_definition_path"],
         "--tag", build["image_reference"], "--iidfile", build["iid_path"],
     ]
+    for build_context in expected_build_contexts:
+        expected_argv.extend(["--build-context", build_context])
     for argument in expected_build_args:
         expected_argv.extend(["--build-arg", argument])
     if platform:

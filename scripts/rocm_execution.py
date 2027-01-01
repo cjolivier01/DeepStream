@@ -618,14 +618,7 @@ def read_activity_trace(
     initial_sealed_directories: Iterable[str] | None = None,
 ) -> dict[str, list[str]]:
     trace_lines = Path(path).read_text().splitlines()
-    proc_executables = {}
-    for line in trace_lines:
-        pid_prefix = re.match(r"^\[pid\s+(\d+)\]\s+(.+)$", line)
-        if pid_prefix is not None:
-            line = f"{pid_prefix.group(1)} {pid_prefix.group(2)}"
-        match = re.match(r'^(\d+)\s+readlink(?:at)?\([^"]*"(/proc/(?:self|(\d+))/exe)"\s*,\s*"((?:\\.|[^"\\])*)"', line)
-        if match is not None:
-            proc_executables[match.group(3) or match.group(1)] = _trace_string(match.group(4))
+    proc_exec_state = {}
     initial_cwd = Path(cwd).resolve(strict=True)
     working_directories: dict[str, dict[str, Path | None]] = {}
     descriptor_tables: dict[str, dict[int, dict[str, Any]]] = {}
@@ -662,6 +655,7 @@ def read_activity_trace(
     untracked = object()
     ordinal = 0
     pending_inheritance = {}
+    proc_exec_inheritance = {}
     exec_unshared = set()
     cwd_unshared = set()
     unshared_tables = {}
@@ -674,9 +668,12 @@ def read_activity_trace(
         if pid not in working_directories and pending_inheritance:
             if len(pending_inheritance) > 1:
                 raise ValueError("ambiguous process inheritance in activity trace")
-            parent_context, parent_descriptors, arguments = next(reversed(pending_inheritance.values()))
+            parent_pid = next(reversed(pending_inheritance))
+            parent_context, parent_descriptors, arguments = pending_inheritance[parent_pid]
             working_directories[pid] = parent_context if "CLONE_FS" in arguments else {"cwd": parent_context["cwd"]}
             descriptor_tables[pid] = parent_descriptors if "CLONE_FILES" in arguments else dict(parent_descriptors)
+            if pid not in proc_exec_state and proc_exec_inheritance.get(parent_pid) is not None:
+                proc_exec_state[pid] = proc_exec_inheritance[parent_pid]
         descriptor_tables.setdefault(pid, {})
 
     def current_symlink_target(path: Path | str) -> str | None:
@@ -771,9 +768,19 @@ def read_activity_trace(
             if no_magiclinks:
                 raise ValueError("magic-link traversal is disabled by openat2")
             proc_pid = proc_match.group(1) or pid
-            if proc_pid not in proc_executables:
+            if proc_pid in proc_exec_state:
+                value = proc_exec_state[proc_pid]
+            elif syscall in {"readlink", "readlinkat"} and len(strings) > 1 and strings[1]:
+                value = _trace_string(strings[1])
+                proc_exec_state[proc_pid] = value
+            else:
                 raise ValueError(f"unresolved proc executable target in activity trace: {value}")
-            value = proc_executables[proc_pid]
+            if syscall in {"readlink", "readlinkat"}:
+                if len(strings) < 2 or not strings[1]:
+                    raise ValueError(f"unresolved executable readlink target in activity trace: {value}")
+                returned_target = _trace_string(strings[1])
+                if returned_target != value:
+                    raise ValueError(f"proc executable target changed unexpectedly in activity trace: {value} != {returned_target}")
         candidate = Path(value)
         follow_required = value.endswith(("/.", "/"))
         root = None
@@ -1035,6 +1042,7 @@ def read_activity_trace(
                         table = descriptor_tables[pid]
                         pending_close_generations[(pid, syscall)] = (table, number, descriptor_generation(table, number))
                 if syscall in process_syscalls:
+                    proc_exec_inheritance[pid] = proc_exec_state.get(pid)
                     pending_inheritance[pid] = (
                         working_directories[pid] if "CLONE_FS" in arguments else {"cwd": working_directories[pid]["cwd"]},
                         descriptor_tables[pid] if "CLONE_FILES" in arguments else {fd: dict(entry) for fd, entry in descriptor_tables[pid].items()},
@@ -1087,6 +1095,9 @@ def read_activity_trace(
             child = result.split()[0]
             if not child.isdigit() or int(child) <= 0:
                 raise ValueError(f"invalid child PID in activity trace: {line}")
+            inherited_target = proc_exec_inheritance.pop(pid, proc_exec_state.get(pid))
+            if inherited_target is not None and child not in proc_exec_state:
+                proc_exec_state[child] = inherited_target
             pending_inheritance.pop(pid, None)
             if child in working_directories:
                 if "CLONE_FS" in arguments and child not in cwd_unshared:
@@ -1103,6 +1114,7 @@ def read_activity_trace(
         if syscall in {"execve", "execveat"} and strings:
             dirfd = _trace_arguments(arguments)[0].strip() if syscall == "execveat" else "AT_FDCWD"
             executable = resolve(pid, _trace_string(strings[0]), dirfd)
+            proc_exec_state[pid] = executable
             exec_unshared.add(pid)
             unshared_previous.pop(pid, None)
             unshared_tables.pop(pid, None)
@@ -1189,6 +1201,14 @@ def read_activity_trace(
                 path_identities[filename] = None
             if syscall in {"mkdir", "mkdirat"}:
                 directories.add(filename)
+            continue
+        if syscall == "readlinkat" and strings and not strings[0]:
+            if len(strings) < 2 or not strings[1]:
+                raise ValueError("unresolved empty-path readlinkat target in activity trace")
+            filename = resolve(pid, _trace_string(strings[1]), _trace_arguments(arguments)[0].strip())
+            if filename not in reads and filename not in directories and not Path(filename).is_dir():
+                metadata_inputs[filename] = ordinal
+                ordinal += 1
             continue
         if syscall in {"access", "faccessat", "faccessat2", "readlink", "readlinkat", "stat", "lstat", "newfstatat", "fstatat64", "statx"} and strings:
             dirfd = _trace_arguments(arguments)[0].strip() if syscall in {"faccessat", "faccessat2", "readlinkat", "newfstatat", "fstatat64", "statx"} else "AT_FDCWD"

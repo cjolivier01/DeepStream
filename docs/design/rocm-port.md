@@ -2480,10 +2480,11 @@ through their emitted `utimensat` entries and resolved through that table.
 `futimesat` follows the final symlink and records pathname timestamp mutations.
 `access`/`faccessat`/`faccessat2` record metadata dependencies on followed targets
 unless `AT_SYMLINK_NOFOLLOW` is present, while `readlink`/`readlinkat` preserve the
-final link and use their supplied dirfd. Executable `readlink`/`readlinkat` calls
-on `/proc/self/exe` or `/proc/<pid>/exe` instead bind the returned executable target
-from the trace. Unknown successful pathname operations fail closed; `getcwd` only
-reports the already tracked process cwd.
+final link and use their supplied dirfd. Empty-path `readlinkat` instead charges
+the returned target relative to the link's parent. Executable procfs links follow
+exec history at their exact trace position and validate returned targets against
+that state; access/stat without known history fails closed. Unknown successful
+pathname operations fail closed; `getcwd` only reports the already tracked process cwd.
 Successful closes related to an unfinished open are
 applied when that open resumes, even for previously unknown descriptors, so a
 closed result cannot be revived for `fchdir` or descriptor mutations and later
@@ -2642,30 +2643,35 @@ arguments used for the actual invocation. Build commands are also compared as
 complete ordered argv sequences. The buildx sequence is `docker buildx build
 --network=none --pull=false --output type=oci,dest=<archive> --tag <image>
 --file <sealed-definition> --provenance=false --progress=plain [--builder
-<name>] [sorted --build-arg <name=value>...] [--target <stage>] [--platform
-<platform>] <sealed-context>`. The classic sequence is `docker build
+<name>] [--build-context <name=path>...] [sorted --build-arg <name=value>...]
+[--target <stage>] [--platform <platform>] <sealed-context>`. The classic sequence is `docker build
 --network=none --pull=false --file <sealed-definition> --tag <image> --iidfile
-<path> [sorted --build-arg <name=value>...] [--platform <platform>]
-<sealed-context>`. At most one nonempty platform value is accepted and the produced
+<path> [--build-context <name=path>...] [sorted --build-arg <name=value>...]
+[--platform <platform>] <sealed-context>`. At most one nonempty platform value is accepted and the produced
 image remains subject to the linux/amd64 OCI checks. Every additional, missing,
 or misordered argument fails, including `--secret`, `--ssh`, `--cache-from`,
-`--cache-to`, `--build-context`, and every other unauthenticated input channel.
+`--cache-to`, and every unsealed build context or other unauthenticated input channel.
 `RUN --mount` permits only an explicit or default `bind` mount whose `from` is a
 proved external image, local stage, or the sealed build context. Persistent
 `cache`, `secret`, `ssh`, `tmpfs`, and other mount channels fail before either
 Docker build driver executes and during independent validation. `ADD` accepts
 only local context sources, including shell, JSON, ARG-expanded, and heredoc
 forms; HTTP(S), loopback URLs, Git-style, and every other nonlocal source fail
-before either driver executes and during independent validation. Every external
-image operand in `FROM`, `COPY --from`, `RUN --mount from=`, and the active
-frontend directive is rewritten in a separately sealed definition to a local
-alias derived from its proved manifest. An authenticated `docker tag
-<config-id> <manifest-alias>` execution creates each alias between inspection
-and build. Authenticated pre-build and post-build `docker image inspect`
-executions then prove that every generated alias still selects the proved
-config and ordered diff IDs, with post-build evidence parented to the build;
-missing, mistimed, or substituted proofs fail instead of accepting substituted
-output. The
+before either driver executes and during independent validation. `--link`,
+`--keep-git-dir`, and `--unpack` are boolean flags and never consume a source;
+only value flags such as `--checksum`, `--chmod`, `--chown`, and `--exclude`
+consume values, so multiple-source ADDs cannot hide a remote second source.
+External `FROM`, `COPY --from`, and `RUN --mount from=` operands use
+manifest-named, execution-scoped local rootfs contexts materialized from the
+proved OCI layout, with generated OCI runtime config replayed after each
+external `FROM`. No Docker tag participates in these inputs. Sealed rootfs
+identities and the exact ordered `--build-context` census are recomputed
+independently, and a post-build absence proof rejects any image using the
+context name. Frontend aliases are execution-scoped and authenticated by an
+initial tag, a post-build identity proof, and a JSON Docker event history
+anchored at the initial pin: exactly that initial tag is allowed, while every
+subsequent tag for the alias, including a B-then-A retag-and-restore, fails.
+The
 original definition/context paths and identities remain bound to source
 inventory, while sealed definition/context paths, entries, and digests bind the
 actual argv. Independent validation regenerates the sealed definition and
@@ -2727,7 +2733,9 @@ inspection contain identical complete namespace snapshots.
 Directory mounts are recomputed with `_tree_identity` and applied with Docker
 directory-shadowing semantics before closure resolution. Read-only regular-file
 mounts are also sealed before launch, recording the original path and digest
-alongside the snapshot path and digest; post-run checks cover both identities,
+alongside the snapshot path and digest. Initial sealing requires the original
+file digest or directory tree identity to equal the sealed identity, catching
+copy-time mutation even when content is restored; post-run checks cover both identities,
 so a replace-and-restore writer cannot expose transient content. Every mounted ELF,
 including disconnected and cross-mount cycles, is inspected at its target-relative path; native inputs must be read-only and stale, shadowed, mutated, or unrecorded providers fail.
 Every `run.oci_runtime.execution` equals `run.execution`, and the confined
@@ -2806,13 +2814,21 @@ like explicit arguments. Open mappings retain unresolved possibilities;
 conflicting static/unresolved repository types or revisions fail instead of
 being replaced by defaults or resolver entries, and resolvers cannot override
 statically known values. `datasets.load_dataset` requires an immutable revision
-and dataset snapshot evidence. OpenCLIP `create_model_from_pretrained` parses
-`hf-hub:` repository forms as model snapshots with the same revision proof,
-including the tracked eval-set, PCB conversion, and text-embedder call sites.
-File URLs follow `hf_hub_url` identity: filename/subfolder paths and revisions
-are percent-encoded, explicit endpoint mirrors are preserved, and unencoded
-assets cannot satisfy encoded URLs. `functools.partial` retains the underlying
-API and evidence kind even when invoked with zero arguments. Importlib,
+and dataset snapshot evidence for Hub repositories, while direct `data_files`
+URLs independently require file evidence and packaged builders such as `csv`
+acquire no fabricated Hub provenance. OpenCLIP `create_model_from_pretrained`
+`hf-hub:` repositories require config, safetensors, and default-weight file
+evidence; built-in `ViT-B-32`/`openai` resolution requires both weight
+alternatives. Its `revision` argument is absorbed into model kwargs and is not a
+Hub pin, so only an independently resolved immutable commit can seal those file
+URLs and their fallbacks. File URLs follow `hf_hub_url` identity:
+filename/subfolder paths and revisions are percent-encoded, explicit endpoint
+mirrors are preserved, and unencoded assets cannot satisfy encoded URLs.
+`functools.partial` retains the underlying API and evidence kind even when
+invoked with zero arguments; open positional/keyword partials preserve static
+repository, revision, and API identity, retain unknown overrides conservatively,
+and require recursive snapshot and immutable-revision evidence where applicable.
+Importlib,
 `__import__`, supported star exports, and `huggingface_hub.file_download`
 imports preserve callable identity. The tree API URL strips model/dataset/Space
 web prefixes correctly.
@@ -2865,8 +2881,21 @@ an `OpenerDirector` marker; direct, chained, aliased, and unbound `open` calls
 accept literal, dynamic, or `Request` inputs and the `fullurl=` keyword.
 Constructor-identified and annotated `queue.Queue` values are non-HTTP across
 method scopes, including tracked `_input_queue` attributes and `.put`/`.get`/
-`.send`; annotated genuine `self.session` and `self.client` receivers retain
-their HTTP coverage.
+`.send`. This exclusion is reaching-value sensitive: later or conditional client
+assignments and bare annotations cannot permanently suppress genuine
+`self.session`/`self.client` downloads, while receivers still known to be queues
+remain excluded.
+Requests and HTTPX `params` participate in offline resource identity for direct
+calls, request constructors, and prepare/build/send flows. Static dictionaries
+and lists/tuples of pairs preserve insertion order, repeated keys, scalar types,
+and encoding. Requests appends encoded parameters to an existing query; HTTPX
+replaces it, including with an empty parameter set. Dynamic parameters require a
+typed full-URL resolver entry instead of dropping the query, and base-only
+evidence or contradictory resolver entries cannot satisfy a parameterized URL.
+Assigning `full_url` on urllib requests or `url` on Requests/HTTPX requests,
+including through `httpx.URL`, replaces the request marker's previous identity.
+Aliases and branch unions retain every current URL, dynamic assignments require
+full-URL resolution, and constructor URLs cannot leave stale evidence behind.
 Mixed bound/unbound `request`/`get`/`stream` calls use receiver compatibility rather
 than arity, preserving optional arguments. Method-first handling applies to
 `request` and proven HTTPX `stream` receivers, while URL-first wrappers retain

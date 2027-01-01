@@ -519,7 +519,7 @@ def _scan_layer(
                                 member,
                                 member_label,
                                 ordinal in wanted_members,
-                                path in {"etc/ld.so.cache", "etc/ld.so.preload"} or (layer_index, ordinal) in loader_content,
+                                ordinal in wanted_members or path in {"etc/ld.so.cache", "etc/ld.so.preload"} or (layer_index, ordinal) in loader_content,
                             )
                             operation = {
                                 "path": path,

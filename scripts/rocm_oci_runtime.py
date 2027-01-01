@@ -31,7 +31,7 @@ from scripts.rocm_execution import (
     resolve_executable,
     validate_execution_record,
 )
-from scripts.rocm_oci_evidence import inspect_oci_layout
+from scripts.rocm_oci_evidence import _BlobStore, _scan_layer, inspect_oci_layout
 
 __all__ = ["build_image", "run_container", "run_host_driver_confinement"]
 
@@ -868,7 +868,7 @@ def _docker_declaration_tokens(declaration: str) -> list[tuple[int, int, str]]:
 def _docker_validate_add_sources(declaration: str, arguments: Mapping[str, str | None], offset: int) -> None:
     tokens = _docker_declaration_tokens(declaration)
     index = 0
-    value_options = {"--keep-git-dir", "--checksum", "--chmod", "--chown", "--link", "--unpack", "--exclude"}
+    value_options = {"--checksum", "--chmod", "--chown", "--exclude"}
     while index < len(tokens) and tokens[index][2].startswith("--"):
         flag, separator, _ = tokens[index][2].partition("=")
         index += 2 if flag in value_options and not separator else 1
@@ -941,16 +941,18 @@ def _docker_syntax_and_build_args(text: str, build_args: Mapping[str, str], pinn
     return consumed + text[original_consumed:], sealed_args
 
 
-def _docker_manifest_build_reference(manifest_digest: str) -> str:
+def _docker_manifest_build_reference(manifest_digest: str, execution_id: str | None = None) -> str:
     if re.fullmatch(r"sha256:[0-9a-f]{64}", manifest_digest) is None:
         raise ValueError(f"invalid proved base manifest digest: {manifest_digest!r}")
-    return f"deepstream-rocm-evidence-base:{manifest_digest.removeprefix('sha256:')}"
+    suffix = "" if execution_id is None else "_" + hashlib.sha256(execution_id.encode()).hexdigest()[:24]
+    return f"rocm_base_{manifest_digest.removeprefix('sha256:')}{suffix}"
 
 
 def docker_pin_build_definition(
     text: str,
     build_args: Mapping[str, str] | None,
     local_base_inputs: Iterable[Mapping[str, Any]],
+    execution_id: str | None = None,
 ) -> tuple[str, dict[str, str]]:
     build_args = dict(build_args or {})
     bom = "\ufeff" if text.startswith("\ufeff") else ""
@@ -960,11 +962,13 @@ def docker_pin_build_definition(
     if [entry["reference"] for entry in entries] != references:
         raise ValueError("container local base proof coverage mismatch while pinning the definition")
     pinned = {}
+    entries_by_reference = {}
     for entry in entries:
-        expected = _docker_manifest_build_reference(entry["image_manifest_digest"])
+        expected = _docker_manifest_build_reference(entry["image_manifest_digest"], execution_id)
         if entry.get("build_reference", expected) != expected:
             raise ValueError(f"container base build reference mismatch for {entry['reference']}")
         pinned[entry["reference"]] = expected
+        entries_by_reference[entry["reference"]] = entry
     stages = docker_stages(text, build_args, require_resolved=True)
     stages_by_offset = {stage["offset"]: stage for stage in stages}
     global_arguments: dict[str, str | None] = {}
@@ -993,6 +997,7 @@ def docker_pin_build_definition(
             inherited = {} if target is global_arguments else global_arguments
             name, value = _docker_argument(declaration, target, inherited, build_args)
             target[name] = value
+        from_entry = None
         if instruction in {"FROM", "COPY", "RUN"}:
             tokens = _docker_declaration_tokens(declaration)
             edits = []
@@ -1005,6 +1010,7 @@ def docker_pin_build_definition(
                     start, end, value = tokens[index]
                     image = _docker_expand(value, global_arguments, True, "FROM")
                     if stages_by_offset[offset]["base"] is None and image != "scratch":
+                        from_entry = entries_by_reference[image]
                         edits.append((start, end, pinned[image]))
             else:
                 index = 0
@@ -1042,6 +1048,10 @@ def docker_pin_build_definition(
                     index += 1
             for start, end, replacement in sorted(edits, reverse=True):
                 new_declaration = new_declaration[:start] + replacement + new_declaration[end:]
+            if from_entry is not None:
+                config_instructions = _docker_config_instructions(from_entry.get("config", {}))
+                if config_instructions:
+                    new_declaration += "\n" + "\n".join(config_instructions)
         if new_declaration == declaration:
             fragments.append(raw_header)
         else:
@@ -1106,6 +1116,139 @@ def _seal_build_context(context: Path, evidence_root: Path, execution_id: str) -
     return sealed_root, sealed_context
 
 
+def _materialize_oci_rootfs(layout: Path, inspection: Mapping[str, Any], destination: Path) -> None:
+    destination.mkdir(parents=True, exist_ok=False)
+    store = _BlobStore(layout)
+
+    def candidate(path: str) -> Path:
+        resolved = (destination / path).resolve(strict=False)
+        if not resolved.is_relative_to(destination):
+            raise ValueError(f"materialized OCI path escapes its rootfs: {path}")
+        return resolved
+
+    def remove(path: str, children_only: bool = False) -> None:
+        target = candidate(path)
+        if children_only and target.is_dir() and not target.is_symlink():
+            for child in target.iterdir():
+                remove(str(child.relative_to(destination)))
+        elif target.is_symlink() or target.is_file():
+            target.unlink()
+        elif target.is_dir():
+            shutil.rmtree(target)
+
+    modes = {}
+    for index, (descriptor, diff_id) in enumerate(zip(inspection["layer_descriptors"], inspection["diff_ids"], strict=True)):
+        layer = {"descriptor": descriptor, "diff_id": diff_id, "index": index}
+        operations, _ = _scan_layer(store, layer, index)
+        wanted = {
+            operation["_content"]["member"]: {"digest": operation["digest"], "size": operation["size"]}
+            for operation in operations if operation["type"] == "file"
+        }
+        _, retrieved = _scan_layer(store, layer, index, wanted)
+        for operation in operations:
+            if operation["type"] == "whiteout":
+                remove(operation["path"])
+            elif operation["type"] == "opaque":
+                remove(operation["path"], children_only=True)
+        for operation in operations:
+            kind = operation["type"]
+            if kind in {"whiteout", "opaque"}:
+                continue
+            path = operation["path"]
+            target = candidate(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if kind == "directory":
+                target.mkdir(exist_ok=True)
+            elif kind == "file":
+                content = retrieved[operation["_content"]["member"]]
+                if content is None:
+                    raise ValueError(f"missing materialized file content for {path}")
+                if target.is_symlink():
+                    target.unlink()
+                target.write_bytes(content)
+            elif kind == "symlink":
+                if target.exists() or target.is_symlink():
+                    remove(path)
+                target.symlink_to("/" + operation["target"])
+            elif kind == "hardlink":
+                source = candidate(operation["target"])
+                if not source.is_file():
+                    raise ValueError(f"materialized hardlink target is not a regular file: {operation['target']}")
+                if target.exists() or target.is_symlink():
+                    remove(path)
+                os.link(source, target)
+            else:
+                raise ValueError(f"unsupported materialized OCI entry type: {kind}")
+            modes[path] = operation["mode"]
+    for path in sorted(modes, key=lambda value: len(PurePosixPath(value).parts), reverse=True):
+        os.chmod(candidate(path), modes[path], follow_symlinks=False)
+
+
+def _docker_config_instructions(config: Mapping[str, Any]) -> list[str]:
+    runtime = config.get("config") or {}
+    instructions = []
+    for item in runtime.get("Env") or []:
+        instructions.append(f"ENV {shlex.join([item])}")
+    for key, value in sorted((runtime.get("Labels") or {}).items()):
+        instructions.append(f"LABEL {shlex.join([f'{key}={value}'])}")
+    if runtime.get("WorkingDir"):
+        instructions.append(f"WORKDIR {runtime['WorkingDir']}")
+    if runtime.get("User"):
+        instructions.append(f"USER {runtime['User']}")
+    for port in sorted(runtime.get("ExposedPorts") or {}):
+        instructions.append(f"EXPOSE {port}")
+    if runtime.get("Volumes"):
+        instructions.append("VOLUME " + json.dumps(sorted(runtime["Volumes"]), separators=(",", ":")))
+    if runtime.get("StopSignal"):
+        instructions.append(f"STOPSIGNAL {runtime['StopSignal']}")
+    if runtime.get("Shell") is not None:
+        instructions.append("SHELL " + json.dumps(runtime["Shell"], separators=(",", ":")))
+    healthcheck = runtime.get("Healthcheck")
+    if healthcheck:
+        test = healthcheck.get("Test") or ["NONE"]
+        if test == ["NONE"]:
+            instructions.append("HEALTHCHECK NONE")
+        else:
+            options = []
+            for name in ("Interval", "Timeout", "StartPeriod"):
+                if healthcheck.get(name) is not None:
+                    options.append(f"--{name.lower()}={healthcheck[name]}ns")
+            if healthcheck.get("Retries") is not None:
+                options.append(f"--retries={healthcheck['Retries']}")
+            instructions.append("HEALTHCHECK " + " ".join([*options, "CMD", json.dumps(test, separators=(",", ":"))]))
+    for declaration in runtime.get("OnBuild") or []:
+        if "\n" in declaration or "\r" in declaration:
+            raise ValueError("unsupported multiline ONBUILD declaration in OCI config")
+        instructions.append(f"ONBUILD {declaration}")
+    if runtime.get("Entrypoint") is not None:
+        instructions.append("ENTRYPOINT " + json.dumps(runtime["Entrypoint"], separators=(",", ":")))
+    if runtime.get("Cmd") is not None:
+        instructions.append("CMD " + json.dumps(runtime["Cmd"], separators=(",", ":")))
+    return instructions
+
+
+def _prepare_frontend_rootfs(rootfs: Path, config: Mapping[str, Any]) -> None:
+    runtime = config.get("config") or {}
+    entrypoint = runtime.get("Entrypoint")
+    command = runtime.get("Cmd")
+    if entrypoint is not None and len(entrypoint) != 1 or command:
+        if entrypoint is not None and len(entrypoint) == 1 and not command:
+            target = entrypoint[0]
+        elif entrypoint is None and command and len(command) == 1:
+            target = command[0]
+        else:
+            raise ValueError("frontend Entrypoint/Cmd cannot be represented by an immutable local context")
+        if not target.startswith("/"):
+            raise ValueError("frontend executable must be an absolute image path")
+        link = rootfs / "bin" / "dockerfile-frontend"
+        if link.exists() or link.is_symlink():
+            if str(link) == target or link.is_symlink() and os.readlink(link) == target:
+                return
+            raise ValueError("frontend already has a dockerfile-frontend entrypoint with a conflicting OCI config")
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(target)
+
+
 def _prove_local_base_layouts(
     *,
     definition: Path,
@@ -1122,8 +1265,13 @@ def _prove_local_base_layouts(
     source_commit: str | None,
     source_tree_digest: str | None,
     definition_text: str | None = None,
+    sealed_root: Path | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     references = docker_external_image_references(definition.read_text() if definition_text is None else definition_text, build_args)
+    syntax_references = [build_args["BUILDKIT_SYNTAX"]] if build_args and "BUILDKIT_SYNTAX" in build_args else docker_syntax_references(definition.read_text() if definition_text is None else definition_text)
+    if sealed_root is None:
+        sealed_root = evidence_root / f"{hashlib.sha256(execution_id.encode()).hexdigest()[:24]}.sealed-build-inputs"
+    sealed_root.mkdir(parents=True, exist_ok=True)
     supplied = dict(local_base_layouts or {})
     if set(supplied) != set(references):
         raise ValueError(f"local base layout coverage mismatch: required={references}, supplied={sorted(supplied)}")
@@ -1157,29 +1305,41 @@ def _prove_local_base_layouts(
         local = _json_output(output, f"local Docker base {reference}")
         if not isinstance(local, dict) or local.get("Id") != inspection["config_digest"] or local.get("RootFS", {}).get("Layers") != inspection["diff_ids"]:
             raise ValueError(f"local Docker base identity mismatch for {reference}")
-        build_reference = _docker_manifest_build_reference(inspection["manifest_digest"])
-        pin_execution, _, _, _ = _invoke(
-            [docker, "tag", inspection["config_digest"], build_reference],
-            cwd=cwd,
-            evidence_root=evidence_root,
-            execution_id=f"{execution_id}-base-{index}-pin",
-            acceptance_run_id=acceptance_run_id,
-            parent_execution_id=parent_execution_id,
-            environment=environment,
-            source_commit=source_commit,
-            source_tree_digest=source_tree_digest,
-            runtime_identity=runtime_identity,
-            require_success=True,
-        )
+        build_reference = _docker_manifest_build_reference(inspection["manifest_digest"], execution_id)
+        build_rootfs = sealed_root / f"base-{index}-rootfs"
+        _materialize_oci_rootfs(layout, inspection, build_rootfs)
+        is_frontend = index < len(syntax_references)
+        if is_frontend:
+            _prepare_frontend_rootfs(build_rootfs, inspection["config"])
+            frontend_pin_execution, _, _, _ = _invoke(
+                [docker, "tag", inspection["config_digest"], build_reference],
+                cwd=cwd,
+                evidence_root=evidence_root,
+                execution_id=f"{execution_id}-base-{index}-frontend-pin",
+                acceptance_run_id=acceptance_run_id,
+                parent_execution_id=parent_execution_id,
+                environment=environment,
+                source_commit=source_commit,
+                source_tree_digest=source_tree_digest,
+                runtime_identity=runtime_identity,
+                require_success=True,
+            )
+            executions[f"base_frontend_pin_{index}"] = frontend_pin_execution
+        build_rootfs_digest, build_rootfs_entries = _tree_identity(build_rootfs)
         loader_cache = inspection.get("loader_cache")
         if loader_cache is not None:
             executions[f"base_loader_cache_{index}"] = loader_cache["execution"]
         executions[f"base_inspect_{index}"] = inspect_execution
-        executions[f"base_pin_{index}"] = pin_execution
         records.append({
             "reference": reference,
             "build_reference": build_reference,
-            "pin_execution": pin_execution,
+            "build_context": None if is_frontend else f"{build_reference}={build_rootfs}",
+            "build_rootfs_path": str(build_rootfs),
+            "build_rootfs_digest": build_rootfs_digest,
+            "build_rootfs_entries": build_rootfs_entries,
+            "frontend": is_frontend,
+            "frontend_pin_execution": frontend_pin_execution if is_frontend else None,
+            "config": inspection["config"],
             "oci_layout_path": str(layout),
             "oci_layout_digest": layout_digest,
             "image_manifest_digest": inspection["manifest_digest"],
@@ -1195,44 +1355,128 @@ def _prove_local_base_layouts(
     return records, executions
 
 
-def _inspect_local_base_alias(
+def _verify_build_context_absence(
     *,
     entry: Mapping[str, Any],
     index: int,
-    phase: str,
     docker: str,
     cwd: Path,
     evidence_root: Path,
     execution_id: str,
     acceptance_run_id: str,
-    parent_execution_id: str | None,
     environment: dict[str, str],
     runtime_identity: dict[str, Any],
     source_commit: str | None,
     source_tree_digest: str | None,
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> dict[str, Any]:
+    execution, _, _, stderr = _invoke(
+        [docker, "image", "inspect", entry["build_reference"]],
+        cwd=cwd,
+        evidence_root=evidence_root,
+        execution_id=f"{execution_id}-base-{index}-context-absence",
+        acceptance_run_id=acceptance_run_id,
+        parent_execution_id=execution_id,
+        environment=environment,
+        source_commit=source_commit,
+        source_tree_digest=source_tree_digest,
+        runtime_identity=runtime_identity,
+        require_success=False,
+    )
+    if execution["exit_code"] == 0:
+        raise ValueError(f"generated build context was retagged: {entry['build_reference']}")
+    if b"No such image:" not in stderr or entry["build_reference"].encode() not in stderr:
+        raise ValueError(f"cannot establish generated build context absence for {entry['build_reference']}: {stderr.decode('utf-8', errors='replace')}")
+    return execution
+
+
+def _inspect_frontend_alias(
+    *,
+    entry: Mapping[str, Any],
+    index: int,
+    docker: str,
+    cwd: Path,
+    evidence_root: Path,
+    execution_id: str,
+    acceptance_run_id: str,
+    environment: dict[str, str],
+    runtime_identity: dict[str, Any],
+    source_commit: str | None,
+    source_tree_digest: str | None,
+) -> dict[str, Any]:
     execution, evidence, output, _ = _invoke(
         [docker, "image", "inspect", "--format", "{{json .}}", entry["build_reference"]],
         cwd=cwd,
         evidence_root=evidence_root,
-        execution_id=f"{execution_id}-base-{index}-{phase}-pin-inspect",
+        execution_id=f"{execution_id}-base-{index}-frontend-inspect",
         acceptance_run_id=acceptance_run_id,
-        parent_execution_id=parent_execution_id,
+        parent_execution_id=execution_id,
         environment=environment,
         source_commit=source_commit,
         source_tree_digest=source_tree_digest,
         runtime_identity=runtime_identity,
         require_success=True,
     )
-    local = _json_output(output, f"{phase} local base alias {entry['build_reference']}")
+    local = _json_output(output, f"post-build frontend alias {entry['build_reference']}")
     if not isinstance(local, dict) or local.get("Id") != entry["image_config_digest"] or local.get("RootFS", {}).get("Layers") != entry["diff_ids"]:
-        raise ValueError(f"{phase} local base alias identity mismatch for {entry['build_reference']}")
+        raise ValueError(f"post-build frontend alias identity mismatch for {entry['build_reference']}")
     return {
         "execution": execution,
         "stdout_path": evidence["terminal"]["stdout_path"],
         "stdout_digest": evidence["terminal"]["stdout_digest"],
         "local_inspection": local,
-    }, execution
+    }
+
+
+def _verify_frontend_tag_events(
+    *,
+    entry: Mapping[str, Any],
+    index: int,
+    docker: str,
+    cwd: Path,
+    evidence_root: Path,
+    execution_id: str,
+    acceptance_run_id: str,
+    environment: dict[str, str],
+    runtime_identity: dict[str, Any],
+    source_commit: str | None,
+    source_tree_digest: str | None,
+    build_execution: Mapping[str, Any],
+) -> dict[str, Any]:
+    def timestamp(value: int) -> str:
+        return f"{value // 1_000_000_000}.{value % 1_000_000_000:09d}"
+
+    pin_invocation = json.loads(Path(entry["frontend_pin_execution"]["invocation_path"]).read_text())
+    execution, evidence, output, _ = _invoke(
+        [
+            docker, "events", "--since", timestamp(pin_invocation["started_wall_ns"]),
+            "--until", timestamp(build_execution["terminal"]["ended_wall_ns"]),
+            "--filter", "type=image", "--filter", "event=tag", "--format", "{{json .}}",
+        ],
+        cwd=cwd,
+        evidence_root=evidence_root,
+        execution_id=f"{execution_id}-base-{index}-frontend-events",
+        acceptance_run_id=acceptance_run_id,
+        parent_execution_id=execution_id,
+        environment=environment,
+        source_commit=source_commit,
+        source_tree_digest=source_tree_digest,
+        runtime_identity=runtime_identity,
+        require_success=True,
+    )
+    events = [json.loads(line) for line in output.splitlines()]
+    matching = [
+        event for event in events
+        if isinstance(event, dict)
+        and (event.get("Actor") or {}).get("Attributes", {}).get("name") in {entry["build_reference"], entry["build_reference"] + ":latest"}
+    ]
+    if len(matching) != 1 or matching[0].get("Action") != "tag" or (matching[0].get("Actor") or {}).get("ID") != entry["image_config_digest"]:
+        raise ValueError(f"generated frontend alias was retagged during the build: {entry['build_reference']}")
+    return {
+        "execution": execution,
+        "stdout_path": evidence["terminal"]["stdout_path"],
+        "stdout_digest": evidence["terminal"]["stdout_digest"],
+        "events": matching,
+    }
 
 
 def _verify_local_builder(
@@ -1358,22 +1602,14 @@ def build_image(
         source_commit=source_commit,
         source_tree_digest=source_tree_digest,
         definition_text=definition_text,
+        sealed_root=sealed_root,
     )
     runtime_executions.update(base_executions)
     target_stage = docker_target_stage(definition_text, build_args, target)
-    sealed_definition_text, sealed_build_args = docker_pin_build_definition(definition_text, build_args, local_base_inputs)
+    sealed_definition_text, sealed_build_args = docker_pin_build_definition(definition_text, build_args, local_base_inputs, execution_id)
     sealed_definition = sealed_root / "definition.Dockerfile"
     sealed_definition.write_bytes(sealed_definition_text.encode())
     sealed_definition_digest = file_digest(sealed_definition)
-    for index, entry in enumerate(local_base_inputs):
-        proof, execution = _inspect_local_base_alias(
-            entry=entry, index=index, phase="pre", docker=docker, cwd=cwd,
-            evidence_root=evidence_root, execution_id=execution_id, acceptance_run_id=acceptance_run_id,
-            parent_execution_id=parent_execution_id, environment=environment_map, runtime_identity=runtime_identity,
-            source_commit=source_commit, source_tree_digest=source_tree_digest,
-        )
-        entry["pre_build_inspection"] = proof
-        runtime_executions[f"base_pin_pre_{index}"] = execution
     argv = [
         docker, "buildx", "build", "--network=none", "--pull=false",
         "--output", f"type=oci,dest={archive}", "--tag", image_reference,
@@ -1381,6 +1617,9 @@ def build_image(
     ]
     if builder is not None:
         argv.extend(["--builder", builder])
+    for entry in local_base_inputs:
+        if not entry["frontend"]:
+            argv.extend(["--build-context", entry["build_context"]])
     for key, value in sorted(sealed_build_args.items()):
         if not key or not isinstance(value, str):
             raise ValueError("build args require nonempty names and string values")
@@ -1390,7 +1629,7 @@ def build_image(
     if platform is not None:
         argv.extend(["--platform", platform])
     argv.append(str(sealed_context))
-    build_execution, _, _, build_stderr = _invoke(
+    build_execution, build_evidence, _, build_stderr = _invoke(
         argv,
         cwd=cwd,
         evidence_root=evidence_root,
@@ -1409,14 +1648,29 @@ def build_image(
             f"stderr is bound by {build_execution['terminal_path']}: {build_stderr.decode('utf-8', errors='replace')[-4000:]}"
         )
     for index, entry in enumerate(local_base_inputs):
-        proof, execution = _inspect_local_base_alias(
-            entry=entry, index=index, phase="post", docker=docker, cwd=cwd,
-            evidence_root=evidence_root, execution_id=execution_id, acceptance_run_id=acceptance_run_id,
-            parent_execution_id=execution_id, environment=environment_map, runtime_identity=runtime_identity,
-            source_commit=source_commit, source_tree_digest=source_tree_digest,
-        )
-        entry["post_build_inspection"] = proof
-        runtime_executions[f"base_pin_post_{index}"] = execution
+        if _tree_identity(Path(entry["build_rootfs_path"]))[0] != entry["build_rootfs_digest"]:
+            raise ValueError(f"sealed build rootfs changed during the build: {entry['build_rootfs_path']}")
+        if entry["frontend"]:
+            entry["frontend_inspection"] = _inspect_frontend_alias(
+                entry=entry, index=index, docker=docker, cwd=cwd, evidence_root=evidence_root,
+                execution_id=execution_id, acceptance_run_id=acceptance_run_id, environment=environment_map,
+                runtime_identity=runtime_identity, source_commit=source_commit, source_tree_digest=source_tree_digest,
+            )
+            runtime_executions[f"base_frontend_inspect_{index}"] = entry["frontend_inspection"]["execution"]
+            entry["frontend_events"] = _verify_frontend_tag_events(
+                entry=entry, index=index, docker=docker, cwd=cwd, evidence_root=evidence_root,
+                execution_id=execution_id, acceptance_run_id=acceptance_run_id, environment=environment_map,
+                runtime_identity=runtime_identity, source_commit=source_commit, source_tree_digest=source_tree_digest,
+                build_execution=build_evidence,
+            )
+            runtime_executions[f"base_frontend_events_{index}"] = entry["frontend_events"]["execution"]
+        else:
+            entry["context_absence_execution"] = _verify_build_context_absence(
+                entry=entry, index=index, docker=docker, cwd=cwd, evidence_root=evidence_root,
+                execution_id=execution_id, acceptance_run_id=acceptance_run_id, environment=environment_map,
+                runtime_identity=runtime_identity, source_commit=source_commit, source_tree_digest=source_tree_digest,
+            )
+            runtime_executions[f"base_context_absence_{index}"] = entry["context_absence_execution"]
     if _tree_identity(context)[0] != context_digest or file_digest(definition) != definition_digest:
         raise ValueError("OCI build context or definition changed during the build")
     if _tree_identity(sealed_context)[0] != sealed_context_digest or file_digest(sealed_definition) != sealed_definition_digest:
@@ -1543,6 +1797,8 @@ def _seal_directory_mounts(mounts: Iterable[Mapping[str, Any]], evidence_root: P
             else:
                 shutil.copy2(source, staging)
                 sealed_digest = file_digest(staging)
+            if sealed_digest != original_digest:
+                raise ValueError(f"sealed mount snapshot identity changed during initial sealing for {source}")
             staging.rename(snapshot)
             identity_path.write_text(json.dumps({
                 "original_source": str(source),
@@ -2759,8 +3015,9 @@ def _run_container(
             )
     _assert_mounts_unchanged(normalized_mounts)
     inspection = observed.get("inspection")
-    if inspection is not None and not observed["confinement_verified"]:
-        raise ValueError(f"inspected container failed confinement verification: {observed.get('inspect_error')}")
+    if not observed["confinement_verified"]:
+        detail = observed.get("inspect_error") or observed.get("discovery_error") or "no verified container inspection"
+        raise ValueError(f"inspected container failed confinement verification: {detail}")
     actual_command = effective_command
     actual_environment = effective_environment
     actual_working_dir = effective_working_dir
@@ -3188,23 +3445,18 @@ def build_image_classic(
         source_commit=source_commit,
         source_tree_digest=source_tree_digest,
         definition_text=definition_text,
+        sealed_root=sealed_root,
     )
     runtime_executions.update(base_executions)
-    sealed_definition_text, sealed_build_args = docker_pin_build_definition(definition_text, {}, local_base_inputs)
+    sealed_definition_text, sealed_build_args = docker_pin_build_definition(definition_text, {}, local_base_inputs, execution_id)
     sealed_definition = sealed_root / "definition.Dockerfile"
     sealed_definition.write_bytes(sealed_definition_text.encode())
     sealed_definition_digest = file_digest(sealed_definition)
-    for index, entry in enumerate(local_base_inputs):
-        proof, execution = _inspect_local_base_alias(
-            entry=entry, index=index, phase="pre", docker=docker, cwd=cwd,
-            evidence_root=evidence_root, execution_id=execution_id, acceptance_run_id=acceptance_run_id,
-            parent_execution_id=parent_execution_id, environment=environment_map, runtime_identity=runtime_identity,
-            source_commit=source_commit, source_tree_digest=source_tree_digest,
-        )
-        entry["pre_build_inspection"] = proof
-        runtime_executions[f"base_pin_pre_{index}"] = execution
     iid_path = _require_new_output(evidence_root / f"{hashlib.sha256(execution_id.encode()).hexdigest()[:24]}.iid", "classic image ID")
     argv = [docker, "build", "--network=none", "--pull=false", "--file", str(sealed_definition), "--tag", image_reference, "--iidfile", str(iid_path)]
+    for entry in local_base_inputs:
+        if not entry["frontend"]:
+            argv.extend(["--build-context", entry["build_context"]])
     for key, value in sorted(sealed_build_args.items()):
         if not key or not isinstance(value, str):
             raise ValueError("build args require nonempty names and string values")
@@ -3212,7 +3464,7 @@ def build_image_classic(
     if platform is not None:
         argv.extend(["--platform", platform])
     argv.append(str(sealed_context))
-    build_execution, _, _, build_stderr = _invoke(
+    build_execution, build_evidence, _, build_stderr = _invoke(
         argv,
         cwd=cwd,
         evidence_root=evidence_root,
@@ -3228,14 +3480,29 @@ def build_image_classic(
     if build_execution["exit_code"] != 0:
         raise RuntimeError(f"classic Docker build failed: {build_stderr.decode('utf-8', errors='replace')[-4000:]}")
     for index, entry in enumerate(local_base_inputs):
-        proof, execution = _inspect_local_base_alias(
-            entry=entry, index=index, phase="post", docker=docker, cwd=cwd,
-            evidence_root=evidence_root, execution_id=execution_id, acceptance_run_id=acceptance_run_id,
-            parent_execution_id=execution_id, environment=environment_map, runtime_identity=runtime_identity,
-            source_commit=source_commit, source_tree_digest=source_tree_digest,
-        )
-        entry["post_build_inspection"] = proof
-        runtime_executions[f"base_pin_post_{index}"] = execution
+        if _tree_identity(Path(entry["build_rootfs_path"]))[0] != entry["build_rootfs_digest"]:
+            raise ValueError(f"sealed build rootfs changed during the build: {entry['build_rootfs_path']}")
+        if entry["frontend"]:
+            entry["frontend_inspection"] = _inspect_frontend_alias(
+                entry=entry, index=index, docker=docker, cwd=cwd, evidence_root=evidence_root,
+                execution_id=execution_id, acceptance_run_id=acceptance_run_id, environment=environment_map,
+                runtime_identity=runtime_identity, source_commit=source_commit, source_tree_digest=source_tree_digest,
+            )
+            runtime_executions[f"base_frontend_inspect_{index}"] = entry["frontend_inspection"]["execution"]
+            entry["frontend_events"] = _verify_frontend_tag_events(
+                entry=entry, index=index, docker=docker, cwd=cwd, evidence_root=evidence_root,
+                execution_id=execution_id, acceptance_run_id=acceptance_run_id, environment=environment_map,
+                runtime_identity=runtime_identity, source_commit=source_commit, source_tree_digest=source_tree_digest,
+                build_execution=build_evidence,
+            )
+            runtime_executions[f"base_frontend_events_{index}"] = entry["frontend_events"]["execution"]
+        else:
+            entry["context_absence_execution"] = _verify_build_context_absence(
+                entry=entry, index=index, docker=docker, cwd=cwd, evidence_root=evidence_root,
+                execution_id=execution_id, acceptance_run_id=acceptance_run_id, environment=environment_map,
+                runtime_identity=runtime_identity, source_commit=source_commit, source_tree_digest=source_tree_digest,
+            )
+            runtime_executions[f"base_context_absence_{index}"] = entry["context_absence_execution"]
     if _tree_identity(context)[0] != context_digest or file_digest(definition) != definition_digest:
         raise ValueError("OCI build context or definition changed during the build")
     if _tree_identity(sealed_context)[0] != sealed_context_digest or file_digest(sealed_definition) != sealed_definition_digest:
