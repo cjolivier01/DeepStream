@@ -703,27 +703,23 @@ def docker_stages(text: str, build_args: Mapping[str, str] | None = None, requir
 
 
 def docker_syntax_references(text: str) -> list[str]:
+    text = text.lstrip("\ufeff")
+    shebang = re.match(r"\A#![^\n]*(?:\r?\n|$)", text)
+    if shebang is not None:
+        text = text[shebang.end():]
+    if text.lstrip().startswith("{"):
+        try:
+            document = json.loads(text)
+        except json.JSONDecodeError as error:
+            raise ValueError("invalid JSON frontend directive") from error
+        if not isinstance(document, dict) or not isinstance(document.get("syntax"), str) or not document["syntax"]:
+            raise ValueError("invalid JSON frontend directive")
+        return [document["syntax"]]
     references = []
-    first_line = True
-    for line in text.lstrip("\ufeff").splitlines():
+    for line in text.splitlines():
         stripped = line.strip()
         if not stripped:
             break
-        if stripped.startswith("#!"):
-            if first_line:
-                first_line = False
-                continue
-            break
-        first_line = False
-        if stripped.startswith("{"):
-            try:
-                document = json.loads(stripped)
-            except json.JSONDecodeError as error:
-                raise ValueError("invalid JSON frontend directive") from error
-            if not isinstance(document, dict) or not isinstance(document.get("syntax"), str) or not document["syntax"]:
-                raise ValueError("invalid JSON frontend directive")
-            references.append(document["syntax"])
-            continue
         match = re.fullmatch(r"(?i)(?:#|//)\s*syntax\s*=\s*(.+)", stripped)
         if match is not None:
             try:

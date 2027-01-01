@@ -32,7 +32,7 @@ from scripts.rocm_binary_evidence import inspect_archive, inspect_elf_bytes, ins
 from scripts.rocm_config import canonicalize_configuration, canonicalize_pair, canonicalizer_digest
 from scripts.rocm_execution import compiler_argument_inputs, execute, read_activity_trace, validate_activity_executions, validate_execution_record
 from scripts.rocm_acceptance import run_production
-from scripts.rocm_oci_runtime import _docker_archive_from_oci, _docker_userns_remapping, _prepare_oci_archive_layout, _probe_events, _tree_identity, _verify_inspected_confinement, _verify_inspected_container_identity, _verify_userns_confinement, build_image, build_image_classic, docker_external_image_references, docker_stages, docker_target_stage, run_container, run_host_driver_confinement
+from scripts.rocm_oci_runtime import _docker_archive_from_oci, _docker_userns_remapping, _prepare_oci_archive_layout, _probe_events, _tree_identity, _verify_inspected_confinement, _verify_inspected_container_identity, _verify_userns_confinement, build_image, build_image_classic, docker_external_image_references, docker_stages, docker_syntax_references, docker_target_stage, run_container, run_host_driver_confinement
 from scripts.rocm_oci_evidence import _apply_layer, _final_regular_content, inspect_oci_layout
 from scripts.rocm_numerical import _hota_assignments, _match_frame, _structured_field_datatypes, _tracker_backend, _tracker_records, _validate_structured_values, compute_metric
 from scripts.rocm_loader import loader_dependencies, resolve_library
@@ -5503,12 +5503,32 @@ def test_failed_close_range_preserves_prior_unshare(tmp_path, flags):
         '101 fchdir(5) = 0\n'
         '101 openat(AT_FDCWD, "escaped", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 6\n'
     )
-    if kind == "exec":
-        with pytest.raises(ValueError, match="interleaved unfinished descriptor mutation"):
-            read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
-        return
     result = read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
     assert result["outputs"] == [str(outside / "escaped")]
+
+
+@pytest.mark.parametrize("syscall", ["open", "openat", "openat2", "creat"])
+def test_unfinished_open_with_descriptor_replacement_fails_closed(tmp_path, syscall):
+    method = tmp_path / "method"
+    outside = tmp_path / "outside"
+    method.mkdir()
+    outside.mkdir()
+    trace = tmp_path / f"unfinished-{syscall}-replacement.strace"
+    arguments = {
+        "open": f'"{method}", O_RDONLY|O_DIRECTORY',
+        "openat": f'AT_FDCWD, "{method}", O_RDONLY|O_DIRECTORY',
+        "openat2": f'AT_FDCWD, "{method}", {{flags=O_RDONLY|O_DIRECTORY}}, 24',
+        "creat": f'"{method}", 0666',
+    }
+    trace.write_text(
+        f'100 openat(AT_FDCWD, "{outside}", O_RDONLY|O_DIRECTORY) = 3\n'
+        '100 clone(child_stack=NULL, flags=CLONE_FILES|SIGCHLD) = 101\n'
+        f'100 {syscall}({arguments[syscall]} <unfinished ...>\n'
+        '101 dup2(3, 4) = 4\n'
+        f'100 <... {syscall} resumed>) = 4\n'
+    )
+    with pytest.raises(ValueError, match="interleaved unfinished descriptor mutation"):
+        read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
 
 
 def test_delayed_vfork_preserves_child_state(tmp_path):
@@ -11204,7 +11224,7 @@ def test_external_image_arguments_follow_stage_scope_and_heredocs():
 
 def test_docker_syntax_preserves_token_and_stage_identity():
     assert docker_external_image_references("# syntax=debian:12\nFROM scratch\n") == ["debian:12"]
-    assert docker_external_image_references('{"syntax":"debian:12"}\nFROM scratch\n') == ["debian:12"]
+    assert docker_external_image_references('{"syntax":"debian:12"}\n') == ["debian:12"]
     assert docker_external_image_references("\ufeff# syntax=debian:12 # comment\nFROM scratch\n") == ["debian:12"]
     assert docker_external_image_references("// syntax=debian:12\nFROM scratch\n") == ["debian:12"]
     assert docker_external_image_references("#!/usr/bin/env dockerfile\n# syntax=debian:12\nFROM scratch\n") == ["debian:12"]
@@ -11349,7 +11369,11 @@ def test_json_frontend_directive_requires_local_proof(tmp_path):
     application = context / "deepstream-app"
     application.write_bytes(_static_app_fixture("amd"))
     application.chmod(0o755)
-    (context / "Dockerfile").write_text('{"syntax":"debian:12"}\nFROM scratch\n')
+    (context / "Dockerfile").write_text('\n  {\n    "syntax": "debian:12"\n  }\n')
+    assert docker_syntax_references('\n  {"syntax":"registry.invalid/frontend:1"}\n') == ["registry.invalid/frontend:1"]
+    assert docker_syntax_references('#!/usr/bin/env dockerfile\n\t{"syntax":"registry.invalid/frontend:2"}\n') == ["registry.invalid/frontend:2"]
+    with pytest.raises(ValueError, match="invalid JSON frontend directive"):
+        docker_syntax_references('{"syntax":"debian:12"}\nFROM scratch\n')
     with pytest.raises(ValueError, match="local base layout coverage mismatch"):
         build_image_classic(
             context_path=context,
@@ -12066,7 +12090,7 @@ def test_rocprofiler_accepts_same_device_d2d_and_rejects_cross_device(copy_kind)
             "buffer_records": {
                 "hip_api": [
                     {"operation": 0, "thread_id": 101, "args": [{"name": "deviceId", "value": "0"}], "retval": 0, "correlation_id": {"internal": 0}, "start_timestamp": 1, "end_timestamp": 2},
-                    {"operation": 1, "thread_id": 101, "args": [{"name": "kind", "value": copy_kind}, {"name": "srcDevice", "value": "0"}, {"name": "dstDevice", "value": "0"}], "retval": 0, "correlation_id": {"internal": 1}, "start_timestamp": 3, "end_timestamp": 4},
+                    {"operation": 1, "thread_id": 101, "args": [{"name": "kind", "value": copy_kind}, {"name": "srcDevice", "value": "0"}, {"name": "dstDevice", "value": "0"}], "retval": {"uint64_t_retval": 0}, "correlation_id": {"internal": 1}, "start_timestamp": 3, "end_timestamp": 4},
                 ],
                 "memcpy": [{"agent_id": {"handle": 1}, "correlation_id": {"internal": 1}, "start_timestamp": 4, "end_timestamp": 5, "status": "COMPLETE"}],
                 "kernel_dispatch": [],
@@ -12091,10 +12115,11 @@ def test_rocprofiler_accepts_same_device_d2d_and_rejects_cross_device(copy_kind)
     with pytest.raises(ParityError, match="D2D source/destination device mismatch"):
         _parse_rocprof_activity(cross, device, "test-host", "test-machine")
     for index in (0, 1):
-        failed = copy.deepcopy(document)
-        failed["rocprofiler-sdk-tool"][0]["buffer_records"]["hip_api"][index]["retval"] = 1
-        with pytest.raises(ParityError, match="rocprofiler HIP operation failed"):
-            _parse_rocprof_activity(failed, device, "test-host", "test-machine")
+        for retval in (1, {"uint64_t_retval": 1}, {"uint64_t_retval": 0, "extra": 0}, {}):
+            failed = copy.deepcopy(document)
+            failed["rocprofiler-sdk-tool"][0]["buffer_records"]["hip_api"][index]["retval"] = retval
+            with pytest.raises(ParityError, match="rocprofiler HIP operation failed"):
+                _parse_rocprof_activity(failed, device, "test-host", "test-machine")
     incomplete = copy.deepcopy(document)
     incomplete["rocprofiler-sdk-tool"][0]["buffer_records"]["memcpy"] = []
     with pytest.raises(ParityError, match="async activity completion missing"):
@@ -12297,7 +12322,9 @@ def test_workload_gpu_activity_binds_profiler_process(tmp_path):
     _check_workload_gpu_activity(data)
     invalid = copy.deepcopy(data)
     invalid_activity = invalid["components"][0]["validation_runs"][0]["workload_gpu_activity"]
-    document = json.loads(Path(invalid_activity["path"]).read_text())
+    trace_path = Path(invalid_activity["path"])
+    original_trace = trace_path.read_bytes()
+    document = json.loads(original_trace)
     copy_record = next(
         record for record in document["rocprofiler-sdk-tool"][0]["buffer_records"]["hip_api"]
         if any(argument.get("name") == "kind" and argument.get("value") == "DeviceToHost" for argument in record.get("args", []))
@@ -12305,13 +12332,10 @@ def test_workload_gpu_activity_binds_profiler_process(tmp_path):
     copy_record["thread_id"] += 1
     Path(invalid_activity["path"]).write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
     invalid_activity["digest"] = "sha256:" + hashlib.sha256(Path(invalid_activity["path"]).read_bytes()).hexdigest()
-    _, worker_records = _parse_rocprof_activity(document, device, probe["host"], probe["host_id"])
-    assert worker_records and any(record["thread_id"] != record["process_id"] for record in worker_records)
-    invalid_activity["records"] = worker_records
-    activity["digest"] = invalid_activity["digest"]
-    activity["records"] = worker_records
-    _check_workload_gpu_activity(invalid)
-    trace_document = json.loads(Path(activity["path"]).read_text())
+    with pytest.raises(ParityError, match="copy device association missing"):
+        _parse_rocprof_activity(document, device, probe["host"], probe["host_id"])
+    trace_path.write_bytes(original_trace)
+    trace_document = json.loads(original_trace)
     host_only = copy.deepcopy(trace_document)
     tool = host_only["rocprofiler-sdk-tool"][0]
     operations = next(entry["operations"] for entry in tool["strings"]["buffer_records"] if entry["kind"] == "HIP_RUNTIME_API")
@@ -13978,6 +14002,101 @@ def test_http_dynamic_urls_and_custom_stream_methods():
     )
     _, downloads = _python_dynamic_inventory("ambiguous_dynamic_stream.py", ambiguous)
     assert [(download["url"], download["expression"]) for download in downloads] == [(None, "get_url()"), (None, "U")]
+
+
+def test_http_factory_bound_methods_preserve_receiver():
+    source = (
+        "import httpx\n"
+        "def http_client_factory():\n"
+        "    return httpx.Client()\n"
+        "get = http_client_factory().get\n"
+        "get('https://example.invalid/factory-get.bin')\n"
+        "request = http_client_factory().request\n"
+        "request('GET', 'https://example.invalid/factory-request.bin')\n"
+        "stream = http_client_factory().stream\n"
+        "stream('GET', 'https://example.invalid/factory-stream.bin')\n"
+    )
+    _, downloads = _python_dynamic_inventory("factory_bound_methods.py", source)
+    assert [download["url"] for download in downloads] == [
+        "https://example.invalid/factory-get.bin",
+        "https://example.invalid/factory-request.bin",
+        "https://example.invalid/factory-stream.bin",
+    ]
+
+
+def test_http_ambiguous_receivers_preserve_custom_stream_method():
+    source = (
+        "import httpx\n"
+        "class Wrapper:\n"
+        "    pass\n"
+        "c = httpx.Client() if flag else Wrapper()\n"
+        "c.stream(M, MODEL_URL)\n"
+        "c.stream(U, timeout)\n"
+        "deferred = httpx.Client()\n"
+        "def cleanup():\n"
+        "    global deferred\n"
+        "    deferred = Wrapper()\n"
+        "cleanup()\n"
+        "deferred.stream(M, MODEL_URL)\n"
+        "def outer():\n"
+        "    c = httpx.Client()\n"
+        "    def cleanup_inner():\n"
+        "        nonlocal c\n"
+        "        c = Wrapper()\n"
+        "    cleanup_inner()\n"
+        "    c.stream(M, MODEL_URL)\n"
+    )
+    _, downloads = _python_dynamic_inventory("ambiguous_stream_methods.py", source)
+    assert [(download["url"], download["expression"]) for download in downloads] == [
+        (None, "MODEL_URL"),
+        (None, "U"),
+        (None, "MODEL_URL"),
+        (None, "MODEL_URL"),
+    ]
+
+
+def test_http_factory_stream_preserves_url_first_expression():
+    source = (
+        "import httpx\n"
+        "def http_client_factory():\n"
+        "    return httpx.Client()\n"
+        "http_client_factory().stream(value, 'https://reviewed.example/optional')\n"
+        "resolve().stream(U, timeout)\n"
+        "http_client_factory().stream(get_method(), MODEL_URL)\n"
+    )
+    _, downloads = _python_dynamic_inventory("factory_url_first_stream.py", source)
+    assert [(download["url"], download["expression"]) for download in downloads] == [
+        (None, "value"),
+        (None, "U"),
+        (None, "MODEL_URL"),
+    ]
+    literal_source = "http_client_factory().stream(U, 'https://reviewed.example/optional')\n"
+    _, downloads = _python_dynamic_inventory("factory_optional_url.py", literal_source)
+    assert [(download["url"], download["expression"]) for download in downloads] == [(None, "U")]
+
+
+def test_http_request_method_expression_does_not_become_url():
+    source = (
+        "import requests\n"
+        "fetch = requests.request if flag else requests.get\n"
+        "fetch(get_method(), MODEL_URL)\n"
+        "fetch(PAYLOAD_URL)\n"
+    )
+    _, downloads = _python_dynamic_inventory("request_method_expression.py", source)
+    assert [(download["url"], download["expression"]) for download in downloads] == [
+        (None, "MODEL_URL"),
+        (None, "PAYLOAD_URL"),
+    ]
+    unsupported = (
+        "import requests\n"
+        "fetch = requests.request if flag else requests.get\n"
+        "fetch('not a method', MODEL_URL)\n"
+    )
+    _, downloads = _python_dynamic_inventory("request_non_method_literal.py", unsupported)
+    assert {(download["url"], download["expression"]) for download in downloads} == {
+        (None, "MODEL_URL"),
+        ("not a method", "'not a method'"),
+    }
 
 
 def test_http_aliases_reanalyze_module_and_converge_competing_writers():

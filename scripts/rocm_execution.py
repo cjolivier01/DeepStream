@@ -818,7 +818,7 @@ def read_activity_trace(
     }
     path_mutations = {"chdir", "fchdir", "unshare", "rename", "renameat", "renameat2", "link", "linkat", "symlink", "symlinkat", "unlink", "unlinkat", "rmdir", "mkdir", "mkdirat", "mknod", "mknodat", "utime", "fchmodat2"}
     path_resolution = {"open", "openat", "openat2", "creat", "execve", "execveat", "stat", "lstat", "newfstatat", "fstatat64", "statx", "chdir", "fchdir", "truncate", "chmod", "chown", "lchown", "fchmodat", "fchmodat2", "fchownat", "utimensat", "utimes", "utime", "setxattr", "lsetxattr", "removexattr", "lremovexattr"}
-    descriptor_mutations = {"close", "close_range", "dup", "dup2", "dup3", "fcntl", "fchmod", "fchown", "ftruncate", "futimens", "futimes", "fsetxattr", "fremovexattr", "utimensat", "execve", "execveat", "unshare"}
+    descriptor_mutations = {"open", "openat", "openat2", "creat", "close", "close_range", "dup", "dup2", "dup3", "fcntl", "fchmod", "fchown", "ftruncate", "futimens", "futimes", "fsetxattr", "fremovexattr", "utimensat", "execve", "execveat", "unshare"}
     for line in Path(path).read_text().splitlines():
         pid_prefix = re.match(r"^\[pid\s+(\d+)\]\s+(.+)$", line)
         if pid_prefix is not None:
@@ -828,7 +828,7 @@ def read_activity_trace(
             resumed_key = re.match(r"^(\d+)\s+<\.\.\.\s+([A-Za-z0-9_]+)\s+resumed>", line)
             if resumed_key is None or (resumed_key.group(1), resumed_key.group(2)) not in blocked_descriptors:
                 operation = re.match(r"^\d+\s+(?:<\.\.\.\s+)?([A-Za-z0-9_]+)", line)
-                if any(key[1] not in {"execve", "execveat"} for key in blocked_descriptors) or (operation is not None and operation.group(1) in descriptor_mutations):
+                if operation is not None and operation.group(1) in descriptor_mutations:
                     raise ValueError("interleaved unfinished descriptor mutation has ambiguous descriptor state")
         blocked = {key for key in pending if key[1] in path_mutations}
         if blocked:
