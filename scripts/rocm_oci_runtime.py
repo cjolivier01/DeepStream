@@ -324,6 +324,123 @@ def _image_reference_annotations(inspection: dict[str, Any]) -> list[str]:
     return inspection["image_reference_annotations"]
 
 
+def docker_stages(text: str, build_args: Mapping[str, str] | None = None, require_resolved: bool = False) -> list[dict[str, Any]]:
+    global_arguments: dict[str, str | None] = {}
+    stages = []
+    aliases = {}
+    for match in re.finditer(r"(?m)^\s*(ARG|FROM)\s+(.+)$", text):
+        instruction, declaration = match.group(1), match.group(2)
+        if instruction == "ARG":
+            if stages:
+                continue
+            name, separator, default = declaration.split()[0].partition("=")
+            name = name.strip()
+            if re.fullmatch(r"[A-Za-z_]\w*", name) is None or (separator and not default):
+                raise ValueError(f"unsupported ARG declaration in {match.group(0)!r}")
+            global_arguments[name] = default if separator else global_arguments.get(name)
+            continue
+        tokens = declaration.split()
+        while tokens and tokens[0].startswith("--"):
+            flag = tokens.pop(0)
+            if not (flag.startswith("--platform=") or flag == "--platform"):
+                raise ValueError(f"unsupported FROM flag in {match.group(0)!r}")
+            if flag == "--platform":
+                if not tokens:
+                    raise ValueError(f"missing FROM platform value in {match.group(0)!r}")
+                tokens.pop(0)
+        if not tokens:
+            continue
+
+        arguments = {**global_arguments, **(build_args or {})}
+
+        def expand(found: re.Match[str]) -> str:
+            name, fallback = found.group(1) or found.group(3), found.group(2)
+            if name in arguments and arguments[name] is not None:
+                return arguments[name]
+            if fallback is not None:
+                return fallback
+            if require_resolved:
+                raise ValueError(f"unresolved FROM expansion for {found.group(0)}")
+            return found.group(0)
+
+        image = re.sub(r"\$\{([A-Za-z_]\w*)(?::-([^}]+))?\}|\$([A-Za-z_]\w*)", expand, tokens[0])
+        if require_resolved and re.search(r"\$\{?[A-Za-z_]", image):
+            raise ValueError(f"unresolved FROM expansion for {tokens[0]}")
+        alias = tokens[2] if len(tokens) >= 3 and tokens[1].upper() == "AS" else None
+        stage = {"offset": match.start(), "image": image, "alias": alias, "base": aliases.get(image)}
+        stages.append(stage)
+        if alias:
+            aliases[alias] = stage
+    return stages
+
+
+def _prove_local_base_layouts(
+    *,
+    definition: Path,
+    build_args: Mapping[str, str] | None,
+    local_base_layouts: Mapping[str, Path] | None,
+    docker: str,
+    cwd: Path,
+    evidence_root: Path,
+    execution_id: str,
+    acceptance_run_id: str,
+    parent_execution_id: str | None,
+    environment: dict[str, str],
+    runtime_identity: dict[str, Any],
+    source_commit: str | None,
+    source_tree_digest: str | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    stages = docker_stages(definition.read_text(), dict(build_args or {}), require_resolved=True)
+    references = list(dict.fromkeys(stage["image"] for stage in stages if stage["base"] is None and stage["image"] != "scratch"))
+    supplied = dict(local_base_layouts or {})
+    if set(supplied) != set(references):
+        raise ValueError(f"local base layout coverage mismatch: required={references}, supplied={sorted(supplied)}")
+    records = []
+    executions = {}
+    for index, reference in enumerate(references):
+        layout = Path(supplied[reference]).resolve(strict=True)
+        layout_digest, _ = _tree_identity(layout)
+        inspection = inspect_oci_layout(layout, execution_context={
+            "evidence_root": evidence_root,
+            "execution_id": f"{execution_id}-base-{index}-layout",
+            "acceptance_run_id": acceptance_run_id,
+            "parent_execution_id": parent_execution_id,
+            "environment": environment,
+            "source_commit": source_commit,
+            "source_tree_digest": source_tree_digest,
+        })
+        inspect_execution, evidence, output, _ = _invoke(
+            [docker, "image", "inspect", "--format", "{{json .}}", reference],
+            cwd=cwd,
+            evidence_root=evidence_root,
+            execution_id=f"{execution_id}-base-{index}-inspect",
+            acceptance_run_id=acceptance_run_id,
+            parent_execution_id=parent_execution_id,
+            environment=environment,
+            source_commit=source_commit,
+            source_tree_digest=source_tree_digest,
+            runtime_identity=runtime_identity,
+            require_success=True,
+        )
+        local = _json_output(output, f"local Docker base {reference}")
+        if not isinstance(local, dict) or local.get("Id") != inspection["config_digest"] or local.get("RootFS", {}).get("Layers") != inspection["diff_ids"]:
+            raise ValueError(f"local Docker base identity mismatch for {reference}")
+        executions[f"base_inspect_{index}"] = inspect_execution
+        records.append({
+            "reference": reference,
+            "oci_layout_path": str(layout),
+            "oci_layout_digest": layout_digest,
+            "image_manifest_digest": inspection["manifest_digest"],
+            "image_config_digest": inspection["config_digest"],
+            "diff_ids": inspection["diff_ids"],
+            "local_inspection": local,
+            "inspection_execution": inspect_execution,
+            "inspection_stdout_path": evidence["terminal"]["stdout_path"],
+            "inspection_stdout_digest": evidence["terminal"]["stdout_digest"],
+        })
+    return records, executions
+
+
 def build_image(
     *,
     context_path: Path,
@@ -339,6 +456,7 @@ def build_image(
     builder: str | None = None,
     image_reference: str | None = None,
     build_args: Mapping[str, str] | None = None,
+    local_base_layouts: Mapping[str, Path] | None = None,
     target: str | None = None,
     platform: str | None = None,
     cwd: Path | None = None,
@@ -371,6 +489,22 @@ def build_image(
         source_commit=source_commit,
         source_tree_digest=source_tree_digest,
     )
+    local_base_inputs, base_executions = _prove_local_base_layouts(
+        definition=definition,
+        build_args=build_args,
+        local_base_layouts=local_base_layouts,
+        docker=docker,
+        cwd=cwd,
+        evidence_root=evidence_root,
+        execution_id=execution_id,
+        acceptance_run_id=acceptance_run_id,
+        parent_execution_id=parent_execution_id,
+        environment=environment_map,
+        runtime_identity=runtime_identity,
+        source_commit=source_commit,
+        source_tree_digest=source_tree_digest,
+    )
+    runtime_executions.update(base_executions)
     argv = [
         docker, "buildx", "build", "--network=none", "--pull=false",
         "--output", f"type=oci,dest={archive}", "--tag", image_reference,
@@ -448,6 +582,7 @@ def build_image(
         "runtime_identity": runtime_identity,
         "builder": builder,
         "build_args": dict(sorted((build_args or {}).items())),
+        "local_base_inputs": local_base_inputs,
         "image_reference": image_reference,
         "image_reference_annotations": references,
         "context_path": str(context),
@@ -780,8 +915,8 @@ def _manifest_from_image_inspection(inspection: Mapping[str, Any]) -> str | None
     return None
 
 
-def _load_oci_descriptors(layout: Path, expected_manifest_digest: str | None, execution_context: dict[str, Any] | None = None) -> dict[str, Any]:
-    return inspect_oci_layout(layout, expected_manifest_digest=expected_manifest_digest, execution_context=execution_context)
+def _load_oci_descriptors(layout: Path, expected_manifest_digest: str | None, execution_context: dict[str, Any] | None = None, expected_image_id: str | None = None) -> dict[str, Any]:
+    return inspect_oci_layout(layout, expected_image_id=expected_image_id, expected_manifest_digest=expected_manifest_digest, execution_context=execution_context)
 
 
 def _read_docker_archive_entry(source: tarfile.TarFile, image: str) -> dict[str, Any] | None:
@@ -967,7 +1102,7 @@ def _discard_docker_legacy_blobs(layout: Path, docker_layers: list[str]) -> list
     return discarded
 
 
-def _prepare_oci_archive_layout(archive: Path, image: str, layout: Path, *, selection_image: str | None = None) -> dict[str, Any] | None:
+def _prepare_oci_archive_layout(archive: Path, image: str, layout: Path, *, selection_image: str | None = None, image_id: str | None = None) -> dict[str, Any] | None:
     with tarfile.open(archive, "r:*") as source:
         docker = _read_docker_archive_entry(source, selection_image or image)
         names = {_archive_member_name(member.name) for member in source.getmembers()}
@@ -1001,6 +1136,9 @@ def _prepare_oci_archive_layout(archive: Path, image: str, layout: Path, *, sele
             manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
             manifest_digest = "sha256:" + hashlib.sha256(manifest_bytes).hexdigest()
             (blobs / manifest_digest.removeprefix("sha256:")).write_bytes(manifest_bytes)
+            annotations = {"org.opencontainers.image.ref.name": image}
+            if image_id is not None:
+                annotations["org.deepstream.image.id"] = image_id
             index = {
                 "schemaVersion": 2,
                 "mediaType": "application/vnd.oci.image.index.v1+json",
@@ -1009,7 +1147,7 @@ def _prepare_oci_archive_layout(archive: Path, image: str, layout: Path, *, sele
                     "digest": manifest_digest,
                     "size": len(manifest_bytes),
                     "platform": {"os": "linux", "architecture": "amd64"},
-                    "annotations": {"org.opencontainers.image.ref.name": image},
+                    "annotations": annotations,
                 }],
             }
             (layout / "index.json").write_bytes(json.dumps(index, sort_keys=True, separators=(",", ":")).encode())
@@ -1029,6 +1167,14 @@ def _prepare_oci_archive_layout(archive: Path, image: str, layout: Path, *, sele
         docker["source_index_digest"] = file_digest(index_path)
         index = json.loads(index_path.read_bytes())
         manifests = index.get("manifests")
+        if image_id is not None:
+            if not isinstance(manifests, list) or len(manifests) != 1 or not isinstance(manifests[0], dict):
+                raise ValueError("cannot bind image id to a non-singular Docker/OCI index")
+            annotations = manifests[0].setdefault("annotations", {})
+            if annotations.get("org.deepstream.image.id") not in {None, image_id}:
+                raise ValueError("Docker/OCI image id annotation conflicts with the selected image id")
+            annotations["org.deepstream.image.id"] = image_id
+            index_path.write_bytes(json.dumps(index, sort_keys=True, separators=(",", ":")).encode())
         docker["index_platform_inferred"] = False
         if (
             isinstance(manifests, list)
@@ -1073,11 +1219,12 @@ def _inspect_oci_archive(
     expected_config_digest: str | None,
     execution_context: dict[str, Any] | None = None,
     output_layout: Path | None = None,
+    image_id: str | None = None,
 ) -> dict[str, Any]:
     identity = hashlib.sha256(execution_id.encode()).hexdigest()[:24]
     layout = _require_new_output(output_layout or evidence_root / f"{identity}.oci-load-layout", "OCI load layout")
-    docker = _prepare_oci_archive_layout(archive, image, layout, selection_image=expected_config_digest)
-    inspection = _load_oci_descriptors(layout, expected_manifest_digest, execution_context)
+    docker = _prepare_oci_archive_layout(archive, image, layout, selection_image=expected_config_digest, image_id=image_id)
+    inspection = _load_oci_descriptors(layout, expected_manifest_digest, execution_context, image_id)
     if expected_config_digest is not None and inspection["config_digest"] != expected_config_digest:
         raise ValueError("OCI load config digest does not match the selected run identity")
     _validate_docker_oci_equivalence(inspection, docker)
@@ -1702,6 +1849,11 @@ def _run_container(
     return result
 
 
+def _docker_container_not_found(exit_code: int, stderr: bytes, container_id: str) -> bool:
+    message = stderr.decode("utf-8", errors="replace")
+    return exit_code != 0 and re.search(rf"No such container:\s*{re.escape(container_id)}(?:\s|$)", message) is not None
+
+
 @wraps(_run_container)
 def run_container(**kwargs: Any) -> dict[str, Any]:
     result = None
@@ -1743,7 +1895,7 @@ def run_container(**kwargs: Any) -> dict[str, Any]:
                 cleanup_errors.append(error)
             cleanup_id = cleanup["execution_id"] if cleanup is not None else _unique_execution_id(execution_id, "container-remove")
             try:
-                absence, _, _, _ = _invoke(
+                absence, _, _, absence_stderr = _invoke(
                     [docker_cli, "container", "inspect", container_id],
                     cwd=Path(kwargs["cwd"]).resolve(strict=True) if kwargs.get("cwd") is not None else evidence_root,
                     evidence_root=evidence_root,
@@ -1755,8 +1907,8 @@ def run_container(**kwargs: Any) -> dict[str, Any]:
                     source_tree_digest=kwargs.get("source_tree_digest"),
                     require_success=False,
                 )
-                if absence["exit_code"] == 0:
-                    raise RuntimeError(f"container {container_id} remains present after cleanup")
+                if not _docker_container_not_found(absence["exit_code"], absence_stderr, container_id):
+                    raise RuntimeError(f"container {container_id} absence was not established after cleanup")
             except Exception as error:
                 cleanup_errors.append(error)
             if result is not None:
@@ -1938,6 +2090,7 @@ def build_image_classic(
     docker: str = "docker",
     image_reference: str | None = None,
     image_id: str | None = None,
+    local_base_layouts: Mapping[str, Path] | None = None,
     platform: str | None = None,
     cwd: Path | None = None,
     source_commit: str | None = None,
@@ -1969,6 +2122,22 @@ def build_image_classic(
         source_commit=source_commit,
         source_tree_digest=source_tree_digest,
     )
+    local_base_inputs, base_executions = _prove_local_base_layouts(
+        definition=definition,
+        build_args={},
+        local_base_layouts=local_base_layouts,
+        docker=docker,
+        cwd=cwd,
+        evidence_root=evidence_root,
+        execution_id=execution_id,
+        acceptance_run_id=acceptance_run_id,
+        parent_execution_id=parent_execution_id,
+        environment=environment_map,
+        runtime_identity=runtime_identity,
+        source_commit=source_commit,
+        source_tree_digest=source_tree_digest,
+    )
+    runtime_executions.update(base_executions)
     iid_path = _require_new_output(evidence_root / f"{hashlib.sha256(execution_id.encode()).hexdigest()[:24]}.iid", "classic image ID")
     argv = [docker, "build", "--network=none", "--pull=false", "--file", str(definition), "--tag", image_reference, "--iidfile", str(iid_path)]
     if platform is not None:
@@ -2028,6 +2197,7 @@ def build_image_classic(
             "source_tree_digest": source_tree_digest,
         },
         output_layout=layout,
+        image_id=image_id,
     )
     inspection = archive_evidence["inspection"]
     manifest_digest = archive_evidence["image_manifest_digest"]
@@ -2062,7 +2232,9 @@ def build_image_classic(
         "runtime_identity": runtime_identity,
         "builder": "docker",
         "build_args": {},
+        "local_base_inputs": local_base_inputs,
         "image_iid": image_iid,
+        "image_id": image_id,
         "iid_path": str(iid_path),
         "iid_digest": file_digest(iid_path),
         "image_reference": image_reference,

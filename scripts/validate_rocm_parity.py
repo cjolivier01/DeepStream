@@ -44,7 +44,7 @@ from scripts.rocm_execution import compiler_argument_inputs, read_activity_trace
 from scripts.rocm_numerical import compute_metric, normalized_elementwise_error, validate_tensor_datatype
 from scripts.rocm_loader import DEFAULT_LIBRARY_PATHS, loader_dependencies, resolve_library
 from scripts.rocm_oci_evidence import _canonical_container_working_dir, inspect_oci_layout
-from scripts.rocm_oci_runtime import _prepare_oci_archive_layout, _tree_identity, _validate_docker_oci_equivalence
+from scripts.rocm_oci_runtime import _denial_observed, _docker_container_not_found, _prepare_oci_archive_layout, _probe_events, _tree_identity, _validate_docker_oci_equivalence, docker_stages
 from scripts.rocm_results import validate_class_scopes, validate_coverage, validate_result_manifest
 
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "docs/design/rocm-parity.schema.json"
@@ -386,6 +386,30 @@ def _profiler_consumers(profiler: dict[str, Any], label: str) -> list[dict[str, 
     return consumers
 
 
+def _check_memory_production(
+    profiler: dict[str, Any],
+    consumers: list[dict[str, Any]],
+    run: dict[str, Any],
+    execution: dict[str, Any],
+    platform: dict[str, Any],
+) -> None:
+    production = profiler.get("production")
+    _fail(isinstance(production, dict), f"memory profiler production identity missing for {run['run_id']}")
+    activity = run.get("workload_gpu_activity")
+    expected_process = str(activity["process_id"]) if activity is not None else str(execution["terminal"]["process_id"])
+    expected_device = (activity or {}).get("device", {}).get("uuid") or platform.get("device", {}).get("uuid") or production.get("device_id")
+    _fail(
+        production.get("execution_id") == run["execution"]["execution_id"]
+        and production.get("process_id") == expected_process
+        and production.get("device_id") == expected_device,
+        f"memory profiler production identity mismatch for {run['run_id']}",
+    )
+    pair = (production["process_id"], production["device_id"])
+    _fail(pair in {(record["process_id"], record["device_id"]) for record in consumers}, f"memory profiler workload consumer missing for {run['run_id']}")
+    if activity is not None:
+        _fail(pair == (str(activity["process_id"]), activity["device"]["uuid"]), f"memory profiler workload activity identity mismatch for {run['run_id']}")
+
+
 def _check_raw_latency_interval(
     samples: list[dict[str, Any]],
     performance: dict[str, Any],
@@ -599,7 +623,7 @@ def _host_observation_code() -> str:
     return (
         "import json,os,socket\n"
         "from pathlib import Path\n"
-        "namespaces={name:os.readlink(f'/proc/self/ns/{name}') for name in ('uts','mnt')}\n"
+        "namespaces={name:os.readlink(f'/proc/self/ns/{name}') for name in ('uts','mnt','time')}\n"
         "print(json.dumps({'host':socket.gethostname(),'host_id':Path('/etc/machine-id').read_text().strip(),'namespaces':namespaces,'process_id':os.getpid()},sort_keys=True,separators=(',',':')))\n"
     )
 
@@ -610,7 +634,7 @@ def _host_bound_execution_code(argv: list[str], output_path: str) -> str:
         "from pathlib import Path\n"
         f"argv={argv!r}\n"
         "started=time.monotonic_ns()\n"
-        "namespaces={name:os.readlink(f'/proc/self/ns/{name}') for name in ('uts','mnt')}\n"
+        "namespaces={name:os.readlink(f'/proc/self/ns/{name}') for name in ('uts','mnt','time')}\n"
         "observation={'host':socket.gethostname(),'host_id':Path('/etc/machine-id').read_text().strip(),'namespaces':namespaces,'process_id':os.getpid(),'target_argv':argv,'started_monotonic_ns':started,'pre_exec_monotonic_ns':time.monotonic_ns()}\n"
         f"Path({output_path!r}).write_text(json.dumps(observation,sort_keys=True,separators=(',',':')))\n"
         "os.execvpe(argv[0],argv,dict(os.environ))\n"
@@ -866,6 +890,7 @@ def _parse_rocprof_activity(document: dict[str, Any], device: dict[str, Any], ho
         operation_index = record["operation"]
         _fail(isinstance(operation_index, int) and 0 <= operation_index < len(operation_names), "invalid rocprofiler HIP operation")
         operation = operation_names[operation_index]
+        _fail(record.get("retval") in {0, "0", "hipSuccess", "SUCCESS"}, f"rocprofiler HIP operation failed: {operation}")
         thread_id = _activity_process_id(record.get("thread_id"), "rocprofiler operation")
         arguments = {argument.get("name"): argument.get("value") for argument in record.get("args", [])}
         if operation == "hipSetDevice":
@@ -902,6 +927,21 @@ def _parse_rocprof_activity(document: dict[str, Any], device: dict[str, Any], ho
                     raise ParityError("invalid rocprofiler D2D device ordinal") from error
                 copy_agents = [candidate for candidate in gpu_agents.values() if candidate.get("gpu_index", candidate.get("logical_node_id")) == copy_ordinal]
                 _fail(len(copy_agents) == 1 and _agent_handle(copy_agents[0]["id"]) == selected_handle, "rocprofiler D2D source/destination device mismatch")
+        ended = record["end_timestamp"]
+        if operation in {"hipMemcpyAsync", "hipMemsetAsync"}:
+            correlation = record["correlation_id"]["internal"]
+            activities = [
+                activity
+                for key in ("memcpy", "memset")
+                for activity in tool["buffer_records"].get(key, [])
+                if activity.get("correlation_id", {}).get("internal") == correlation
+            ]
+            _fail(len(activities) == 1, f"rocprofiler async activity completion missing for {operation}:{correlation}")
+            activity = activities[0]
+            _fail(activity.get("agent_id") == agent["id"], f"rocprofiler async activity agent mismatch for {operation}:{correlation}")
+            _fail(activity.get("status", activity.get("retval", 0)) in {0, "0", "hipSuccess", "SUCCESS", "COMPLETE", "completed"}, f"rocprofiler async activity failed for {operation}:{correlation}")
+            _fail(isinstance(activity.get("start_timestamp"), int) and isinstance(activity.get("end_timestamp"), int) and activity["start_timestamp"] <= activity["end_timestamp"], f"rocprofiler async activity incomplete for {operation}:{correlation}")
+            ended = activity["end_timestamp"]
         records.append({
             "kind": "copy",
             "operation": operation,
@@ -910,7 +950,7 @@ def _parse_rocprof_activity(document: dict[str, Any], device: dict[str, Any], ho
             "thread_id": thread_id,
             "correlation_id": record["correlation_id"]["internal"],
             "started_monotonic_ns": record["start_timestamp"],
-            "ended_monotonic_ns": record["end_timestamp"],
+            "ended_monotonic_ns": ended,
             "device_uuid": device["uuid"],
         })
     kernel_names = {symbol["kernel_id"]: symbol["kernel_name"] for symbol in tool.get("kernel_symbols", [])}
@@ -1015,7 +1055,7 @@ def _workload_process_observation_code(execution_id: str, process_id: int, runne
         "        if current==runner_pid:\n"
         "            break\n"
         "        current=ppid(current)\n"
-        "parent_process_id=ancestors[-1] if ancestors else ppid(target_pid)\n"
+        "parent_process_id=ancestors[0] if ancestors else ppid(target_pid)\n"
         "for _ in range(360000):\n"
         "    try:\n"
         "        stat=Path(f'/proc/{target_pid}/stat').read_text()\n"
@@ -1188,12 +1228,12 @@ def _runtime_plugin_probe_code(target: str, dependencies=()) -> str:
     )
 
 
-def _runtime_python_probe_code(module: str, import_root: str, target: str, namespace: bool) -> str:
+def _runtime_python_probe_code(module: str, import_root: str, target: str, namespace: bool, dependency_roots=()) -> str:
     return (
         "import importlib,json,sys\n"
         "from pathlib import Path\n"
         "before=set(sys.modules)\n"
-        f"sys.path.insert(0,{import_root!r})\n"
+        f"sys.path[:0]={[import_root, *dependency_roots]!r}\n"
         f"imported=importlib.import_module({module!r})\n"
         + (f"assert list(imported.__path__)==[{target!r}]\n" if namespace else f"assert Path(imported.__file__).resolve()==Path({target!r}).resolve()\n")
         + "imports={name:{'file':getattr(value,'__file__',None),'path':list(getattr(value,'__path__',[]))} for name,value in sys.modules.items() if name not in before}\n"
@@ -1395,13 +1435,14 @@ def _check_container_cleanup(run: dict[str, Any], acceptance_run_id: str, allowe
         acceptance_run_id=acceptance_run_id,
         check_command=False,
     )
-    _fail(absent_evidence["terminal"]["exit_code"] != 0, f"container remains after cleanup for {container_id}")
     _fail(absent_evidence["invocation"]["argv"][1:] == ["container", "inspect", container_id], f"post-cleanup inspect argv mismatch for {container_id}")
     runtime_identity = run.get("runtime_identity") or {}
     docker_path = runtime_identity.get("docker_cli_path")
     _fail(isinstance(docker_path, str) and bool(docker_path), f"missing Docker runtime identity for {container_id}")
     _fail(Path(absent_evidence["invocation"]["executable_path"]).resolve() == Path(docker_path).resolve() and absent_evidence["invocation"]["executable_digest"] == runtime_identity.get("docker_cli_digest"), f"post-cleanup inspect executable identity mismatch for {container_id}")
     _fail(absent_evidence["invocation"]["argv"][0] == docker_path, f"post-cleanup inspect argv executable mismatch for {container_id}")
+    absence_stderr = Path(absent_evidence["terminal"]["stderr_path"]).read_bytes()
+    _fail(_docker_container_not_found(absent_evidence["terminal"]["exit_code"], absence_stderr, container_id), f"container absence was not established for {container_id}")
     _check_allowed_executable(execution, allowed_paths)
     _check_allowed_executable(absent_evidence, allowed_paths)
 
@@ -1604,7 +1645,7 @@ def _check_oci_archive_evidence(runtime: dict[str, Any], mounts=None, backend: s
         normalized = Path(temporary) / "layout"
         docker = _prepare_oci_archive_layout(
             Path(archive_identity["path"]), runtime["image_reference"], normalized,
-            selection_image=runtime["image_config_digest"],
+            selection_image=runtime["image_config_digest"], image_id=inspection.get("image_id"),
         )
         try:
             normalized_inspection = inspect_oci_layout(
@@ -2332,7 +2373,7 @@ def _workload_policy(policies: list[dict[str, Any]], component_id: str, behavior
     return matches[0]
 
 
-def _check_performance(component: dict[str, Any], behavior: dict[str, Any], run: dict[str, Any], baseline_runs: dict[str, Any], policies: list[dict[str, Any]], performance_samples: dict[str, Any], memory_evidence: dict[str, Any]) -> None:
+def _check_performance(component: dict[str, Any], behavior: dict[str, Any], run: dict[str, Any], baseline_runs: dict[str, Any], policies: list[dict[str, Any]], performance_samples: dict[str, Any], memory_evidence: dict[str, Any], evaluation_platforms: list[dict[str, Any]]) -> None:
     behavior_id = behavior["id"]
     perf = run["performance"]
     profiler = _resolve_raw_document(memory_evidence, perf["profiler_digest"], run["evidence_root"], behavior_id)
@@ -2340,6 +2381,8 @@ def _check_performance(component: dict[str, Any], behavior: dict[str, Any], run:
     profiler_consumers = _profiler_consumers(profiler, behavior_id)
     policy = _workload_policy(policies, component["id"], behavior_id)["performance"]
     execution = _check_execution(run, run["execution"]["parent_execution_id"], acceptance_run_id=run["acceptance_run_id"], check_command=False)
+    platform = next(item for item in evaluation_platforms if item["id"] == run["platform_id"])
+    _check_memory_production(profiler, profiler_consumers, run, execution, platform)
     _fail(profiler.get("protocol", {}).get("clock") == perf["clock_id"], f"profiler clock mismatch for {behavior_id}")
     for observation in profiler["observations"]:
         _fail(execution["invocation"]["started_monotonic_ns"] <= observation["timestamp_ns"] <= execution["terminal"]["ended_monotonic_ns"], f"profiler observation outside producer interval for {behavior_id}")
@@ -2363,6 +2406,9 @@ def _check_performance(component: dict[str, Any], behavior: dict[str, Any], run:
     baseline_path = Path(reference["evidence_root"]) / baseline_document["evidence_path"]
     _check_raw_latency_interval(baseline_samples, baseline_perf, set(baseline_perf["source_ids"]), f"{behavior_id}:baseline", reference_execution, baseline_path)
     baseline_profiler = _resolve_raw_document(memory_evidence, baseline_perf["profiler_digest"], reference["evidence_root"], behavior_id)
+    baseline_consumers = _profiler_consumers(baseline_profiler, f"{behavior_id}:baseline")
+    baseline_platform = next(item for item in evaluation_platforms if item["id"] == reference["platform_id"])
+    _check_memory_production(baseline_profiler, baseline_consumers, reference, reference_execution, baseline_platform)
     _fail(baseline_perf["profiler_protocol_digest"] == _digest({key: baseline_profiler[key] for key in ("tool", "version", "protocol")}), f"baseline profiler protocol mismatch for {behavior_id}")
     _fail(baseline_profiler.get("protocol", {}).get("clock") == baseline_perf["clock_id"], f"baseline profiler clock mismatch for {behavior_id}")
     for observation in baseline_profiler["observations"]:
@@ -2652,6 +2698,7 @@ def _check_stress_concurrency(
             released = release_observation["observed_wall_ns"]
             _fail(barrier.get("released_wall_ns") == released, f"stress barrier release timestamp mismatch for {behavior_id}")
             intervals = []
+            time_namespaces = set()
             for run, raw in ((amd, raw_amd), (nvidia, raw_nvidia)):
                 worker = by_run[run["run_id"]]
                 _fail(worker.get("backend") == run["backend"] and worker.get("raw_digest") == run["stress"]["raw_digest"] and worker.get("execution_id") == raw.get("execution_id"), f"stress orchestration raw binding mismatch for {behavior_id}:{run['run_id']}")
@@ -2687,7 +2734,11 @@ def _check_stress_concurrency(
                 if evaluation_platforms is not None and expected_clock_domain is not None:
                     platform = evaluation_platforms.get(run["platform_id"])
                     _fail(platform is not None and platform.get("host") == clock_domain["host"] and platform.get("host_id") == clock_domain["host_id"], f"stress worker clock domain mismatch for {behavior_id}:{run['run_id']}")
+                time_namespace = worker.get("time_namespace")
+                _fail(isinstance(time_namespace, str) and bool(time_namespace) and time_namespace == execution["terminal"].get("process_namespaces", {}).get("time"), f"stress worker time namespace evidence mismatch for {behavior_id}:{run['run_id']}")
+                time_namespaces.add(time_namespace)
                 intervals.append((raw["started_monotonic_ns"], raw["ended_monotonic_ns"]))
+            _fail(len(time_namespaces) == 1, f"stress workers do not share a Linux time namespace for {behavior_id}")
             _fail(max(started for started, _ in intervals) < min(ended for _, ended in intervals), f"stress workers did not overlap for {behavior_id}:{amd['run_id']}:{nvidia['run_id']}")
             matching_sessions.append(session_id)
         _fail(bool(matching_sessions), f"missing concurrent AMD/NVIDIA stress session for {behavior_id}:{amd['run_id']}")
@@ -2881,7 +2932,7 @@ def _check_behavior(component: dict[str, Any], behavior: dict[str, Any], assets:
         if not any(behavior["id"] in test["behavior_ids"] for test in run["test_results"]):
             continue
         if run["kind"] == "performance":
-            _check_performance(component, behavior, run, baseline_runs, policies, performance_samples, memory_evidence)
+            _check_performance(component, behavior, run, baseline_runs, policies, performance_samples, memory_evidence, evaluation_data["evaluation_platforms"])
         elif run["kind"] == "stress":
             _check_stress(component, behavior, run, policies, stress_evidence)
     if behavior.get("stress_required"):
@@ -3201,7 +3252,8 @@ def _check_package_outputs(record: dict[str, Any]) -> None:
         _fail(links == expected_links, f"package group symlink mismatch for {backend}:{group_id}")
         _fail(directories == expected_directories, f"package group directory mismatch for {backend}:{group_id}")
         if group_id != "tarball":
-            _fail(dependencies == set(record["debian_dependencies"]), f"package group dependency mismatch for {backend}:{group_id}")
+            external_dependencies = {relation for relation in dependencies if relation.split()[0] not in split_names}
+            _fail(external_dependencies == external_requirements, f"package group dependency mismatch for {backend}:{group_id}")
 
 
 def _snapshot_api_url(url: str, repo_type: str) -> str:
@@ -3943,7 +3995,7 @@ def _check_runtime_mapping_coverage(reviewed_paths: set[str], mapped: list[str])
     _fail(not unexpected, f"unexpected runtime mappings: {sorted(unexpected)}")
 
 
-def _check_runtime_python_import_inventory(acceptance: dict[str, Any], wheel_root: Path, imports: dict[str, Any], name: str) -> None:
+def _check_runtime_python_import_inventory(acceptance: dict[str, Any], wheel_root: Path, imports: dict[str, Any], name: str, additional_wheel_roots: list[Path] | None = None) -> None:
     reviewed_files = {}
     reviewed_trees = []
     for evidence in acceptance.get("immutable_inputs", []):
@@ -3958,6 +4010,7 @@ def _check_runtime_python_import_inventory(acceptance: dict[str, Any], wheel_roo
             _fail(path.is_dir() and _tree_identity(path)[0] == evidence["digest"], f"reviewed system-Python tree identity mismatch for {path}")
             reviewed_trees.append(path.resolve())
     wheel_root = wheel_root.resolve(strict=True)
+    wheel_roots = [wheel_root, *(Path(root).resolve(strict=True) for root in additional_wheel_roots or [])]
     for imported_name, imported in imports.items():
         root_module = imported_name.partition(".")[0].lower()
         _fail(root_module not in {"nvidia", "cuda", "pycuda", "tensorrt"}, f"runtime Python imported an NVIDIA package for {name}:{imported_name}")
@@ -3970,7 +4023,7 @@ def _check_runtime_python_import_inventory(acceptance: dict[str, Any], wheel_roo
             _fail(isinstance(value, str) and Path(value).is_absolute(), f"runtime Python imported path mismatch for {name}:{imported_name}")
             candidate = Path(value).resolve(strict=True)
             _fail(not any(token in str(candidate).lower() for token in AMD_FORBIDDEN_LIBRARIES) and not any(part.lower() in {"nvidia", "cuda", "pycuda", "tensorrt"} for part in candidate.parts), f"runtime Python imported an NVIDIA path for {name}:{imported_name}")
-            if candidate.is_relative_to(wheel_root):
+            if any(candidate.is_relative_to(root) for root in wheel_roots):
                 _fail(candidate.is_file() or candidate.is_dir(), f"runtime Python wheel import is not a physical file/directory for {name}:{imported_name}")
                 continue
             if candidate.is_file():
@@ -4785,6 +4838,13 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             marker = constants.get(node.func.id)
             if isinstance(marker, tuple) and len(marker) == 3 and marker[0] == "http-alias":
                 return marker
+        elif isinstance(node.func, python_ast.Attribute) and isinstance(node.func.value, python_ast.Name):
+            marker = constants.get(node.func.value.id)
+            if isinstance(marker, tuple) and len(marker) == 3 and marker[0] == "http-alias":
+                module, attribute = marker[1], marker[2]
+                canonical = f"{module}.{attribute + '.' if attribute else ''}{node.func.attr}"
+                if canonical in {"requests.Session", "requests.sessions.Session", "httpx.Client", "urllib.request.Session"}:
+                    return "http-alias", canonical, ""
         return None
 
     def emit_call(node: python_ast.Call, constants: dict[str, Any]) -> None:
@@ -5023,7 +5083,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 for item in node.items:
                     visit_expression(item.context_expr, constants)
                     if item.optional_vars is not None:
-                        assign(item.optional_vars, None, constants)
+                        value = http_constructor(item.context_expr, constants) or _python_expression(item.context_expr, constants)[0]
+                        assign(item.optional_vars, value, constants)
                 process(node.body, constants)
             elif isinstance(node, python_ast.Match):
                 visit_expression(node.subject, constants)
@@ -5256,38 +5317,10 @@ def _dependency_mirror_digest(
 
 
 def _docker_stages(text: str, build_args: dict[str, str] | None = None, require_resolved: bool = False) -> list[dict[str, Any]]:
-    arguments = dict(re.findall(r"(?m)^\s*ARG\s+([A-Za-z_]\w*)=([^\s#]+)", text))
-    arguments.update(build_args or {})
-    stages = []
-    aliases = {}
-    for match in re.finditer(r"(?m)^\s*FROM\s+(.+)$", text):
-        tokens = match.group(1).split()
-        while tokens and tokens[0].startswith("--"):
-            flag = tokens.pop(0)
-            _fail(flag.startswith("--platform=") or flag == "--platform", f"unsupported FROM flag in {match.group(0)!r}")
-            if flag == "--platform":
-                _fail(bool(tokens), f"missing FROM platform value in {match.group(0)!r}")
-                tokens.pop(0)
-        if not tokens:
-            continue
-
-        def expand(found: re.Match[str]) -> str:
-            name, fallback = found.group(1) or found.group(3), found.group(2)
-            if name in arguments:
-                return arguments[name]
-            if fallback is not None:
-                return fallback
-            _fail(not require_resolved, f"unresolved FROM expansion for {found.group(0)}")
-            return found.group(0)
-
-        image = re.sub(r"\$\{([A-Za-z_]\w*)(?::-([^}]+))?\}|\$([A-Za-z_]\w*)", lambda found: expand(found), tokens[0])
-        _fail(not require_resolved or not re.search(r"\$\{?[A-Za-z_]", image), f"unresolved FROM expansion for {tokens[0]}")
-        alias = tokens[2] if len(tokens) >= 3 and tokens[1].upper() == "AS" else None
-        stage = {"offset": match.start(), "image": image, "alias": alias, "base": aliases.get(image)}
-        stages.append(stage)
-        if alias:
-            aliases[alias] = stage
-    return stages
+    try:
+        return docker_stages(text, build_args, require_resolved)
+    except ValueError as error:
+        raise ParityError(str(error)) from error
 
 
 def _final_docker_base(path: str, text: str, build_args: dict[str, str] | None = None) -> dict[str, Any]:
@@ -6278,6 +6311,31 @@ def _check_production_source_closure(record: dict[str, Any], method: dict[str, A
     _fail(invocation["started_wall_ns"] <= dependency_file.stat().st_mtime_ns <= evidence["terminal"]["ended_wall_ns"], f"compiler dependency file is stale for {method_id}")
 
 
+def _check_container_base_inputs(build: dict[str, Any], build_execution: dict[str, Any]) -> None:
+    stages = _docker_stages(Path(build["definition_path"]).read_text(), build.get("build_args", {}), require_resolved=True)
+    expected = list(dict.fromkeys(stage["image"] for stage in stages if stage["base"] is None and stage["image"] != "scratch"))
+    entries = build.get("local_base_inputs", [])
+    _fail([entry["reference"] for entry in entries] == expected, f"container local base proof coverage mismatch for {build['image_reference']}")
+    identity = build["runtime_identity"]
+    for index, entry in enumerate(entries):
+        layout = Path(entry["oci_layout_path"])
+        _fail(_tree_identity(layout)[0] == entry["oci_layout_digest"], f"local base layout identity mismatch for {entry['reference']}")
+        inspection = inspect_oci_layout(layout, expected_manifest_digest=entry["image_manifest_digest"])
+        _fail(inspection["config_digest"] == entry["image_config_digest"] and inspection["diff_ids"] == entry["diff_ids"], f"local base config identity mismatch for {entry['reference']}")
+        execution = _check_execution(
+            {"execution": entry["inspection_execution"]}, build["parent_execution_id"],
+            acceptance_run_id=build["acceptance_run_id"], check_command=False,
+        )
+        _fail(build["runtime_executions"].get(f"base_inspect_{index}") == entry["inspection_execution"], f"local base inspection census binding mismatch for {entry['reference']}")
+        _fail(execution["invocation"]["argv"][1:] == ["image", "inspect", "--format", "{{json .}}", entry["reference"]], f"local base inspection argv mismatch for {entry['reference']}")
+        _fail(execution["invocation"]["executable_path"] == identity["docker_cli_path"] and execution["invocation"]["executable_digest"] == identity["docker_cli_digest"], f"local base inspection executable mismatch for {entry['reference']}")
+        _fail(execution["terminal"]["ended_monotonic_ns"] <= build_execution["invocation"]["started_monotonic_ns"], f"local base proof is not pre-build for {entry['reference']}")
+        output_path = Path(entry["inspection_stdout_path"])
+        _fail(output_path == Path(execution["terminal"]["stdout_path"]) and _file_digest(output_path) == entry["inspection_stdout_digest"] == execution["terminal"]["stdout_digest"], f"local base inspection output binding mismatch for {entry['reference']}")
+        local = json.loads(output_path.read_text())
+        _fail(local == entry["local_inspection"] and local.get("Id") == entry["image_config_digest"] and local.get("RootFS", {}).get("Layers") == entry["diff_ids"], f"local base daemon identity mismatch for {entry['reference']}")
+
+
 def _check_container_build_command(build_execution: dict[str, Any], build: dict[str, Any], save_execution: dict[str, Any] | None = None) -> None:
     invocation = build_execution["invocation"]
     argv = invocation["argv"]
@@ -6429,6 +6487,33 @@ def _check_host_driver_confinement_record(confinement: dict[str, Any]) -> None:
     record = _json_evidence(path, _file_digest(path), "host-driver confinement aggregate")
     _fail(record.get("record_digest") == _digest({key: value for key, value in record.items() if key != "record_digest"}), "host-driver confinement aggregate digest mismatch")
     _fail(record == confinement, "host-driver confinement aggregate content mismatch")
+
+
+def _check_confinement_denials(acceptance: dict[str, Any], confinement: dict[str, Any]) -> None:
+    try:
+        network_run = confinement["network_probe"]
+        network_events = _probe_events(network_run, "network")
+        _fail(network_events == confinement["network_events"], "confined network event aggregate mismatch")
+        network_denied = _denial_observed(network_run, network_events)
+        _fail(confinement["network_denied"] == network_denied and confinement["network_disabled"] == network_denied and network_denied, "confined network denial aggregate mismatch")
+        network_document = _json_evidence(acceptance["network_probe_path"], acceptance["network_probe_digest"], "network probe")
+        _fail([item["execution"]["execution_id"] for item in network_document["executions"]] == [network_run["execution"]["execution_id"]], "network probe/confinement execution binding mismatch")
+
+        package_results = confinement["package_manager_probes"]
+        package_denied = bool(package_results)
+        for probe in package_results:
+            events = _probe_events(probe["run"], "package_manager")
+            _fail(events == probe["events"], f"confined package-manager event aggregate mismatch for {probe['manager']}")
+            denied = _denial_observed(probe["run"], events, manager=probe["manager"])
+            _fail(probe["denied"] == denied and denied, f"confined package-manager denial aggregate mismatch for {probe['manager']}")
+            package_denied = package_denied and denied
+        _fail(confinement["package_managers_denied"] == package_denied and confinement["package_managers_disabled"] == package_denied and package_denied, "confined package-manager denial aggregate mismatch")
+        package_document = _json_evidence(acceptance["package_manager_probe_path"], acceptance["package_manager_probe_digest"], "package manager probe")
+        _fail([item["execution"]["execution_id"] for item in package_document["executions"]] == [probe["run"]["execution"]["execution_id"] for probe in package_results], "package-manager probe/confinement execution binding mismatch")
+    except (OSError, ValueError, KeyError) as error:
+        if isinstance(error, ParityError):
+            raise
+        raise ParityError(f"invalid confined denial evidence: {error}") from error
 
 
 def _check_oci_execution_aliases(data: dict[str, Any]) -> None:
@@ -6588,7 +6673,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             _fail(driver["invocation"]["container_argv"] == ["bash", "build/build.sh", *acceptance["driver_options"]], "acceptance driver container argv mismatch")
             _fail(driver["invocation"]["container_working_dir"] == "/workspace", "acceptance driver container working directory mismatch")
             _fail(driver["invocation"]["image_manifest_digest"] == acceptance["driver_image"]["image_manifest_digest"] and driver["invocation"]["image_config_digest"] == acceptance["driver_image"]["image_config_digest"], "acceptance driver tools image mismatch")
-            _fail(confinement["driver"]["confinement_verified"] and confinement["network_denied"] and confinement["package_managers_denied"], "acceptance driver confinement was not verified")
+            _fail(confinement["driver"]["confinement_verified"], "acceptance driver confinement was not verified")
             _fail(all(mount["read_only"] for mount in [*confinement["sealed_dependency_mounts"], *confinement["allowlisted_tool_mounts"]]), "acceptance confinement mounts are not read-only")
             expected_writable = {
                 str(Path(acceptance["driver_environment"]["BUILD_LOG"]).parent.resolve()),
@@ -6811,6 +6896,19 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         _fail(set(acceptance.get("runtime_plugin_checks", {})) == expected_plugins, "runtime plugin manifest coverage mismatch")
         _fail(set(acceptance.get("runtime_python_checks", {})) == expected_python, "runtime Python manifest coverage mismatch")
         runtime_artifacts = {artifact["path"]: artifact for artifact in install_manifest["artifacts"]}
+        python_checks = acceptance.get("runtime_python_checks", {})
+        validated_wheel_roots = []
+        for artifact_path, artifact in runtime_artifacts.items():
+            if artifact["file_type"] != "wheel":
+                continue
+            names = [name for name in python_checks if name.partition(":")[0] == artifact_path]
+            if not names:
+                continue
+            roots = sorted({python_checks[name]["wheel_root"] for name in names})
+            _fail(len(roots) == 1, f"runtime Python wheel extraction root mismatch for {artifact_path}")
+            root = Path(roots[0]).resolve(strict=True)
+            _check_wheel_installation(Path(install_manifest["root"]) / artifact_path, root, artifact_path)
+            validated_wheel_roots.append(root)
         reviewed_runtime_paths = _reviewed_runtime_mapping_paths(data, install_manifest)
         for kind, checks in (("plugin", acceptance.get("runtime_plugin_checks", {})), ("python", acceptance.get("runtime_python_checks", {}))):
             _fail(set(checks) == set(acceptance[f"runtime_{kind}_closure"]), f"runtime {kind} closure/check coverage mismatch")
@@ -6850,10 +6948,11 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                     _fail(check["import_root"] == str(Path(check["wheel_root"]) / imported["install_prefix"]), f"runtime Python import root mismatch for {name}")
                     target_path = Path(check["wheel_root"]) / imported["member"]
                     _fail(target_path == Path(target) and target_path.is_dir() if imported["namespace"] else target_path == Path(target) and target_path.is_file(), f"runtime Python target mismatch for {name}")
-                    _check_wheel_installation(wheel_path, Path(check["wheel_root"]), artifact_path)
                     with zipfile.ZipFile(wheel_path) as wheel:
                         expected_digest = None if imported["namespace"] else "sha256:" + hashlib.sha256(wheel.read(imported["member"])).hexdigest()
-                    expected_code = _runtime_python_probe_code(imported["module"], check["import_root"], target, imported["namespace"])
+                    current_wheel_root = Path(check["wheel_root"]).resolve(strict=True)
+                    dependency_roots = [str(root) for root in validated_wheel_roots if root != current_wheel_root]
+                    expected_code = _runtime_python_probe_code(imported["module"], check["import_root"], target, imported["namespace"], dependency_roots)
                 if expected_digest is not None:
                     _fail(_file_digest(Path(target)) == expected_digest, f"runtime {kind} target digest mismatch for {name}")
                 _fail(execution["invocation"]["argv"] == ["/usr/bin/python3", "-I", "-S", "-B", "-c", expected_code], f"runtime {kind} probe argv mismatch for {name}")
@@ -6903,7 +7002,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                         paths = [imported.get("file"), *imported.get("path", [])]
                         _fail(all(path is None or isinstance(path, str) and Path(path).is_absolute() and Path(path).exists() for path in paths), f"runtime Python imported path mismatch for {name}:{imported_name}")
                         _fail(all(path is None or not Path(path).is_relative_to(deps_root) for path in paths), f"runtime Python dependency-root import for {name}:{imported_name}")
-                    _check_runtime_python_import_inventory(acceptance, wheel_root, imports, name)
+                    _check_runtime_python_import_inventory(acceptance, wheel_root, imports, name, [root for root in validated_wheel_roots if root != wheel_root])
                     continue
                 _fail(output.get("loaded") == target and output.get("path") == target, f"runtime plugin output mismatch for {name}")
                 mapped = output.get("mapped")
@@ -7041,6 +7140,8 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             _fail(result["denied"] and result["events"], f"package-manager probe was not rejected for {result['manager']}")
             for bound in result["events"]:
                 _fail(_file_digest(Path(bound["source_path"])) == bound["source_digest"], f"package-manager event digest mismatch for {result['manager']}")
+        if "driver_confinement" in acceptance:
+            _check_confinement_denials(acceptance, acceptance["driver_confinement"])
         runtime = _check_probe(acceptance, "runtime_probe", allowed_paths=allowed_paths)
         _fail(runtime["deps_root_visible"] is False and runtime["environment_contains_deps_root"] is False, "runtime dependency root was visible")
         transition = _check_probe(acceptance, "dependency_transition", allowed_paths=allowed_paths)
@@ -7171,6 +7272,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             build_execution = _check_execution({"execution": build["execution"]}, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False)
             save_execution = _check_execution({"execution": build["runtime_executions"]["save"]}, build["execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False) if "save" in build["runtime_executions"] else None
             _check_container_build_command(build_execution, build, save_execution)
+            _check_container_base_inputs(build, build_execution)
             context_identity, context_entries = _tree_identity(Path(build["context_path"]))
             _fail(context_identity == build["context_digest"] and context_entries == build["context_entries"], f"container build context mismatch for {record['image_id']}")
             _fail(_file_digest(Path(build["definition_path"])) == build["definition_digest"], f"container build definition mismatch for {record['image_id']}")

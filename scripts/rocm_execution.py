@@ -83,7 +83,7 @@ def _container_command(value: Iterable[str] | str | None) -> tuple[str | None, l
 
 def _namespace_identities(pid: int | str) -> dict[str, str]:
     result = {}
-    for name in ("uts", "mnt"):
+    for name in ("uts", "mnt", "time"):
         try:
             result[name] = os.readlink(f"/proc/{pid}/ns/{name}")
         except OSError:
@@ -326,7 +326,7 @@ def _trace_string(value: str) -> str:
 def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | None = None) -> dict[str, list[str]]:
     initial_cwd = Path(cwd).resolve(strict=True)
     working_directories: dict[str, dict[str, Path]] = {}
-    file_descriptors: dict[tuple[str, int], str] = {}
+    descriptor_tables: dict[str, dict[int, dict[str, Any]]] = {}
     pending: dict[tuple[str, str], str] = {}
     reads: dict[str, int] = {}
     metadata_inputs: dict[str, int] = {}
@@ -341,31 +341,37 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
     def note_pid(pid: str) -> None:
         if not working_directories:
             working_directories[pid] = {"cwd": initial_cwd}
+        descriptor_tables.setdefault(pid, {})
 
-    def resolve(pid: str, value: str, dirfd: str = "AT_FDCWD") -> str:
+    def resolve(pid: str, value: str, dirfd: str = "AT_FDCWD", preserve_final: bool = False) -> str:
         candidate = Path(value)
-        if candidate.is_absolute():
-            return str(candidate.resolve(strict=False))
-        if dirfd != "AT_FDCWD":
-            descriptor_path = None
-            descriptor_match = re.fullmatch(r"(\d+)(?:<([^>]+)>)?", dirfd)
-            if descriptor_match and descriptor_match.group(2):
-                descriptor_path = descriptor_match.group(2)
-            elif descriptor_match:
-                descriptor_path = file_descriptors.get((pid, int(descriptor_match.group(1))))
-            if descriptor_path is None:
-                raise ValueError(f"unresolved dirfd path in activity trace: {dirfd} {value}")
-            base = Path(descriptor_path)
-            if str(base) not in directories and not base.is_dir():
-                base = base.parent
-            return str((base / candidate).resolve(strict=False))
-        if pid not in working_directories:
-            raise ValueError(f"cannot establish cwd ancestry for PID {pid}: {value}")
-        return str((working_directories[pid]["cwd"] / candidate).resolve(strict=False))
+        if not candidate.is_absolute():
+            if dirfd != "AT_FDCWD":
+                descriptor_path = None
+                descriptor_match = re.fullmatch(r"(\d+)(?:<([^>]+)>)?", dirfd)
+                if descriptor_match and descriptor_match.group(2):
+                    descriptor_path = descriptor_match.group(2)
+                elif descriptor_match:
+                    descriptor = descriptor_tables[pid].get(int(descriptor_match.group(1)))
+                    descriptor_path = descriptor["path"] if descriptor is not None else None
+                if descriptor_path is None:
+                    raise ValueError(f"unresolved dirfd path in activity trace: {dirfd} {value}")
+                base = Path(descriptor_path)
+                if str(base) not in directories and not base.is_dir():
+                    base = base.parent
+                candidate = base / candidate
+            else:
+                if pid not in working_directories:
+                    raise ValueError(f"cannot establish cwd ancestry for PID {pid}: {value}")
+                candidate = working_directories[pid]["cwd"] / candidate
+        if preserve_final:
+            normalized = Path(os.path.normpath(str(candidate)))
+            return str(normalized.parent.resolve(strict=False) / normalized.name)
+        return str(candidate.resolve(strict=False))
 
     def mutate(pid: str, value: str, dirfd: str = "AT_FDCWD") -> None:
         nonlocal ordinal
-        filename = resolve(pid, value, dirfd)
+        filename = resolve(pid, value, dirfd, preserve_final=True)
         if filename not in mutations:
             mutations[filename] = ordinal
             ordinal += 1
@@ -373,13 +379,19 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
     def mutate_descriptor(pid: str, descriptor: str) -> None:
         if not descriptor.isdigit():
             raise ValueError(f"unresolved descriptor mutation for PID {pid}: {descriptor}")
-        filename = file_descriptors.get((pid, int(descriptor)))
-        if filename is None:
+        entry = descriptor_tables[pid].get(int(descriptor))
+        if entry is None:
             raise ValueError(f"unresolved descriptor mutation for PID {pid}: {descriptor}")
-        mutate(pid, filename)
+        mutate(pid, entry["path"])
+
+    def returned_descriptor(result: str) -> int:
+        match = re.match(r"(\d+)", result)
+        if match is None:
+            raise ValueError(f"invalid descriptor result in activity trace: {result}")
+        return int(match.group(1))
 
     process_syscalls = {"fork", "vfork", "clone", "clone3"}
-    pending_syscalls = {"execve", "execveat", "open", "openat", "openat2", "creat", "chdir", "fchdir", *process_syscalls}
+    pending_syscalls = {"execve", "execveat", "open", "openat", "openat2", "creat", "chdir", "fchdir", "close", "dup", "dup2", "dup3", "fcntl", *process_syscalls}
     for line in Path(path).read_text().splitlines():
         unfinished = re.match(r"^(\d+)\s+([A-Za-z0-9_]+)\((.*)\s+<unfinished \.\.\.>$", line)
         if unfinished is not None:
@@ -414,10 +426,14 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
                 raise ValueError(f"invalid child PID in activity trace: {line}")
             parent_context = working_directories[pid]
             working_directories[child] = parent_context if "CLONE_FS" in arguments else {"cwd": parent_context["cwd"]}
+            descriptor_tables[child] = descriptor_tables[pid] if "CLONE_FILES" in arguments else dict(descriptor_tables[pid])
             continue
         if syscall in {"execve", "execveat"} and strings:
             dirfd = arguments.split(",", 1)[0].strip() if syscall == "execveat" else "AT_FDCWD"
             executable = resolve(pid, _trace_string(strings[0]), dirfd)
+            for number, entry in list(descriptor_tables[pid].items()):
+                if entry["cloexec"]:
+                    del descriptor_tables[pid][number]
             if executable not in executions:
                 executions[executable] = ordinal
                 ordinal += 1
@@ -459,20 +475,50 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
                 metadata_inputs[filename] = ordinal
                 ordinal += 1
             continue
+        if syscall in {"dup", "dup2", "dup3"}:
+            fields = arguments.split(",")
+            source_match = re.match(r"\s*(\d+)", fields[0])
+            if source_match is None:
+                raise ValueError(f"unresolved descriptor duplication for PID {pid}: {arguments}")
+            entry = descriptor_tables[pid].get(int(source_match.group(1)))
+            if entry is None:
+                raise ValueError(f"unresolved descriptor duplication for PID {pid}: {arguments}")
+            result_number = returned_descriptor(result)
+            descriptor_tables[pid][result_number] = {
+                "path": entry["path"],
+                "cloexec": syscall == "dup3" and len(fields) > 2 and "O_CLOEXEC" in fields[2],
+            }
+            continue
+        if syscall == "fcntl":
+            fields = arguments.split(",")
+            command = fields[1].strip() if len(fields) > 1 else ""
+            if command not in {"F_DUPFD", "F_DUPFD_CLOEXEC", "F_SETFD"}:
+                continue
+            source_match = re.match(r"\s*(\d+)", fields[0])
+            if source_match is None:
+                raise ValueError(f"unresolved descriptor fcntl for PID {pid}: {arguments}")
+            number = int(source_match.group(1))
+            entry = descriptor_tables[pid].get(number)
+            if entry is None:
+                raise ValueError(f"unresolved descriptor fcntl for PID {pid}: {arguments}")
+            if command in {"F_DUPFD", "F_DUPFD_CLOEXEC"}:
+                descriptor_tables[pid][returned_descriptor(result)] = {"path": entry["path"], "cloexec": command == "F_DUPFD_CLOEXEC"}
+            elif command == "F_SETFD":
+                descriptor_tables[pid][number] = {**entry, "cloexec": "FD_CLOEXEC" in arguments}
+            continue
         if syscall == "close":
-            try:
-                file_descriptors.pop((pid, int(arguments.strip())), None)
-            except ValueError:
-                pass
+            descriptor_match = re.match(r"\s*(\d+)", arguments)
+            if descriptor_match is None:
+                raise ValueError(f"unresolved descriptor close for PID {pid}: {arguments}")
+            descriptor_tables[pid].pop(int(descriptor_match.group(1)), None)
             continue
         if syscall not in {"open", "openat", "openat2", "creat"} or not strings:
             continue
         path_index = 0
         dirfd = arguments.split(",", 1)[0].strip() if syscall in {"openat", "openat2"} else "AT_FDCWD"
         filename = resolve(pid, _trace_string(strings[path_index]), dirfd)
-        if result.split()[0].isdigit():
-            file_descriptors[(pid, int(result.split()[0]))] = filename
         flags = "O_WRONLY|O_CREAT|O_TRUNC" if syscall == "creat" else arguments[arguments.rfind('"') + 1:]
+        descriptor_tables[pid][returned_descriptor(result)] = {"path": filename, "cloexec": "O_CLOEXEC" in flags}
         if "O_DIRECTORY" in flags:
             directories.add(filename)
         writing = any(flag in flags for flag in ("O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC"))
@@ -570,12 +616,15 @@ def validate_activity_executions(method: dict[str, Any], invocation: dict[str, A
         allowed.update(Path(value).resolve() for value in operation_paths)
     elif method_type == "package":
         allowed.add(Path("/usr/bin/python3").resolve())
-    for executable in actual:
-        if strip is not None and executable == strip and _physical_tool_allowed(executable, executable_allowlist):
+    for executable in actual[1:]:
+        physically_allowed = _physical_tool_allowed(executable, executable_allowlist)
+        if strip is not None and executable == strip and physically_allowed:
             continue
-        if executable in allowed or _compiler_descendant_allowed(executable, executable_allowlist) and (method_type == "compilation" or operation == "wheel-build"):
+        if executable in allowed and physically_allowed:
             continue
-        if any(compiler.name.startswith("nvcc") for compiler in compiler_roots) and executable in {
+        if _compiler_descendant_allowed(executable, executable_allowlist) and (method_type == "compilation" or operation == "wheel-build"):
+            continue
+        if physically_allowed and any(compiler.name.startswith("nvcc") for compiler in compiler_roots) and executable in {
             Path("/usr/bin/cc").resolve(), Path("/usr/bin/gcc").resolve(),
             Path("/usr/bin/g++").resolve(), Path("/usr/bin/clang").resolve(),
             Path("/usr/bin/clang++").resolve(),

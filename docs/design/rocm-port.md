@@ -222,7 +222,11 @@ namespace packages even without `top_level.txt`, and loaded native paths must
 belong to the manifested wheel. Every transitive pure-Python file and namespace
 path must likewise belong to that extraction or an exact digest-reviewed
 `system-python` file/tree, including regular files beneath a reviewed tree;
-unreviewed modules and NVIDIA package paths fail.
+unreviewed modules and NVIDIA package paths fail. Runtime import probes prepend
+the current wheel root plus every other independently validated wheel extraction
+root, so declared wheel dependencies such as PyYAML can be imported without
+coalescing installations. The same validated root union is permitted by the
+pure-Python import inventory; every root retains its own exact `RECORD` check.
 Install roots and archives are exhaustively
 walked, including empty directories and root-confined links; special files and
 omissions/additions fail. Every manifest wheel's expanded filename tag set must
@@ -236,7 +240,10 @@ Each backend has an all-in-one DEB, a split DEB set, and a tarball. Every group
 reconciles exactly to the same install manifest. Physical Debian `ar`,
 `control.tar.*`, `data.tar.*`, control fields, dependency relationships,
 maintainer scripts, payload files, and links are checked independently.
-Package source offers contain the actual checkout remote, commit, source-tree
+Acyclic `Depends` edges between split sibling packages are retained and checked
+for cycles, but sibling relations are excluded from the aggregate comparison
+against external replacement dependencies. Package source offers contain the
+actual checkout remote, commit, source-tree
 digest, payload-closure digest, and legal-manifest digest. A canonical legal
 manifest binds every packaged artifact to its source repository/revision,
 every root/nested/dependency source tree to independent license and LFS
@@ -411,7 +418,11 @@ process-scoped metadata; every operation separately retains its real worker
 association cannot default to GPU 0. Named and numeric device-to-device forms
 are accepted only with both source and destination ordinals, and both must
 select the same manifested agent; host-to-host-only activity, missing endpoints,
-and cross-device copies fail.
+and cross-device copies fail. Every accepted HIP API record must carry a
+successful return status. Async copies and memsets additionally require one
+matching correlation record on the selected agent with a successful status and
+completed device-side timestamps; failed API calls and missing or incomplete
+async activity fail.
 The CUPTI document contains `format`, `metadata`
 (`hostname`, `machine_id`, `pid`, `init_time`, `fini_time`), `devices` (`uuid`,
 `architecture`, `marketing_name`, `pci_bdf`), and `records` (`kind`,
@@ -2153,7 +2164,9 @@ counted through a stub.
   decoder. Docker archive adaptation must reuse the same validated descriptor,
   rootfs, and diff-ID inspection rather than a separate flat-index loader.
   Native and hybrid Docker `save` archives require one selected image entry and
-  an exact repository tag, with duplicate or non-regular members rejected.
+  an exact repository tag or immutable config ID, with duplicate or non-regular
+  members rejected. Normalization preserves and validates the selected
+  `org.deepstream.image.id` annotation alongside the image reference.
   Compare the Docker config bytes, ordered uncompressed layers, diff IDs, and
   any `LayerSources` descriptors with the selected OCI manifest. Preserve the
   actual OCI manifest identity rather than replacing it with a synthetic
@@ -2383,7 +2396,10 @@ digest-bound `strace` activity envelope, including descendant executable
 identities and actual read-before-write inputs. Process creation carries cwd
 ancestry across `fork`/`vfork`/`clone`/`clone3`; `CLONE_FS` shares subsequent
 cwd changes, other children receive a copy, and unknown relative ancestry fails
-closed. Content reads are distinct from metadata-only `stat` dependencies:
+closed. Descriptor tables are copied across process creation and shared for
+`CLONE_FILES`; `dup`/`dup2`/`dup3`, descriptor duplication `fcntl`, `close`, and
+`O_CLOEXEC`/`FD_CLOEXEC` close-on-exec transitions update that state. Content
+reads are distinct from metadata-only `stat` dependencies:
 builders require content consumption, while chmod/link operations may declare
 metadata-only dependencies. Non-truncating `O_CREAT` opens retain preexisting
 content as a potential input; bare `O_EXCL` has no creation semantics, `creat()`
@@ -2392,9 +2408,11 @@ an empty before-snapshot identity. `renameat`/`renameat2`/`linkat` resolve each
 operand with its own dirfd, `symlinkat` uses its destination dirfd, and
 `execveat` resolves its executable with the supplied dirfd. Descriptor-based
 `fchmod`, `fchown`, `ftruncate`, and `futimens` mutations resolve through the
-observed descriptor table or fail closed. Every traced write and metadata
-mutation, including chmod, rename, unlink, and root-directory metadata, is
-confined to the declared root. The sole external exemption is a direct `/tmp`
+observed descriptor table or fail closed. Mutation handling resolves parent
+directories while preserving the final symlink, link, rename, or metadata
+operand rather than rebinding the mutation to its target. Every traced write
+and metadata mutation, including chmod, rename, unlink, and root-directory
+metadata, is confined to the declared root. The sole external exemption is a direct `/tmp`
 child whose successful `O_CREAT|O_EXCL` open proves method ownership and which
 is absent, including as a symlink, before method completion. Auxiliary methods
 declare a positive operation
@@ -2403,8 +2421,11 @@ or `archive-package`) and reconcile the same actual input closure;
 link/metadata-only methods may have no file inputs. Shell command substitution
 is rejected, and every descendant executable must belong to the declared
 operation or the compiler's assembler/linker frontend chain, with a resolved
-physical ELF identity and allowlisted digest. Explicitly selected tools such as
-`STRIP` receive the same checks. Basename-only helpers and out-of-tree scripts
+physical ELF identity and allowlisted digest. Only the already authenticated
+root executable is exempt from that per-descendant check; auxiliary tools and
+NVCC host compilers require the same physical ELF and allowlist-digest proof.
+Explicitly selected tools such as `STRIP` receive the same checks. Basename-only
+helpers and out-of-tree scripts
 named `as` cannot smuggle another driver into the build.
 Every compilation executes a physical ELF compiler directly without an
 interpreter/wrapper, emits a fresh dependency file, and reconciles actual
@@ -2441,7 +2462,11 @@ observations and runner evidence; denial operations must actually fail.
 Denial events are parsed from validated execution stdout/stderr and bound by
 kind, manager, operation, observed exit, stream, and complete probe coverage.
 The host-driver confinement aggregate is loaded, digest-checked, and compared
-exactly with the embedded ledger object. Runtime closure covers ELF, GStreamer plugin, and Python imports with
+exactly with the embedded ledger object. Network and package-manager denial
+flags are independently recomputed from the confined runs and their parsed
+events, and the separate probe documents must name those same execution IDs;
+self-declared aggregates or unrelated successful probes cannot establish
+confinement. Runtime closure covers ELF, GStreamer plugin, and Python imports with
 `DEPS_ROOT` absent. `BUILD_LOG`, `STAGE_STATE_DIR`, and
 `PACKAGE_STAGING_ROOT` are external to the checkout.
 
@@ -2457,9 +2482,17 @@ the save interval; buildx archives must be fresh within the build interval and
 the command must contain exactly `--output type=oci,dest=<recorded archive>`.
 Classic builds record `--iidfile`, digest-check its immutable image ID, save by
 that ID, and require it to equal the inspected archive config digest; an empty
-`RepoTags` list is valid for such an immutable save. Build arguments are
-preserved and matched to the invocation, and every `FROM` expansion resolves to
-a recorded base selection or fails. Source inventory retains the unexpanded
+`RepoTags` list is valid for such an immutable save. Caller-supplied classic
+`image_id` values are preserved as `org.deepstream.image.id` through synthetic
+and hybrid normalization and are checked during manifest selection; conflicting
+annotations fail. Every non-scratch external stage base requires a sealed local
+OCI layout and a pre-build `docker image inspect` proving that the daemon's
+local config ID and ordered diff IDs equal that layout. `--pull=false` alone is
+not local-base or registry-confinement proof. Build arguments are preserved and
+matched to the invocation, and every `FROM` expansion resolves to a recorded
+base selection or fails. ARG processing is sequential and distinguishes global,
+stage-local, and command-line values, so a later stage-local default cannot
+retroactively change an earlier base. Source inventory retains the unexpanded
 base declaration and reference digest. When build arguments change that
 selection, `resolved_base_inventory_id`, `resolved_base_origin`, and
 `resolved_base_reference_digest` explicitly bind the resolved physical base;
@@ -2482,8 +2515,10 @@ run has a physical archive/layout and native closure: daemon-resident images
 are exported with a runner-issued `docker image save --output` execution and
 reinspected, while input archives retain their load evidence. Post-cleanup
 absence uses the same Docker CLI path and digest as the runtime, with the full
-`container inspect` argv and expected nonzero result. Removal is required on
-every post-launch path, absence inspection still runs after removal failure,
+`container inspect` argv and Docker's specific `No such container: <id>` error;
+a daemon, permission, or other inspection failure cannot prove absence. Removal
+is required on every post-launch path, absence inspection still runs after
+removal failure,
 and original plus cleanup errors are preserved together. Logical loader paths resolve multi-level
 rootfs symlinks to regular content, with dangling, cyclic, or non-regular
 preload/cache targets rejected; an image with no `/etc` entry simply has no
@@ -2554,7 +2589,9 @@ urllib aliases without treating arbitrary mapping `.get()` calls as downloads.
 Constructor assignments such as `s = requests.Session()` and
 `c = httpx.Client()` mark even abbreviated receivers as HTTP clients;
 `requests.sessions.Session`, imported constructor aliases, and annotated
-assignments receive the same tracking.
+assignments receive the same tracking. Constructor attributes resolve through
+module aliases such as `rq.Session()` and `hx.Client()`, and synchronous or
+asynchronous context-manager assignments retain the client marker.
 Reaching-definition analysis invalidates imports, deletions, repeated-loop
 bindings, and comprehension assignment expressions, and merges loop-else paths
 conservatively; comprehension-local targets do not leak. Ambiguous revisions
@@ -2655,8 +2692,13 @@ Then run the complete ledger, including:
   physical baseline and current sample files independently. Raw profiler
   process/device activities determine the complete consumer set, and timestamped
   observations determine independent peaks and final retained memory; an
-  expected-consumer array cannot omit a worker. Protocol identity is separate
-  from run-specific profiler bytes. Summed independent peaks are explicitly a
+  expected-consumer array cannot omit a worker. Each current and baseline
+  profiler document carries a `production` identity binding its execution ID,
+  actual workload PID, and selected device UUID. That pair must occur in the
+  consumer set and match `workload_gpu_activity` when present, preventing an
+  unrelated low-memory process or GPU from satisfying the budget. Protocol
+  identity is separate from run-specific profiler bytes. Summed independent
+  peaks are explicitly a
   conservative metric. All streams share the measured interval: aggregate
   throughput equals
   frames/time and the sum of per-stream frames/time within the pinned arithmetic
@@ -2708,7 +2750,9 @@ Then run the complete ledger, including:
   overlap. These executions join the global census and executable allowlist. The
   common barrier must precede both coordinator-observed starts. Each worker's
   validated evaluation platform must match that authenticated clock domain.
-  Within it, the digest-bound raw workload
+  Each worker also records and validates its `/proc/<pid>/ns/time` identity;
+  both workers must share that Linux time namespace before their raw monotonic
+  intervals can be compared. Within that domain, the digest-bound raw workload
   `started_monotonic_ns`/`ended_monotonic_ns` intervals must have strictly
   positive overlap; delayed coordinator completion observations cannot extend
   a finished workload to manufacture concurrency. Worker monotonic timestamps
