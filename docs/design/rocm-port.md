@@ -419,15 +419,19 @@ cross-device endpoints fail.
 
 The profiler's semantic target must equal `workload_argv` and the workload
 command. Direct profiling on a host uses the argv following `--`; attach-style
-profiling uses the exact traced PID and runner-observed ancestry. OCI workloads
-use a host-executed attach-style profiler bound to the daemon-inspected
-container `State.Pid`, rather than treating the `docker run` client PID as the
+profiling uses the exact traced PID and runner-observed ancestry. Host
+attach-style profiling also requires a runner-issued
+`workload_process_observation_execution` with exact observation code and output.
+Its `/proc` monitor captures real ancestry, argv, process start and exit, starts
+before worker exit, and binds the worker terminal lifetime; a post-hoc JSON
+claim cannot substitute for that execution. OCI workloads use a host-executed
+attach-style profiler bound to the daemon-inspected container `State.Pid`, rather than treating the `docker run` client PID as the
 workload parent. A digest-bound
-`workload_process_observation`, written during the runner's completion interval,
-is required with `execution_id`, `process_id`, `parent_process_id` (or the full
-`ancestor_process_ids` chain), `argv`, `host`, `host_id`, `observation_kind`,
-`started_monotonic_ns`, `ended_monotonic_ns`, and `result_digest`. The inline
-process record must equal that physical observation. This is the runtime
+`workload_process_observation` is required with `execution_id`, `process_id`,
+`parent_process_id` (or the full `ancestor_process_ids` chain), `argv`, `host`,
+`host_id`, `observation_kind`, `started_monotonic_ns`, `ended_monotonic_ns`, and
+`result_digest`. The inline process record must equal that physical observation.
+This is the runtime
 producer interface required for every positive AMD and NVIDIA workload; a
 separate platform smoke operation or unrelated concurrent profiler cannot
 prove workload GPU usage. Validator fixtures exercise the schema and negative
@@ -2372,15 +2376,20 @@ cwd changes, other children receive a copy, and unknown relative ancestry fails
 closed. Content reads are distinct from metadata-only `stat` dependencies:
 builders require content consumption, while chmod/link operations may declare
 metadata-only dependencies. Non-truncating `O_CREAT` opens retain preexisting
-content as a potential input; only exclusive creation or content replacement
-can exclude subsequent reads from provenance. Auxiliary methods declare a positive operation
+content as a potential input; bare `O_EXCL` has no creation semantics, `creat()`
+has implicit write/create/truncate flags, and new non-truncating outputs require
+an empty before-snapshot identity. Every traced write and metadata mutation,
+including chmod, rename, unlink, and root-directory metadata, is confined to the
+declared root; only compiler temporaries deleted before method completion may
+fall outside it. Auxiliary methods declare a positive operation
 (`native-finalize`, `wheel-build`, `install-assets`, `link-assets`, `metadata`,
 or `archive-package`) and reconcile the same actual input closure;
 link/metadata-only methods may have no file inputs. Shell command substitution
 is rejected, and every descendant executable must belong to the declared
 operation or the compiler's assembler/linker frontend chain, with a resolved
-physical ELF identity and allowlisted digest. Basename-only helpers and
-out-of-tree scripts named `as` cannot smuggle another driver into the build.
+physical ELF identity and allowlisted digest. Explicitly selected tools such as
+`STRIP` receive the same checks. Basename-only helpers and out-of-tree scripts
+named `as` cannot smuggle another driver into the build.
 Every compilation executes a physical ELF compiler directly without an
 interpreter/wrapper, emits a fresh dependency file, and reconciles actual
 compiler/link inputs with canonical tracked, gitlink, sealed dependency,
@@ -2404,7 +2413,9 @@ topological schedule, package/runtime closure digests, and container build/test
 records. Every build record references that acceptance run and its source tree.
 `rocm_execution.py` emits a separate invocation and terminal envelope for the
 driver and every child, including exact argv/environment, parent execution,
-monotonic/wall timestamps, raw stdout/stderr, and final status. Each production
+monotonic/wall timestamps, raw stdout/stderr, and final status. Host executions
+and their `strace` launch environment reject `LD_PRELOAD` and `LD_AUDIT`, so a
+loader constructor cannot alter the tracer or its evidence. Each production
 method's measured start/end is contained in the driver's monotonic interval,
 and every prerequisite terminal precedes its dependents. Every test
 resolves nonempty JUnit testcases and raw output. Offline-cache, host-allowlist,
@@ -2424,8 +2435,12 @@ install trees, real DEB/tar outputs and metadata, wheels and native members,
 and complete OCI layouts/config/layers/rootfs/execution identities. Full parity
 requires an inspected OCI-confined driver. Both `docker buildx build` and
 classic `docker build` are accepted only with `network=none`, `pull=false`, the
-recorded definition/context/tag, and matching output identity; classic saves
-also require the exact archive arguments. Native Docker loads and successful
+recorded definition/context/tag/build arguments, and matching output identity.
+Classic saves must start after build completion and create the archive within
+the save interval; buildx archives must be fresh within the build interval.
+Build arguments are preserved and matched to the invocation, and every `FROM`
+expansion resolves to a recorded base selection or fails. Classic rootfs payload is validated exactly without assuming `/Dockerfile` was
+copied into the image. Native Docker loads and successful
 converted loads require exact `docker load --input` executions. Exact
 `docker image inspect <reference>` stdout must match the selected config ID,
 manifest/rootfs identity, and launch record. `archive_inspection` binds
@@ -2440,7 +2455,9 @@ run has a physical archive/layout and native closure: daemon-resident images
 are exported with a runner-issued `docker image save --output` execution and
 reinspected, while input archives retain their load evidence. Post-cleanup
 absence uses the same Docker CLI path and digest as the runtime, with the full
-`container inspect` argv and expected nonzero result. Logical loader paths resolve multi-level
+`container inspect` argv and expected nonzero result. Removal is required on
+every post-launch path, absence inspection still runs after removal failure,
+and original plus cleanup errors are preserved together. Logical loader paths resolve multi-level
 rootfs symlinks to regular content, with dangling, cyclic, or non-regular
 preload/cache targets rejected; an image with no `/etc` entry simply has no
 cache or preload. Every validation run carrying `oci_runtime` receives the full
@@ -2519,7 +2536,9 @@ continued non-archive payloads require sealed file evidence. Every download
 variable reference must resolve, including commands with literal or commented
 decoy URLs. Expansion uses assignments reaching each exact occurrence, including
 FetchContent declarations, rather than after-call values or whole-file maps.
-Docker image identities are expanded and unresolved values fail closed. Git clone instructions are parsed with their destination,
+Nested variables expand to a fixed point and residual references fail before
+URL/image extraction; `except*` blocks receive the same scoped Python download
+analysis as ordinary `try` blocks. Docker image identities are expanded and unresolved values fail closed. Git clone instructions are parsed with their destination,
 branch/tag, `cd`/`git -C`, and checkout sequence. Default HEAD and conflicting
 checkouts fail; every selected revision must equal the locked commit, with tags
 resolved only through the callsite's typed revision mapping and bound into the

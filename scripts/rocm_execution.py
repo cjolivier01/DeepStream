@@ -152,6 +152,8 @@ def execute(
         raise ValueError("OCI execution requires manifest and config digests")
     if execution_backend == "host" and (image_manifest_digest is not None or image_config_digest is not None):
         raise ValueError("host execution cannot carry OCI identities")
+    if execution_backend == "host" and any(name in environment for name in ("LD_PRELOAD", "LD_AUDIT")):
+        raise ValueError("host execution cannot use LD_PRELOAD or LD_AUDIT")
     if container_environment is not None and any(not isinstance(value, str) for value in container_environment.values()):
         raise ValueError("container environment values must be strings")
 
@@ -321,13 +323,15 @@ def _trace_string(value: str) -> str:
     return decoded
 
 
-def read_activity_trace(path: Path, cwd: Path) -> dict[str, list[str]]:
+def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | None = None) -> dict[str, list[str]]:
     initial_cwd = Path(cwd).resolve(strict=True)
     working_directories: dict[str, dict[str, Path]] = {}
+    file_descriptors: dict[tuple[str, int], str] = {}
     pending: dict[tuple[str, str], str] = {}
     reads: dict[str, int] = {}
     metadata_inputs: dict[str, int] = {}
     writes: dict[str, int] = {}
+    mutations: dict[str, int] = {}
     first_write: set[str] = set()
     directories: set[str] = set()
     executions: dict[str, int] = {}
@@ -342,10 +346,28 @@ def read_activity_trace(path: Path, cwd: Path) -> dict[str, list[str]]:
         if candidate.is_absolute():
             return str(candidate.resolve(strict=False))
         if dirfd != "AT_FDCWD":
-            raise ValueError(f"relative dirfd path in activity trace: {value}")
+            descriptor_path = None
+            descriptor_match = re.fullmatch(r"(\d+)(?:<([^>]+)>)?", dirfd)
+            if descriptor_match and descriptor_match.group(2):
+                descriptor_path = descriptor_match.group(2)
+            elif descriptor_match:
+                descriptor_path = file_descriptors.get((pid, int(descriptor_match.group(1))))
+            if descriptor_path is None:
+                raise ValueError(f"unresolved dirfd path in activity trace: {dirfd} {value}")
+            base = Path(descriptor_path)
+            if str(base) not in directories and not base.is_dir():
+                base = base.parent
+            return str((base / candidate).resolve(strict=False))
         if pid not in working_directories:
             raise ValueError(f"cannot establish cwd ancestry for PID {pid}: {value}")
         return str((working_directories[pid]["cwd"] / candidate).resolve(strict=False))
+
+    def mutate(pid: str, value: str, dirfd: str = "AT_FDCWD") -> None:
+        nonlocal ordinal
+        filename = resolve(pid, value, dirfd)
+        if filename not in mutations:
+            mutations[filename] = ordinal
+            ordinal += 1
 
     process_syscalls = {"fork", "vfork", "clone", "clone3"}
     pending_syscalls = {"execve", "execveat", "open", "openat", "openat2", "creat", "chdir", "fchdir", *process_syscalls}
@@ -401,9 +423,20 @@ def read_activity_trace(path: Path, cwd: Path) -> dict[str, list[str]]:
                 else:
                     working_directories[pid] = {"cwd": resolved}
             continue
-        if syscall in {"mkdir", "mkdirat"} and strings:
-            dirfd = arguments.split(",", 1)[0].strip() if syscall == "mkdirat" else "AT_FDCWD"
-            directories.add(resolve(pid, _trace_string(strings[0]), dirfd))
+        if syscall in {"rename", "renameat", "renameat2", "link", "linkat"} and strings:
+            dirfd = arguments.split(",", 1)[0].strip() if syscall in {"renameat", "renameat2", "linkat"} else "AT_FDCWD"
+            for value in strings:
+                mutate(pid, _trace_string(value), dirfd)
+            continue
+        if syscall in {"symlink", "symlinkat"} and strings:
+            dirfd = arguments.split(",", 1)[0].strip() if syscall == "symlinkat" else "AT_FDCWD"
+            mutate(pid, _trace_string(strings[-1]), dirfd)
+            continue
+        if syscall in {"chmod", "chown", "lchown", "truncate", "fchmodat", "fchownat", "utimensat", "utimes", "unlink", "unlinkat", "rmdir", "mkdir", "mkdirat", "mknod", "mknodat", "setxattr", "lsetxattr", "removexattr", "lremovexattr"} and strings:
+            dirfd = arguments.split(",", 1)[0].strip() if syscall in {"fchmodat", "fchownat", "utimensat", "unlinkat", "mkdirat", "mknodat"} else "AT_FDCWD"
+            mutate(pid, _trace_string(strings[0]), dirfd)
+            if syscall in {"mkdir", "mkdirat"}:
+                directories.add(resolve(pid, _trace_string(strings[0]), dirfd))
             continue
         if syscall in {"stat", "lstat", "newfstatat", "fstatat64", "statx"} and strings:
             dirfd = arguments.split(",", 1)[0].strip() if syscall in {"newfstatat", "fstatat64", "statx"} else "AT_FDCWD"
@@ -412,17 +445,27 @@ def read_activity_trace(path: Path, cwd: Path) -> dict[str, list[str]]:
                 metadata_inputs[filename] = ordinal
                 ordinal += 1
             continue
+        if syscall == "close":
+            try:
+                file_descriptors.pop((pid, int(arguments.strip())), None)
+            except ValueError:
+                pass
+            continue
         if syscall not in {"open", "openat", "openat2", "creat"} or not strings:
             continue
         path_index = 0
         dirfd = arguments.split(",", 1)[0].strip() if syscall in {"openat", "openat2"} else "AT_FDCWD"
         filename = resolve(pid, _trace_string(strings[path_index]), dirfd)
-        flags = arguments[arguments.rfind('"') + 1:]
+        if result.split()[0].isdigit():
+            file_descriptors[(pid, int(result.split()[0]))] = filename
+        flags = "O_WRONLY|O_CREAT|O_TRUNC" if syscall == "creat" else arguments[arguments.rfind('"') + 1:]
         if "O_DIRECTORY" in flags:
             directories.add(filename)
         writing = any(flag in flags for flag in ("O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC"))
         reading = "O_WRONLY" not in flags and filename not in directories
-        creating = "O_EXCL" in flags or "O_TRUNC" in flags
+        exclusive_creation = "O_CREAT" in flags and "O_EXCL" in flags
+        new_nontruncating_creation = "O_CREAT" in flags and preexisting_paths is not None and filename not in preexisting_paths
+        creating = "O_TRUNC" in flags or exclusive_creation or new_nontruncating_creation
         if reading and not creating and filename not in reads:
             reads[filename] = ordinal
             ordinal += 1
@@ -438,6 +481,7 @@ def read_activity_trace(path: Path, cwd: Path) -> dict[str, list[str]]:
     return {
         "inputs": inputs,
         "metadata_inputs": sorted(path for path in metadata_inputs if path not in first_write),
+        "mutations": sorted(mutations, key=mutations.get),
         "outputs": sorted(writes),
         "executions": sorted(executions, key=executions.get),
     }
@@ -454,8 +498,8 @@ def _compiler_descendant_role(path: Path) -> bool:
     return name in roles or any(name.endswith("-" + role) for role in roles)
 
 
-def _compiler_descendant_allowed(executable: Path, executable_allowlist: dict[str, str] | None) -> bool:
-    if not _compiler_descendant_role(executable) or not executable.is_file():
+def _physical_tool_allowed(executable: Path, executable_allowlist: dict[str, str] | None) -> bool:
+    if not executable.is_file():
         return False
     try:
         with executable.open("rb") as stream:
@@ -468,6 +512,10 @@ def _compiler_descendant_allowed(executable: Path, executable_allowlist: dict[st
         return expected is not None and file_digest(executable) == expected
     toolchain_roots = ("/usr/bin", "/usr/lib/gcc", "/usr/libexec/gcc", "/usr/local/bin", "/usr/local/swift/usr/bin")
     return any(executable.is_relative_to(root) for root in toolchain_roots)
+
+
+def _compiler_descendant_allowed(executable: Path, executable_allowlist: dict[str, str] | None) -> bool:
+    return _compiler_descendant_role(executable) and _physical_tool_allowed(executable, executable_allowlist)
 
 
 def validate_activity_executions(method: dict[str, Any], invocation: dict[str, Any], executions: list[str], executable_allowlist: dict[str, str] | None = None) -> None:
@@ -486,12 +534,13 @@ def validate_activity_executions(method: dict[str, Any], invocation: dict[str, A
         raise ValueError(f"production root executable mismatch for {method_id}: {actual[0] if actual else None} != {root}")
     allowed = {root}
     compiler_roots = set()
+    strip = None
     if method_type == "compilation" or operation == "wheel-build":
         compiler = resolve_executable(environment.get("CC", "cc"), cwd, environment).resolve(strict=True)
         compiler_roots.add(compiler)
         allowed.add(compiler)
         if operation == "wheel-build":
-            allowed.add(resolve_executable(environment.get("STRIP", "strip"), cwd, environment).resolve(strict=True))
+            strip = resolve_executable(environment.get("STRIP", "strip"), cwd, environment).resolve(strict=True)
     if method_type == "auxiliary":
         operation_paths = {
             "native-finalize": ("/usr/bin/strip", "/bin/chmod"),
@@ -505,6 +554,8 @@ def validate_activity_executions(method: dict[str, Any], invocation: dict[str, A
     elif method_type == "package":
         allowed.add(Path("/usr/bin/python3").resolve())
     for executable in actual:
+        if strip is not None and executable == strip and _physical_tool_allowed(executable, executable_allowlist):
+            continue
         if executable in allowed or _compiler_descendant_allowed(executable, executable_allowlist) and (method_type == "compilation" or operation == "wheel-build"):
             continue
         if any(compiler.name.startswith("nvcc") for compiler in compiler_roots) and executable in {
@@ -729,6 +780,8 @@ def validate_execution_record(
         raise ValueError(f"missing OCI execution identities for {execution_id}")
     if invocation["execution_backend"] == "host" and (invocation["image_manifest_digest"] is not None or invocation["image_config_digest"] is not None):
         raise ValueError(f"host execution carries OCI identities for {execution_id}")
+    if invocation["execution_backend"] == "host" and any(name in invocation["environment"] for name in ("LD_PRELOAD", "LD_AUDIT")):
+        raise ValueError(f"host execution uses a loader hook for {execution_id}")
     runner_path = mapped_path(invocation["runner_path"])
     if file_digest(runner_path) != invocation["runner_digest"]:
         raise ValueError(f"execution runner digest mismatch for {execution_id}")

@@ -447,6 +447,7 @@ def build_image(
         "runtime_executions": runtime_executions,
         "runtime_identity": runtime_identity,
         "builder": builder,
+        "build_args": dict(sorted((build_args or {}).items())),
         "image_reference": image_reference,
         "image_reference_annotations": references,
         "context_path": str(context),
@@ -1700,12 +1701,16 @@ def _run_container(
 @wraps(_run_container)
 def run_container(**kwargs: Any) -> dict[str, Any]:
     result = None
+    original_error = None
     execution_id = kwargs["execution_id"]
     evidence_root = Path(kwargs["evidence_root"])
     identity = hashlib.sha256(execution_id.encode()).hexdigest()[:24]
     cidfile = evidence_root / f"{identity}.cid"
     try:
         result = _run_container(**kwargs)
+    except Exception as error:
+        original_error = error
+        raise
     finally:
         container_id = None
         try:
@@ -1714,6 +1719,9 @@ def run_container(**kwargs: Any) -> dict[str, Any]:
             pass
         if container_id:
             docker_cli = result["runtime_identity"]["docker_cli_path"] if result is not None else kwargs.get("docker", "docker")
+            cleanup = None
+            absence = None
+            cleanup_errors = []
             try:
                 cleanup, _, _, _ = _invoke(
                     [docker_cli, "rm", "--force", container_id],
@@ -1725,29 +1733,40 @@ def run_container(**kwargs: Any) -> dict[str, Any]:
                     environment=_docker_environment(kwargs.get("environment")),
                     source_commit=kwargs.get("source_commit"),
                     source_tree_digest=kwargs.get("source_tree_digest"),
-                    require_success=result is not None,
+                    require_success=True,
                 )
-                if result is not None:
+            except Exception as error:
+                cleanup_errors.append(error)
+            cleanup_id = cleanup["execution_id"] if cleanup is not None else _unique_execution_id(execution_id, "container-remove")
+            try:
+                absence, _, _, _ = _invoke(
+                    [docker_cli, "container", "inspect", container_id],
+                    cwd=Path(kwargs["cwd"]).resolve(strict=True) if kwargs.get("cwd") is not None else evidence_root,
+                    evidence_root=evidence_root,
+                    execution_id=_unique_execution_id(execution_id, "container-absent"),
+                    acceptance_run_id=kwargs["acceptance_run_id"],
+                    parent_execution_id=cleanup_id,
+                    environment=_docker_environment(kwargs.get("environment")),
+                    source_commit=kwargs.get("source_commit"),
+                    source_tree_digest=kwargs.get("source_tree_digest"),
+                    require_success=False,
+                )
+                if absence["exit_code"] == 0:
+                    raise RuntimeError(f"container {container_id} remains present after cleanup")
+            except Exception as error:
+                cleanup_errors.append(error)
+            if result is not None:
+                if cleanup is not None:
                     result["cleanup_execution"] = cleanup
-                    absence, _, _, _ = _invoke(
-                        [docker_cli, "container", "inspect", container_id],
-                        cwd=Path(kwargs["cwd"]).resolve(strict=True) if kwargs.get("cwd") is not None else evidence_root,
-                        evidence_root=evidence_root,
-                        execution_id=_unique_execution_id(execution_id, "container-absent"),
-                        acceptance_run_id=kwargs["acceptance_run_id"],
-                        parent_execution_id=cleanup["execution_id"],
-                        environment=_docker_environment(kwargs.get("environment")),
-                        source_commit=kwargs.get("source_commit"),
-                        source_tree_digest=kwargs.get("source_tree_digest"),
-                        require_success=False,
-                    )
-                    if absence["exit_code"] == 0:
-                        raise RuntimeError(f"container {container_id} remains present after cleanup")
+                if absence is not None:
                     result["absence_execution"] = absence
-                    result = _write_record(Path(result["record_path"]), result)
-            except Exception:
-                if result is not None:
-                    raise
+                result = _write_record(Path(result["record_path"]), result)
+            if cleanup_errors:
+                if original_error is not None:
+                    raise ExceptionGroup("OCI run and cleanup failed", [original_error, *cleanup_errors])
+                if len(cleanup_errors) == 1:
+                    raise cleanup_errors[0]
+                raise ExceptionGroup("OCI cleanup failed", cleanup_errors)
     return result
 
 
@@ -2032,6 +2051,7 @@ def build_image_classic(
         "runtime_executions": runtime_executions,
         "runtime_identity": runtime_identity,
         "builder": "docker",
+        "build_args": {},
         "image_reference": image_reference,
         "image_reference_annotations": [image_reference],
         "context_path": str(context),

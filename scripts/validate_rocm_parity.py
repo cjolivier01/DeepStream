@@ -982,6 +982,80 @@ def _parse_cupti_activity(document: dict[str, Any], device: dict[str, Any], host
     return metadata, records
 
 
+def _workload_process_observation_code(execution_id: str, process_id: int, runner_process_id: int, result_digest: str, terminal_path: str) -> str:
+    return (
+        "import json,os,socket,time\n"
+        "from pathlib import Path\n"
+        f"execution_id={execution_id!r}\n"
+        f"target_pid={process_id}\n"
+        f"runner_pid={runner_process_id}\n"
+        f"result_digest={result_digest!r}\n"
+        f"terminal_path={terminal_path!r}\n"
+        "def ppid(pid):\n"
+        "    for line in Path(f'/proc/{pid}/status').read_text().splitlines():\n"
+        "        if line.startswith('PPid:'):\n"
+        "            return int(line.split()[1])\n"
+        "    raise RuntimeError('missing parent process identity')\n"
+        "stat=Path(f'/proc/{target_pid}/stat').read_text()\n"
+        "fields=stat[stat.rfind(') ')+2:].split()\n"
+        "start_ticks=int(fields[19])\n"
+        "uptime=float(Path('/proc/uptime').read_text().split()[0])\n"
+        "started=time.monotonic_ns()-round(uptime*1_000_000_000)+round(start_ticks*1_000_000_000/os.sysconf('SC_CLK_TCK'))\n"
+        "argv=[os.fsdecode(value) for value in Path(f'/proc/{target_pid}/cmdline').read_bytes().split(b'\\0') if value]\n"
+        "ancestors=[]\n"
+        "if target_pid!=runner_pid:\n"
+        "    current=ppid(target_pid)\n"
+        "    for _ in range(64):\n"
+        "        if current<=1:\n"
+        "            break\n"
+        "        ancestors.append(current)\n"
+        "        if current==runner_pid:\n"
+        "            break\n"
+        "        current=ppid(current)\n"
+        "for _ in range(360000):\n"
+        "    try:\n"
+        "        fields=Path(f'/proc/{target_pid}/stat').read_text().split()\n"
+        "        if fields[2]=='Z':\n"
+        "            break\n"
+        "    except FileNotFoundError:\n"
+        "        break\n"
+        "    time.sleep(0.01)\n"
+        "else:\n"
+        "    raise RuntimeError('workload process did not exit')\n"
+        "for _ in range(360000):\n"
+        "    try:\n"
+        "        terminal=json.loads(Path(terminal_path).read_text())\n"
+        "        break\n"
+        "    except FileNotFoundError:\n"
+        "        time.sleep(0.01)\n"
+        "else:\n"
+        "    raise RuntimeError('missing worker terminal evidence')\n"
+        "ended=terminal['process_exit_monotonic_ns']\n"
+        "started=max(started,terminal['started_monotonic_ns'])\n"
+        "process={'execution_id':execution_id,'process_id':target_pid,'parent_process_id':ancestors[-1] if ancestors else 0,'ancestor_process_ids':ancestors,'argv':argv,'host':socket.gethostname(),'host_id':Path('/etc/machine-id').read_text().strip(),'observation_kind':'runner-descendant','started_monotonic_ns':started,'ended_monotonic_ns':ended,'result_digest':result_digest}\n"
+        "print(json.dumps(process,sort_keys=True,separators=(',',':')))\n"
+    )
+
+
+def _check_workload_process_observation(run: dict[str, Any], activity: dict[str, Any], execution: dict[str, Any], process: dict[str, Any]) -> None:
+    run_id = run["run_id"]
+    record = activity.get("workload_process_observation_execution")
+    _fail(isinstance(record, dict), f"missing workload process observation execution for {run_id}")
+    observation_execution = _check_execution(
+        {"execution": record}, run["execution"]["execution_id"], acceptance_run_id=run["acceptance_run_id"], check_command=False,
+    )
+    result_digest = activity["result_digest"]
+    expected_code = _workload_process_observation_code(run["execution"]["execution_id"], process["process_id"], execution["terminal"]["process_id"], result_digest, run["execution"]["terminal_path"])
+    invocation = observation_execution["invocation"]
+    terminal = observation_execution["terminal"]
+    _fail(invocation["argv"] == ["/usr/bin/python3", "-I", "-S", "-B", "-c", expected_code], f"workload process observation argv mismatch for {run_id}")
+    _fail(invocation["environment"] == _runtime_probe_environment(), f"workload process observation environment mismatch for {run_id}")
+    observation = activity["workload_process_observation"]
+    _fail(Path(terminal["stdout_path"]) == Path(observation["path"]) and terminal["stdout_digest"] == observation["digest"], f"workload process observation output binding mismatch for {run_id}")
+    _fail(invocation["started_wall_ns"] <= Path(observation["path"]).stat().st_mtime_ns <= terminal["ended_wall_ns"], f"workload process observation output freshness mismatch for {run_id}")
+    _fail(execution["invocation"]["started_monotonic_ns"] <= invocation["started_monotonic_ns"] <= execution["terminal"]["process_exit_monotonic_ns"], f"workload process observation execution interval mismatch for {run_id}")
+
+
 def _uses_direct_workload_profiler(run: dict[str, Any]) -> bool:
     activity = run.get("workload_gpu_activity") or {}
     profiler_execution = activity.get("profiler_execution") or {}
@@ -1002,7 +1076,8 @@ def _check_workload_process(
     observation = activity["workload_process_observation"]
     observation_path = Path(observation["path"])
     _fail(_json_evidence(observation_path, observation["digest"], f"workload process observation for {run_id}") == process, f"workload process observation content mismatch for {run_id}")
-    _fail(execution["invocation"]["started_wall_ns"] <= observation_path.stat().st_mtime_ns <= execution["terminal"]["ended_wall_ns"], f"workload process observation freshness mismatch for {run_id}")
+    if execution["invocation"]["execution_backend"] == "oci":
+        _fail(execution["invocation"]["started_wall_ns"] <= observation_path.stat().st_mtime_ns <= execution["terminal"]["ended_wall_ns"], f"workload process observation freshness mismatch for {run_id}")
     expected_process_id = _activity_process_id(metadata.get("pid"), "workload")
     _fail(activity["execution_id"] == run["execution"]["execution_id"] and activity["process_id"] == expected_process_id, f"workload GPU process mismatch for {run_id}")
     _fail(process.get("execution_id") == run["execution"]["execution_id"] and process.get("process_id") == expected_process_id, f"workload process observation mismatch for {run_id}")
@@ -1023,6 +1098,8 @@ def _check_workload_process(
         _fail("--" not in argv and "--pid" in argv and argv[argv.index("--pid") + 1] == str(expected_process_id), f"separate profiler must attach to the workload PID for {run_id}")
         ancestors = process.get("ancestor_process_ids")
         _fail(process.get("observation_kind") == "runner-descendant" and isinstance(ancestors, list), f"workload process ancestry missing for {run_id}")
+        if execution_backend != "oci":
+            _check_workload_process_observation(run, activity, execution, process)
         if execution_backend == "oci":
             _fail(profiler_execution["invocation"]["execution_backend"] == "host", f"OCI workload profiler must execute on the host for {run_id}")
         else:
@@ -4895,7 +4972,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 merge([incoming, scope], alternate)
                 process(node.orelse, alternate)
                 merge([incoming, scope, alternate], constants)
-            elif isinstance(node, python_ast.Try):
+            elif isinstance(node, (python_ast.Try, getattr(python_ast, "TryStar", python_ast.Try))):
                 scopes = []
                 body_scope = dict(constants)
                 process(node.body, body_scope)
@@ -5147,8 +5224,9 @@ def _dependency_mirror_digest(
     return mirror_digest
 
 
-def _docker_stages(text: str) -> list[dict[str, Any]]:
+def _docker_stages(text: str, build_args: dict[str, str] | None = None, require_resolved: bool = False) -> list[dict[str, Any]]:
     arguments = dict(re.findall(r"(?m)^\s*ARG\s+([A-Za-z_]\w*)=([^\s#]+)", text))
+    arguments.update(build_args or {})
     stages = []
     aliases = {}
     for match in re.finditer(r"(?m)^\s*FROM\s+(.+)$", text):
@@ -5161,7 +5239,18 @@ def _docker_stages(text: str) -> list[dict[str, Any]]:
                 tokens.pop(0)
         if not tokens:
             continue
-        image = re.sub(r"\$\{([A-Za-z_]\w*)(?::-([^}]+))?\}", lambda found: arguments.get(found.group(1), found.group(2) or found.group(0)), tokens[0])
+
+        def expand(found: re.Match[str]) -> str:
+            name, fallback = found.group(1) or found.group(3), found.group(2)
+            if name in arguments:
+                return arguments[name]
+            if fallback is not None:
+                return fallback
+            _fail(not require_resolved, f"unresolved FROM expansion for {found.group(0)}")
+            return found.group(0)
+
+        image = re.sub(r"\$\{([A-Za-z_]\w*)(?::-([^}]+))?\}|\$([A-Za-z_]\w*)", lambda found: expand(found), tokens[0])
+        _fail(not require_resolved or not re.search(r"\$\{?[A-Za-z_]", image), f"unresolved FROM expansion for {tokens[0]}")
         alias = tokens[2] if len(tokens) >= 3 and tokens[1].upper() == "AS" else None
         stage = {"offset": match.start(), "image": image, "alias": alias, "base": aliases.get(image)}
         stages.append(stage)
@@ -5170,8 +5259,8 @@ def _docker_stages(text: str) -> list[dict[str, Any]]:
     return stages
 
 
-def _final_docker_base(path: str, text: str) -> dict[str, Any]:
-    stages = _docker_stages(text)
+def _final_docker_base(path: str, text: str, build_args: dict[str, str] | None = None) -> dict[str, Any]:
+    stages = _docker_stages(text, build_args, require_resolved=True)
     _fail(bool(stages), f"container definition has no FROM stage: {path}")
     base = stages[-1]
     while base["base"] is not None:
@@ -5498,15 +5587,28 @@ def _source_inventory(
                 expanded_line = shell_command_text(line)
                 download = re.search(r"\b(?:curl|wget|docker\s+pull)\b", expanded_line)
                 if download is not None:
-                    references = list(dict.fromkeys(re.findall(r"\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)", expanded_line)))
-                    for name_match in references:
-                        name = name_match[0] or name_match[1]
-                        value = shell_variables.get(name) or (resolved_urls or {}).get(f"{path}:${name}")
-                        _fail(bool(value), f"unresolved shell download URL for {path}:${name}")
-                        if "docker pull" not in expanded_line and re.search(r"https?://", expanded_line) is None:
-                            _fail(urlsplit(value).scheme in {"http", "https"}, f"unsupported shell download URL for {path}:${name}")
-                        expanded_line = re.sub(rf"\$\{{{name}\}}|\${name}\b", value, expanded_line)
-                    if not references and re.search(r"https?://", expanded_line) is None and "docker pull" not in expanded_line:
+                    had_references = False
+                    for _ in range(16):
+                        references = list(dict.fromkeys(re.findall(r"\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)", expanded_line)))
+                        if not references:
+                            break
+                        had_references = True
+                        changed = False
+                        for name_match in references:
+                            name = name_match[0] or name_match[1]
+                            value = shell_variables.get(name) or (resolved_urls or {}).get(f"{path}:${name}")
+                            _fail(bool(value), f"unresolved shell download URL for {path}:${name}")
+                            substituted = re.sub(rf"\$\{{{name}\}}|\${name}\b", value, expanded_line)
+                            changed = changed or substituted != expanded_line
+                            expanded_line = substituted
+                        if not changed:
+                            break
+                    else:
+                        _fail(False, f"shell download expansion did not reach a fixed point for {path}:{line.strip()}")
+                    _fail(not re.search(r"\$\{?[A-Za-z_]", expanded_line), f"residual shell download reference for {path}:{line.strip()}")
+                    if had_references and re.search(r"https?://", expanded_line) is None and "docker pull" not in expanded_line:
+                        _fail(False, f"unsupported shell download URL for {path}:{line.strip()}")
+                    if not had_references and re.search(r"https?://", expanded_line) is None and "docker pull" not in expanded_line:
                         _fail(False, f"nonliteral shell download arguments for {path}:{line.strip()}")
                 container_lines.append(expanded_line)
                 line_offset = logical_text.find(line)
@@ -6031,9 +6133,9 @@ def _check_independent_source_input(source_path: str, digest: str, data: dict[st
     _fail(False, f"production source input is outside tracked/sealed sources for {source_path}")
 
 
-def _production_activity_inputs(trace_path: Path, cwd: Path, argv: list[str]) -> tuple[dict[str, list[str]], set[str], set[str]]:
+def _production_activity_inputs(trace_path: Path, cwd: Path, argv: list[str], preexisting_paths: set[str] | None = None) -> tuple[dict[str, list[str]], set[str], set[str]]:
     try:
-        closure = read_activity_trace(trace_path, cwd)
+        closure = read_activity_trace(trace_path, cwd, preexisting_paths)
     except (OSError, ValueError) as error:
         raise ParityError(f"invalid production activity trace: {error}") from error
     trusted_roots = ("/bin", "/sbin", "/lib", "/lib64", "/usr", "/etc", "/proc", "/sys", "/dev")
@@ -6067,7 +6169,18 @@ def _check_production_source_closure(record: dict[str, Any], method: dict[str, A
     for source_path, digest in record["source_inputs"].items():
         _check_independent_source_input(source_path, digest, data, prior_outputs)
     invocation = evidence["invocation"]
-    closure, activity_inputs, activity_metadata_inputs = _production_activity_inputs(Path(invocation["activity_trace"]["path"]), Path(invocation["cwd"]), invocation["argv"])
+    preexisting_paths = {str(Path(record["root"]) / entry["path"]) for entry in record["before_entries"]}
+    closure, activity_inputs, activity_metadata_inputs = _production_activity_inputs(Path(invocation["activity_trace"]["path"]), Path(invocation["cwd"]), invocation["argv"], preexisting_paths)
+    root = Path(record["root"])
+    declared_dependency_file = record.get("dependency_file")
+    for value in [*closure["outputs"], *closure["mutations"]]:
+        candidate = Path(value)
+        if declared_dependency_file is not None and candidate.resolve(strict=False) == Path(declared_dependency_file).resolve(strict=False):
+            continue
+        if candidate.is_absolute() and candidate.resolve(strict=False).is_relative_to(root):
+            continue
+        _fail(candidate.parent == Path("/tmp") and value not in preexisting_paths and not candidate.exists() and not candidate.is_symlink(), f"production write outside declared root for {method_id}: {value}")
+    _fail(record.get("activity_mutations") == closure["mutations"], f"production mutation record mismatch for {method_id}")
     _fail(record.get("activity_inputs") == sorted(activity_inputs) and record.get("activity_metadata_inputs") == sorted(activity_metadata_inputs), f"production activity input record mismatch for {method_id}")
     executable_allowlist = None
     if data["acceptance_run"].get("host_allowlist_path"):
@@ -6090,6 +6203,9 @@ def _check_production_source_closure(record: dict[str, Any], method: dict[str, A
         for item in record.get("activity_executions", [])
     ]
     _fail(recorded_executions == expected_executions, f"production descendant execution closure mismatch for {method_id}")
+    details = root.stat()
+    current_metadata = {"mode": details.st_mode & 0o7777, "uid": details.st_uid, "gid": details.st_gid}
+    _fail(record.get("root_metadata_before") == record.get("root_metadata_after") == current_metadata, f"production root-directory metadata changed for {method_id}")
     declared = set(record["source_inputs"])
     if record["method_type"] != "compilation":
         actual_inputs = activity_inputs | activity_metadata_inputs if method.get("operation") in {"metadata", "link-assets"} else activity_inputs
@@ -6135,15 +6251,28 @@ def _check_container_build_command(build_execution: dict[str, Any], build: dict[
     _fail(option_values("--pull") == ["false"], f"container build pull is not disabled for {label}")
     _fail(option_values("--file") == [build["definition_path"]], f"container build definition argument mismatch for {label}")
     _fail(option_values("--tag") == [build["image_reference"]], f"container build tag argument mismatch for {label}")
+    supplied_build_args = []
+    for index, argument in enumerate(argv):
+        if argument == "--build-arg" and index + 1 < len(argv):
+            supplied_build_args.append(argv[index + 1])
+        elif argument.startswith("--build-arg="):
+            supplied_build_args.append(argument.split("=", 1)[1])
+    expected_build_args = [f"{key}={value}" for key, value in sorted((build.get("build_args") or {}).items())]
+    _fail(supplied_build_args == expected_build_args, f"container build ARG evidence mismatch for {label}")
     _fail(bool(argv) and argv[-1] == build["context_path"], f"container build context argument mismatch for {label}")
+    archive = Path(build["oci_archive_path"])
+    _fail(archive.is_file(), f"container build archive is missing for {label}")
+    archive_mtime = archive.stat().st_mtime_ns
     if buildx:
-        _fail(option_values("--output") == [f"type=oci,dest={build['oci_archive_path']}"], f"buildx output identity mismatch for {label}")
+        _fail(build_execution["invocation"]["started_wall_ns"] <= archive_mtime <= build_execution["terminal"]["ended_wall_ns"], f"buildx output freshness mismatch for {label}")
         return
     _fail(save_execution is not None, f"classic build save evidence missing for {label}")
     save_invocation = save_execution["invocation"]
     save_argv = save_invocation["argv"]
     _fail(save_invocation["executable_path"] == identity["docker_cli_path"] and save_invocation["executable_digest"] == identity["docker_cli_digest"], f"classic build save executable mismatch for {label}")
     _fail(save_argv[1:] == ["save", "--output", build["oci_archive_path"], build["image_reference"]], f"classic build save command mismatch for {label}")
+    _fail(build_execution["terminal"]["ended_monotonic_ns"] <= save_execution["invocation"]["started_monotonic_ns"], f"classic save started before build completion for {label}")
+    _fail(save_execution["invocation"]["started_wall_ns"] <= archive_mtime <= save_execution["terminal"]["ended_wall_ns"], f"classic archive freshness mismatch for {label}")
 
 
 def _check_acceptance_production(data: dict[str, Any]) -> None:
@@ -6495,6 +6624,11 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             if "workload_gpu_activity" in run and not _uses_direct_workload_profiler(run)
         )
         execution_records.extend(
+            {"execution": run["workload_gpu_activity"]["workload_process_observation_execution"]}
+            for component in leaves for run in component["validation_runs"]
+            if "workload_gpu_activity" in run and not _uses_direct_workload_profiler(run) and not run.get("oci_runtime")
+        )
+        execution_records.extend(
             {"execution": endpoint_execution}
             for component in leaves for run in component["validation_runs"] for test in run["test_results"]
             for endpoint_execution in test.get("endpoint_executions", {}).values()
@@ -6808,6 +6942,9 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                     parent_id = run["execution"]["parent_execution_id"] if activity["profiler_execution"]["execution_id"] == run["execution"]["execution_id"] else run["execution"]["execution_id"]
                     profiler_execution = _check_execution({"execution": activity["profiler_execution"]}, parent_id, acceptance_run_id=run["acceptance_run_id"], check_command=False)
                     _check_allowed_executable(profiler_execution, allowed_paths)
+                    if not run.get("oci_runtime") and "workload_process_observation_execution" in activity:
+                        observation_execution = activity["workload_process_observation_execution"]
+                        _check_allowed_executable(_check_execution({"execution": observation_execution}, observation_execution["parent_execution_id"], acceptance_run_id=observation_execution["acceptance_run_id"], check_command=False), allowed_paths)
                 if "oci_runtime" in run:
                     _check_container_cleanup(run["oci_runtime"], run["acceptance_run_id"], allowed_paths)
                     _check_oci_runtime_evidence(run["oci_runtime"], run["acceptance_run_id"], allowed_paths, backend=run["backend"])
@@ -7010,8 +7147,6 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                         _fail(declared["digest"] == actual.get("digest"), f"container build/archive context digest mismatch for {record['image_id']}:{path}")
                 package = packages[record["backend"]]
                 expected_payload = {item["path"]: item["digest"] for item in package["payload_entries"]}
-                if build.get("builder") == "docker":
-                    expected_payload["Dockerfile"] = build["definition_digest"]
                 base_payload = {item["path"]: item["digest"] for item in record["base_payload_entries"]}
                 for item in record["base_payload_entries"]:
                     check_payload_permission(record, item, f"oci:{record['base_inventory_id']}:{item['path']}", record["base_image_digest"])
@@ -7038,6 +7173,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                     expected_image_id=recorded_image.get("image_id"),
                     expected_manifest_digest=record["image_digest"],
                     expected_payload=expected_payload,
+                    optional_payload={"Dockerfile": build["definition_digest"]},
                     execution_context={"execution": recorded_cache["execution"]} if recorded_cache else None,
                 )
                 build_inspection = _json_evidence(build["oci_inspection_path"], build["oci_inspection_digest"], "OCI build inspection")
@@ -7091,7 +7227,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             _fail(definition is not None and definition["category"] == "container-definition" and record["definition_digest"] == definition["digest"], f"container definition identity mismatch for {record['image_id']}")
             definition_path = definition["origin"].removeprefix("container-definition:")
             definition_text = Path(build["definition_path"]).read_text()
-            final_base = _final_docker_base(definition_path, definition_text)
+            final_base = _final_docker_base(definition_path, definition_text, build.get("build_args", {}))
             _fail(record["base_inventory_id"] == final_base["id"] and base_origin == final_base["origin"], f"container final-stage base mismatch for {record['image_id']}")
             base = inventory.get(record["base_inventory_id"])
             _fail(base is not None and base["category"] == "container-base" and record["base_reference_digest"] == base["digest"], f"container base reference identity mismatch for {record['image_id']}")

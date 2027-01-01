@@ -2711,6 +2711,7 @@
               "items": { "type": "string", "minLength": 1 }
             },
             "workload_process_observation": { "$ref": "#/$defs/evidence_reference" },
+            "workload_process_observation_execution": { "$ref": "#/$defs/execution_record" },
             "workload_process": {
               "type": "object",
               "required": ["execution_id", "process_id", "parent_process_id", "argv", "host", "host_id", "observation_kind", "started_monotonic_ns", "ended_monotonic_ns", "result_digest"],

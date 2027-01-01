@@ -24,6 +24,11 @@ def _entries(root: Path) -> list[dict[str, Any]]:
     return snapshot_tree(root)["entries"] if root.is_dir() else []
 
 
+def _root_metadata(root: Path) -> dict[str, int]:
+    details = root.stat()
+    return {"mode": details.st_mode & 0o7777, "uid": details.st_uid, "gid": details.st_gid}
+
+
 def _dependency_file_inputs(path: Path) -> set[str]:
     text = re.sub(r"\\\r?\n", " ", path.read_text())
     inputs = set()
@@ -115,8 +120,8 @@ def _validate_compilation_method(method: dict[str, Any], environment: dict[str, 
         _validate_auxiliary_operation(method)
 
 
-def _activity_inputs(trace_path: Path, cwd: Path, argv: list[str]) -> tuple[dict[str, list[str]], set[str], set[str]]:
-    closure = read_activity_trace(trace_path, cwd)
+def _activity_inputs(trace_path: Path, cwd: Path, argv: list[str], preexisting_paths: set[str] | None = None) -> tuple[dict[str, list[str]], set[str], set[str]]:
+    closure = read_activity_trace(trace_path, cwd, preexisting_paths)
     trusted_roots = ("/bin", "/sbin", "/lib", "/lib64", "/usr", "/etc", "/proc", "/sys", "/dev")
     inputs = {
         value for value in closure["inputs"]
@@ -193,6 +198,7 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
             if _digest_file(candidate) != expected_digest:
                 raise ValueError(f"acceptance method {method_id} source input digest mismatch for {source_path}")
         before = _entries(root)
+        root_metadata_before = _root_metadata(root)
         for output_path in [*method.get("outputs", {}), *method.get("links", {})]:
             (root / output_path).parent.mkdir(parents=True, exist_ok=True)
         dependency_file = Path(method["dependency_file"]) if method["method_type"] == "compilation" else None
@@ -222,7 +228,17 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
             require_success=True,
         )
         invocation = evidence["invocation"]
-        closure, activity_inputs, activity_metadata_inputs = _activity_inputs(Path(invocation["activity_trace"]["path"]), Path(invocation["cwd"]), invocation["argv"])
+        preexisting_paths = {str(root / entry["path"]) for entry in before}
+        closure, activity_inputs, activity_metadata_inputs = _activity_inputs(Path(invocation["activity_trace"]["path"]), Path(invocation["cwd"]), invocation["argv"], preexisting_paths)
+        for value in [*closure["outputs"], *closure["mutations"]]:
+            candidate = Path(value)
+            if dependency_file is not None and candidate.resolve(strict=False) == dependency_file.resolve(strict=False):
+                continue
+            if candidate.is_absolute() and candidate.resolve(strict=False).is_relative_to(root):
+                continue
+            if candidate.parent == Path("/tmp") and value not in preexisting_paths and not candidate.exists() and not candidate.is_symlink():
+                continue
+            raise ValueError(f"acceptance method {method_id} wrote outside its declared root: {value}")
         validate_activity_executions(method, invocation, closure["executions"], manifest.get("executable_allowlist"))
         activity_executions = [
             {"path": value, "digest": _digest_file(Path(value))}
@@ -245,6 +261,9 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
         if compiler_inputs is not None and compiler_inputs != set(source_inputs):
             raise ValueError(f"acceptance method {method_id} compiler input closure mismatch: actual={sorted(compiler_inputs)} declared={sorted(source_inputs)}")
         after = _entries(root)
+        root_metadata_after = _root_metadata(root)
+        if root_metadata_before != root_metadata_after:
+            raise ValueError(f"acceptance method {method_id} modified root-directory metadata")
         expected_files = method.get("outputs", {})
         expected_links = method.get("links", {})
         actual_files = {entry["path"]: entry["digest"] for entry in after if entry["type"] == "file"}
@@ -283,7 +302,10 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
             "source_inputs": source_inputs,
             "activity_inputs": sorted(activity_inputs),
             "activity_metadata_inputs": sorted(activity_metadata_inputs),
+            "activity_mutations": closure["mutations"],
             "activity_executions": activity_executions,
+            "root_metadata_before": root_metadata_before,
+            "root_metadata_after": root_metadata_after,
             "before_entries": before,
             "after_entries": after,
             "outputs": expected_files,
