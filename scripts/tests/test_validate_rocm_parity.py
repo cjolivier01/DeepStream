@@ -5387,6 +5387,26 @@ def test_unshare_separates_clone_fs_cwd(tmp_path):
     assert result["outputs"] == [str(outside / "escaped")]
 
 
+@pytest.mark.parametrize("flags", ["CLONE_NEWUSER", "CLONE_NEWNS"])
+def test_implicit_unshare_separates_cwd(tmp_path, flags):
+    method = tmp_path / "method"
+    outside = tmp_path / "outside"
+    method.mkdir()
+    outside.mkdir()
+    trace = tmp_path / f"implicit-unshare-{flags}.strace"
+    trace.write_text(
+        f'100 openat(AT_FDCWD, "{outside}", O_RDONLY|O_DIRECTORY) = 4\n'
+        f'100 openat(AT_FDCWD, "{method}", O_RDONLY|O_DIRECTORY) = 5\n'
+        '100 clone(child_stack=NULL, flags=CLONE_FS|SIGCHLD) = 101\n'
+        f'101 unshare({flags}) = 0\n'
+        '101 fchdir(4) = 0\n'
+        '100 fchdir(5) = 0\n'
+        '101 openat(AT_FDCWD, "escaped", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 9\n'
+    )
+    result = read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
+    assert result["outputs"] == [str(outside / "escaped")]
+
+
 def test_unfinished_descriptor_xattr_fails_closed(tmp_path):
     method = tmp_path / "method"
     outside = tmp_path / "outside"
@@ -13618,6 +13638,40 @@ def test_http_attribute_receivers_and_mixed_get_signatures():
     assert len(downloads) == 2
     module_data = "import requests\nSession = requests.__dict__.get('Session')\n"
     _, downloads = _python_dynamic_inventory("module_data.py", module_data)
+    assert downloads == []
+
+
+def test_http_optional_arguments_and_receiver_namespaces():
+    optional = (
+        "import requests\n"
+        "s = requests.Session()\n"
+        "f = s.get if flag else requests.Session.get\n"
+        "f('https://example.invalid/bound.bin', 'https://example.invalid/params.bin')\n"
+    )
+    _, downloads = _python_dynamic_inventory("optional_arguments.py", optional)
+    assert {download["url"] for download in downloads} == {"https://example.invalid/bound.bin"}
+    post_body = (
+        "import requests\n"
+        "s = requests.Session()\n"
+        "f = s.post if flag else requests.Session.post\n"
+        "f('https://example.invalid/real.onnx', 'https://example.invalid/body')\n"
+    )
+    _, downloads = _python_dynamic_inventory("optional_post_body.py", post_body)
+    assert {download["url"] for download in downloads} == {"https://example.invalid/real.onnx"}
+    internal_api = "import httpx._api\nhttpx._api.get('https://example.invalid/internal-api.onnx')\n"
+    _, downloads = _python_dynamic_inventory("internal_api.py", internal_api)
+    assert [download["url"] for download in downloads] == ["https://example.invalid/internal-api.onnx"]
+    mappings = (
+        "class Config:\n"
+        "    pass\n"
+        "self = Config()\n"
+        "self.client_config = {}\n"
+        "self.client_config.get('https://example.invalid/tenant')\n"
+        "def client_config():\n"
+        "    return {}\n"
+        "client_config().get('https://example.invalid/tenant')\n"
+    )
+    _, downloads = _python_dynamic_inventory("mapping_receivers.py", mappings)
     assert downloads == []
 
 

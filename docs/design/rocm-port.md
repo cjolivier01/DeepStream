@@ -2419,8 +2419,9 @@ ancestry across `fork`/`vfork`/`clone`/`clone3`; `CLONE_FS` shares subsequent
 cwd changes, other children receive a copy, and unknown relative ancestry fails
 closed. Descriptor-only syscalls are traced explicitly, and inherited standard
 I/O descriptors have recorded evidence paths. `fchdir` updates the shared
-`CLONE_FS` cwd and establishes directory state; generic `unshare` separates cwd
-and descriptor state. `close_range` applies range closing, unshare, and
+`CLONE_FS` cwd and establishes directory state; generic `unshare`, including
+`CLONE_NEWNS` and `CLONE_NEWUSER`, separates cwd and descriptor state.
+`close_range` applies range closing, unshare, and
 close-on-exec behavior, while descriptor xattr and other mutations resolve
 through the same table. Unfinished descriptor mutations with ambiguous resume
 ordering fail closed. Descriptor tables are copied across process creation and
@@ -2679,10 +2680,11 @@ unbound methods skip their receiver argument. Conditional receivers,
 constructors, module-attribute aliases, and context managers preserve markers,
 and unaliased dotted imports bind their top-level module. General attributes
 propagate only through module/namespace receivers, so instance data lookups are
-not HTTP downloads. Dotted attributes, subscripts, and named factory receivers
-retain session/client calls without reinterpreting adapter or `__dict__` data.
-Mixed bound/unbound `request`/`get` calls select the URL by each
-interpretation's receiver offset, resolving method constants and unions
+not HTTP downloads. Dotted attributes, subscripts, and exact named factory
+receivers retain session/client calls without reinterpreting adapter, `__dict__`,
+or `client_config` data; real `httpx._api` functions remain in scope. Mixed
+bound/unbound `request`/`get` calls use receiver compatibility rather than arity,
+preserving optional arguments while resolving method constants and unions
 including `TRACE` and `CONNECT` without treating an HTTP verb as a download URL.
 Docker info proof must finish no later than the launch it authenticates.
 Comprehension targets stay comprehension-local, loop-else bodies retain lexical

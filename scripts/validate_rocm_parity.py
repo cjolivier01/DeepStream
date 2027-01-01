@@ -5109,14 +5109,20 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 markers.add(marker)
         return markers
 
+    def http_receiver_name(value: str) -> bool:
+        name = value.lower()
+        if name in {"client", "clients", "session", "sessions", "http", "httpx", "requests", "urllib", "http_client", "http_session"}:
+            return True
+        return re.fullmatch(r"(?:get|make|create|new|build)_(?:http_)?(?:client|session)(?:_factory)?|(?:client|session)_factory", name) is not None
+
     def http_receiver_fallback(node: python_ast.AST) -> bool:
         if isinstance(node, python_ast.Name):
-            return any(token in node.id.lower() for token in ("session", "client", "http", "requests", "urllib"))
+            return http_receiver_name(node.id)
         if isinstance(node, python_ast.Attribute):
             canonical = python_ast.unparse(node)
             if canonical in http_namespaces or canonical in supported_constructors:
                 return True
-            return any(token in node.attr.lower() for token in ("session", "client", "http", "requests", "urllib"))
+            return http_receiver_name(node.attr)
         if isinstance(node, python_ast.Subscript):
             return http_receiver_fallback(node.value)
         if isinstance(node, python_ast.Call):
@@ -5142,8 +5148,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             interpretations.add((syntactic_api, 1 if receiver in supported_constructors else 0))
         return interpretations
 
-    http_methods = {"get", "post", "put", "patch", "delete", "head", "options", "request", "download", "urlretrieve", "urlopen"}
-    http_namespaces = {"requests", "requests.api", "requests.sessions", "httpx", "urllib", "urllib.request"}
+    http_methods = {"get", "post", "put", "patch", "delete", "head", "options", "request", "download", "stream", "urlretrieve", "urlopen"}
+    http_namespaces = {"requests", "requests.api", "requests.sessions", "httpx", "httpx._api", "urllib", "urllib.request"}
     supported_constructors = {"requests.Session", "requests.sessions.Session", "httpx.Client", "httpx.AsyncClient", "urllib.request.Session"}
 
     def http_constructor(node: python_ast.AST, constants: ScopeState) -> set[tuple[str, str, str]]:
@@ -5238,6 +5244,20 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         value, _ = _python_expression(node, constants)
         return {value}
 
+    def receiver_compatibility(node: python_ast.AST, constants: ScopeState) -> bool | None:
+        values = possible_expression_values(node, constants)
+        if values and all(isinstance(value, tuple) and len(value) == 3 and value[0] == "http-alias" and value[1] in supported_constructors and not value[2] for value in values):
+            return True
+        if values and all(isinstance(value, str) for value in values):
+            return False
+        if not isinstance(node, (python_ast.Name, python_ast.IfExp)):
+            markers = http_attribute(node, constants)
+            if markers and all(marker[0] == "http-alias" and marker[1] in supported_constructors and not marker[2] for marker in markers):
+                return True
+        if isinstance(node, (python_ast.Constant, python_ast.List, python_ast.Tuple, python_ast.Dict, python_ast.Set)):
+            return False
+        return None
+
     def emit_call(node: python_ast.Call, constants: ScopeState) -> None:
         load_results.pop(node, None)
         for key in list(download_results):
@@ -5257,13 +5277,20 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             method_values = possible_expression_values(node.args[receiver_offset], constants)
             if method_values and all(isinstance(method, str) and method.upper() in methods for method in method_values):
                 positional_requests.add(receiver_offset)
-        positional_receivers = {
-            receiver_offset for http_api, receiver_offset in http_apis
-            if http_api != "request" and len(node.args) > receiver_offset
-        }
-        required_receiver = max(positional_receivers, default=0)
+        clear_receivers = set()
+        incompatible_receivers = set()
+        for http_api, receiver_offset in http_apis:
+            if not receiver_offset or len(node.args) <= receiver_offset + (1 if http_api == "request" else 0):
+                continue
+            compatibility = receiver_compatibility(node.args[0], constants)
+            if compatibility is True:
+                clear_receivers.add(receiver_offset)
+            elif compatibility is False:
+                incompatible_receivers.add(receiver_offset)
         for http_api, receiver_offset in sorted(http_apis):
-            if receiver_offset < required_receiver:
+            if clear_receivers and receiver_offset not in clear_receivers:
+                continue
+            if receiver_offset in incompatible_receivers:
                 continue
             if http_api == "request" and positional_requests and receiver_offset not in positional_requests:
                 continue

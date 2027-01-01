@@ -853,7 +853,7 @@ def read_activity_trace(
             continue
         strings = re.findall(r'"((?:\\.|[^"\\])*)"', arguments)
         if syscall == "unshare":
-            if "CLONE_FS" in arguments:
+            if "CLONE_FS" in arguments or "CLONE_NEWNS" in arguments or "CLONE_NEWUSER" in arguments:
                 if pid not in working_directories:
                     raise ValueError(f"cannot establish cwd ancestry for unshare PID {pid}")
                 working_directories[pid] = {"cwd": working_directories[pid]["cwd"]}
