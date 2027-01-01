@@ -339,6 +339,11 @@ def _docker_heredocs(declaration: str) -> list[tuple[str, bool]]:
         delimiter_quote = None
         dynamic = False
         present = False
+
+        def expanding_dollar(position: int) -> bool:
+            following = declaration[position + 1] if position + 1 < len(declaration) else ""
+            return bool(following) and (following.isalpha() or following in "_{([0123456789?@#$*!-")
+
         while cursor < len(declaration):
             character = declaration[cursor]
             if delimiter_quote is None and (character.isspace() or character in ";|&<>"):
@@ -355,9 +360,9 @@ def _docker_heredocs(declaration: str) -> list[tuple[str, bool]]:
                     if following in {'$', '`', '"', "\\"}:
                         characters.append(following)
                     else:
-                        characters.append("\\")
+                        characters.extend(["\\", following])
                 else:
-                    if character == "$" and delimiter_quote == '"':
+                    if character == "$" and delimiter_quote == '"' and expanding_dollar(cursor):
                         dynamic = True
                     characters.append(character)
             elif character in {"'", '"'}:
@@ -368,7 +373,7 @@ def _docker_heredocs(declaration: str) -> list[tuple[str, bool]]:
                     raise ValueError("unterminated Docker heredoc delimiter")
                 characters.append(declaration[cursor])
             else:
-                if character == "$":
+                if character == "$" and expanding_dollar(cursor):
                     dynamic = True
                 characters.append(character)
             cursor += 1
@@ -534,9 +539,9 @@ def _docker_argument(declaration: str, current: dict[str, str | None], inherited
 
 
 def _docker_expand(value: str, arguments: Mapping[str, str | None], require_resolved: bool, label: str, depth: int = 0) -> str:
-    def replacement(match: re.Match[str]) -> str:
-        name = match.group(1) or match.group(4)
-        operator, word = match.group(2), match.group(3)
+    def evaluate(name: str, operator: str | None, word: str | None, original: str) -> str:
+        if re.fullmatch(r"[A-Za-z_]\w*", name) is None:
+            raise ValueError(f"invalid {label} expansion: {original}")
         present = name in arguments and arguments[name] is not None
         nonempty = present and arguments[name] != ""
         selected = nonempty if operator in {":-", ":+"} else present
@@ -547,15 +552,60 @@ def _docker_expand(value: str, arguments: Mapping[str, str | None], require_reso
         if present:
             return arguments[name]
         if require_resolved:
-            raise ValueError(f"unresolved {label} expansion for {match.group(0)}")
-        return match.group(0)
+            raise ValueError(f"unresolved {label} expansion for {original}")
+        return original
 
-    expanded = re.sub(r"\$\{([A-Za-z_]\w*)(?:(:-|:\+|-|\+)([^}]*))?\}|\$([A-Za-z_]\w*)", replacement, value)
+    def parameter(expression: str) -> tuple[str, str | None, str | None]:
+        level = 0
+        for index, character in enumerate(expression):
+            if character == "{":
+                level += 1
+            elif character == "}":
+                level -= 1
+            elif level == 0:
+                if expression.startswith((":-", ":+"), index):
+                    return expression[:index], expression[index:index + 2], expression[index + 2:]
+                if character in "-+":
+                    return expression[:index], character, expression[index + 1:]
+        return expression, None, None
+
+    expanded = []
+    index = 0
+    literal_dollar = "\0"
+    while index < len(value):
+        if value.startswith("$$", index):
+            expanded.append(literal_dollar)
+            index += 2
+            continue
+        if value.startswith("${", index):
+            end = index + 2
+            level = 1
+            while end < len(value) and level:
+                if value[end] == "{":
+                    level += 1
+                elif value[end] == "}":
+                    level -= 1
+                end += 1
+            if level:
+                raise ValueError(f"unresolved {label} expansion for {value[index:]}")
+            original = value[index:end]
+            name, operator, word = parameter(value[index + 2:end - 1])
+            expanded.append(evaluate(name, operator, word, original))
+            index = end
+            continue
+        match = re.match(r"\$([A-Za-z_]\w*)", value[index:])
+        if match is not None:
+            expanded.append(evaluate(match.group(1), None, None, match.group(0)))
+            index += len(match.group(0))
+        else:
+            expanded.append(value[index])
+            index += 1
+    expanded = "".join(expanded)
     if require_resolved and re.search(r"\$\{?[A-Za-z_]", expanded):
         if depth >= 32:
             raise ValueError(f"cyclic {label} expansion for {value}")
         return _docker_expand(expanded, arguments, require_resolved, label, depth + 1)
-    return expanded
+    return expanded.replace(literal_dollar, "$")
 
 
 def docker_stages(text: str, build_args: Mapping[str, str] | None = None, require_resolved: bool = False) -> list[dict[str, Any]]:

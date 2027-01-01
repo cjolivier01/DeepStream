@@ -10877,6 +10877,15 @@ def test_docker_syntax_preserves_token_and_stage_identity():
     assert docker_external_image_references(static_dollar) == ["busybox"]
     escaped_quote = "FROM scratch\nRUN <<\"EO\\\\F\"\nEO\\F\nCOPY --from=busybox /a /b\n"
     assert docker_external_image_references(escaped_quote) == ["busybox"]
+    ordinary_escape = 'FROM scratch\nRUN <<"EO\\F"\npayload\nEO\\F\nCOPY --from=busybox /a /b\n'
+    assert docker_external_image_references(ordinary_escape) == ["busybox"]
+    nested_suffix = "ARG OTHER=evil.invalid/example:1\nARG OTHERatch=scratch\nARG BASE=\nFROM ${BASE:-${OTHER}atch}\n"
+    assert docker_stages(nested_suffix, require_resolved=True)[0]["image"] == "evil.invalid/example:1atch"
+    assert docker_external_image_references(nested_suffix) == ["evil.invalid/example:1atch"]
+    literal_double = 'FROM scratch\nRUN <<"$"\necho hi\n$\nCOPY --from=busybox /a /b\n'
+    literal_unquoted = 'FROM scratch\nRUN <<$\necho hi\n$\nCOPY --from=busybox /a /b\n'
+    assert docker_external_image_references(literal_double) == ["busybox"]
+    assert docker_external_image_references(literal_unquoted) == ["busybox"]
     nested = "ARG OTHER=debian:12\nARG BASE=\nFROM ${BASE:-$OTHER}\n"
     assert docker_stages(nested, require_resolved=True)[0]["image"] == "debian:12"
     assert docker_stages(nested.replace("$OTHER", "${OTHER}"), require_resolved=True)[0]["image"] == "debian:12"
@@ -13212,6 +13221,25 @@ def test_http_aliases_evaluate_all_reaching_markers():
         "https://example.invalid/reachable.bin",
         "https://example.invalid/session.bin",
     ]
+
+
+def test_http_constructor_attributes_and_mixed_method_interpretations():
+    assigned = (
+        "import os, requests, httpx\n"
+        "module = requests if os.environ.get('USE_REQUESTS') else httpx\n"
+        "Constructor = module.Session\n"
+        "x = Constructor()\n"
+        "x.get('https://example.invalid/unsealed.bin')\n"
+    )
+    _, downloads = _python_dynamic_inventory("assigned_constructor.py", assigned)
+    assert [download["url"] for download in downloads] == ["https://example.invalid/unsealed.bin"]
+    mixed = (
+        "import os, requests\n"
+        "fetch = requests.request if os.environ.get('USE_REQUEST') else requests.get\n"
+        "fetch('GET', PAYLOAD_URL)\n"
+    )
+    _, downloads = _python_dynamic_inventory("mixed_methods.py", mixed)
+    assert [(download["url"], download["expression"]) for download in downloads] == [(None, "PAYLOAD_URL")]
 
 
 def test_http_aliases_reanalyze_module_and_converge_competing_writers():

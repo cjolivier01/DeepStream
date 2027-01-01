@@ -2524,9 +2524,11 @@ images named by `COPY --from` and `RUN --mount from=`. Dockerfile instructions
 are parsed case-insensitively as logical lines with token-preserving
 continuations and quote/arithmetic/command-substitution-aware heredoc
 boundaries. Delimiters support escapes, punctuation, parentheses, mixed quoting,
-static quoted dollars, and shell double-quote backslash removal. Stage aliases and targets are
+literal dollars that start no expansion, and shell double-quote backslash rules
+that preserve ordinary escaped characters. Stage aliases and targets are
 case-insensitive. External-image expansion follows quoted and empty ARG defaults,
-the `-`, `:-`, `+`, and `:+` operators, nested defaults, stage-local declarations,
+the `-`, `:-`, `+`, and `:+` operators, balanced nested defaults with suffixes,
+stage-local declarations,
 and inherited stage arguments. Every effective buildx builder, including the implicit
 default, must return its name and the local `docker` driver from a pre-build
 inspection. Validation binds that identity and output, and also matches an
@@ -2657,7 +2659,9 @@ change. Parameters, imports, and local assignments shadow outer clients;
 `global`/`nonlocal` writes update their proper enclosing bindings. Competing
 writers use finite conservative reaching-value unions rather than oscillating,
 and every reachable HTTP marker is evaluated for compatible call and constructor
-interpretations.
+interpretations. Assigned `Session`, `Client`, and `AsyncClient` attributes retain
+constructor markers, and mixed `request`/`get` calls select the actual URL
+argument without treating a positional HTTP verb as a download URL.
 Comprehension targets stay comprehension-local, loop-else bodies retain lexical
 parents, and methods and class-body lambdas skip every class namespace.
 `httpx.AsyncClient` is recognized in direct, aliased, constructor-bound, and
