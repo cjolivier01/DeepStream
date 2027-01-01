@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 EXECUTION_SCHEMA_VERSION = 2
-ACTIVITY_TRACE_SYSCALLS = "%file,process,fchdir,fchmod,fchown,ftruncate,close,close_range,dup,dup2,dup3,fcntl,fsetxattr,fremovexattr"
+ACTIVITY_TRACE_SYSCALLS = "%file,process,unshare,fchdir,fchmod,fchown,ftruncate,close,close_range,dup,dup2,dup3,fcntl,fsetxattr,fremovexattr"
 
 
 def canonical_digest(value: Any) -> str:
@@ -801,14 +801,20 @@ def read_activity_trace(
         "mkdir", "mkdirat", "mknod", "mknodat", "fchmod", "fchown", "ftruncate",
         "futimens", "futimes", "fsetxattr", "fremovexattr", "chmod", "chown", "lchown", "truncate", "fchmodat", "fchownat",
         "utimensat", "utimes", "utime", "setxattr", "lsetxattr", "removexattr", "lremovexattr",
-        "stat", "lstat", "newfstatat", "fstatat64", "statx", "fchmodat2", *process_syscalls,
+        "stat", "lstat", "newfstatat", "fstatat64", "statx", "fchmodat2", "unshare", *process_syscalls,
     }
-    path_mutations = {"chdir", "fchdir", "rename", "renameat", "renameat2", "link", "linkat", "symlink", "symlinkat", "unlink", "unlinkat", "rmdir", "mkdir", "mkdirat", "mknod", "mknodat", "utime", "fchmodat2"}
+    path_mutations = {"chdir", "fchdir", "unshare", "rename", "renameat", "renameat2", "link", "linkat", "symlink", "symlinkat", "unlink", "unlinkat", "rmdir", "mkdir", "mkdirat", "mknod", "mknodat", "utime", "fchmodat2"}
     path_resolution = {"open", "openat", "openat2", "creat", "execve", "execveat", "stat", "lstat", "newfstatat", "fstatat64", "statx", "chdir", "fchdir", "truncate", "chmod", "chown", "lchown", "fchmodat", "fchmodat2", "fchownat", "utimensat", "utimes", "utime", "setxattr", "lsetxattr", "removexattr", "lremovexattr"}
+    descriptor_mutations = {"close", "close_range", "dup", "dup2", "dup3", "fcntl", "fchmod", "fchown", "ftruncate", "futimens", "futimes", "fsetxattr", "fremovexattr", "utimensat"}
     for line in Path(path).read_text().splitlines():
         pid_prefix = re.match(r"^\[pid\s+(\d+)\]\s+(.+)$", line)
         if pid_prefix is not None:
             line = f"{pid_prefix.group(1)} {pid_prefix.group(2)}"
+        blocked_descriptors = {key for key in pending if key[1] in descriptor_mutations}
+        if blocked_descriptors:
+            resumed_key = re.match(r"^(\d+)\s+<\.\.\.\s+([A-Za-z0-9_]+)\s+resumed>", line)
+            if resumed_key is None or (resumed_key.group(1), resumed_key.group(2)) not in blocked_descriptors:
+                raise ValueError("interleaved unfinished descriptor mutation has ambiguous descriptor state")
         blocked = {key for key in pending if key[1] in path_mutations}
         if blocked:
             resumed_key = re.match(r"^(\d+)\s+<\.\.\.\s+([A-Za-z0-9_]+)\s+resumed>", line)
@@ -846,6 +852,14 @@ def read_activity_trace(
         if result.startswith("-") or not result[:1].isdigit():
             continue
         strings = re.findall(r'"((?:\\.|[^"\\])*)"', arguments)
+        if syscall == "unshare":
+            if "CLONE_FS" in arguments:
+                if pid not in working_directories:
+                    raise ValueError(f"cannot establish cwd ancestry for unshare PID {pid}")
+                working_directories[pid] = {"cwd": working_directories[pid]["cwd"]}
+            if "CLONE_FILES" in arguments:
+                descriptor_tables[pid] = dict(descriptor_tables[pid])
+            continue
         if syscall in process_syscalls:
             if pid not in working_directories:
                 raise ValueError(f"cannot establish process cwd ancestry for PID {pid}")

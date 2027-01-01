@@ -5363,6 +5363,49 @@ def test_fchdir_preserves_clone_fs_cwd(tmp_path):
     assert result["outputs"] == [str(outside / "escaped")]
 
 
+def test_unshare_separates_clone_fs_cwd(tmp_path):
+    method = tmp_path / "method"
+    outside = tmp_path / "outside"
+    method.mkdir()
+    outside.mkdir()
+    script = (
+        "import ctypes,os,threading; from pathlib import Path; "
+        f"outside_fd = os.open({str(outside)!r}, os.O_RDONLY); "
+        f"method_fd = os.open({str(method)!r}, os.O_RDONLY); "
+        "libc = ctypes.CDLL(None, use_errno=True); ready = threading.Event(); proceed = threading.Event(); "
+        "thread = threading.Thread(target=lambda: (libc.unshare(0x200), libc.fchdir(outside_fd), ready.set(), proceed.wait(), Path('escaped').write_text('payload'))); "
+        "thread.start(); ready.wait(); "
+        "libc.fchdir(method_fd); proceed.set(); thread.join()"
+    )
+    execution = execute(
+        ["/usr/bin/python3", "-c", script], cwd=method, evidence_root=tmp_path,
+        execution_id="unshare-clone-fs", acceptance_run_id="acceptance",
+        parent_execution_id="driver", environment={"PATH": "/usr/bin:/bin"}, activity_trace=True,
+    )
+    assert execution["exit_code"] == 0 and (outside / "escaped").is_file()
+    result = _read_execution_activity(execution, method)
+    assert result["outputs"] == [str(outside / "escaped")]
+
+
+def test_unfinished_descriptor_xattr_fails_closed(tmp_path):
+    method = tmp_path / "method"
+    outside = tmp_path / "outside"
+    inside = tmp_path / "inside"
+    method.mkdir()
+    outside.mkdir()
+    inside.mkdir()
+    trace = tmp_path / "descriptor-xattr-resume.strace"
+    trace.write_text(
+        f'100 openat(AT_FDCWD, "{outside}", O_RDONLY) = 3\n'
+        '100 fsetxattr(3, "user.review", "x", 1, 0 <unfinished ...>\n'
+        '100 close(3) = 0\n'
+        f'100 openat(AT_FDCWD, "{inside}", O_RDONLY) = 3\n'
+        '100 <... fsetxattr resumed>) = 0\n'
+    )
+    with pytest.raises(ValueError, match="interleaved unfinished descriptor mutation"):
+        read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
+
+
 def test_close_range_forgets_removed_descriptors(tmp_path):
     method = tmp_path / "method"
     outside = tmp_path / "outside"
@@ -10667,6 +10710,16 @@ def test_amd_oci_runner_revalidates_complete_runtime_evidence(tmp_path):
     forged_cwd["runtime_executions"]["info"] = wrong_cwd
     with pytest.raises(ParityError, match="Docker info cwd mismatch"):
         _authenticated_docker_info(forged_cwd, "acceptance")
+    late_info = execute(
+        ["/usr/bin/docker", "info", "--format", "{{json .}}"],
+        cwd=tmp_path, evidence_root=tmp_path, execution_id="late-docker-info",
+        acceptance_run_id="acceptance", parent_execution_id=result["parent_execution_id"],
+        environment=launch_invocation["environment"], source_commit=COMMIT, source_tree_digest=DIGEST,
+    )
+    forged_late = copy.deepcopy(result)
+    forged_late["runtime_executions"]["info"] = late_info
+    with pytest.raises(ParityError, match="Docker info proof is not pre-launch"):
+        _authenticated_docker_info(forged_late, "acceptance")
     forged_info = copy.deepcopy(result)
     forged_info["runtime_identity"]["docker_info"]["SecurityOptions"] = ["name=userns", *forged_info["runtime_identity"]["docker_info"].get("SecurityOptions", [])]
     with pytest.raises(ParityError, match="Docker info identity/output mismatch"):
@@ -11033,6 +11086,9 @@ def test_docker_syntax_preserves_token_and_stage_identity():
     cli_nested = "ARG A=default\nARG B=${A:+debian:12}\nFROM ${B:-scratch}\n"
     assert docker_stages(cli_nested, {"A": "$UNSET"}, require_resolved=True)[0]["image"] == "debian:12"
     assert docker_external_image_references(cli_nested, {"A": "$UNSET"}) == ["debian:12"]
+    cli_substituted = "ARG A=default\nARG B=$A\nARG C=${B:+debian:12}\nFROM ${C:-scratch}\n"
+    assert docker_stages(cli_substituted, {"A": "$UNSET"}, require_resolved=True)[0]["image"] == "debian:12"
+    assert docker_external_image_references(cli_substituted, {"A": "$UNSET"}) == ["debian:12"]
     stage_scope = "ARG BASE=scratch\nFROM scratch\nARG FINAL=${BASE:-fallback}\nENV RESULT=$FINAL\n"
     assert docker_stages(stage_scope)[0]["final_arguments"]["FINAL"] == "fallback"
     assert docker_stages(stage_scope, {"BASE": "scratch"})[0]["final_arguments"]["FINAL"] == "fallback"
@@ -13531,6 +13587,37 @@ def test_http_instance_data_attributes_are_not_downloads():
         "adapter = adapters.get('https://example.invalid/api/')\n"
     )
     _, downloads = _python_dynamic_inventory("instance_data.py", source)
+    assert downloads == []
+
+
+def test_http_attribute_receivers_and_mixed_get_signatures():
+    attribute = (
+        "import requests\n"
+        "class Downloader:\n"
+        "    def __init__(self):\n"
+        "        self.session = requests.Session()\n"
+        "    def run(self):\n"
+        "        self.session.get('https://example.invalid/attribute.bin')\n"
+    )
+    _, downloads = _python_dynamic_inventory("attribute_receiver.py", attribute)
+    assert [download["url"] for download in downloads] == ["https://example.invalid/attribute.bin"]
+    mixed = (
+        "import requests\n"
+        "s = requests.Session()\n"
+        "f = s.get if flag else requests.Session.get\n"
+        "if flag:\n"
+        "    f('https://example.invalid/bound.bin')\n"
+        "else:\n"
+        "    f(s, 'https://example.invalid/unbound.bin')\n"
+    )
+    _, downloads = _python_dynamic_inventory("mixed_get_signatures.py", mixed)
+    assert {download["url"] for download in downloads} == {
+        "https://example.invalid/bound.bin",
+        "https://example.invalid/unbound.bin",
+    }
+    assert len(downloads) == 2
+    module_data = "import requests\nSession = requests.__dict__.get('Session')\n"
+    _, downloads = _python_dynamic_inventory("module_data.py", module_data)
     assert downloads == []
 
 

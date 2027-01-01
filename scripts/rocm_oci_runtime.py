@@ -555,6 +555,11 @@ def _docker_argument(declaration: str, current: dict[str, str | None], inherited
 
 
 def _docker_expand(value: str, arguments: Mapping[str, str | None], require_resolved: bool, label: str, depth: int = 0, unset_value: str | None = None) -> str:
+    literal_dollar = "\0"
+
+    def literal(value: str) -> str:
+        return value.replace("$", literal_dollar)
+
     def evaluate(name: str, operator: str | None, word: str | None, original: str) -> str:
         if re.fullmatch(r"[A-Za-z_]\w*", name) is None:
             raise ValueError(f"invalid {label} expansion: {original}")
@@ -562,11 +567,11 @@ def _docker_expand(value: str, arguments: Mapping[str, str | None], require_reso
         nonempty = present and arguments[name] != ""
         selected = nonempty if operator in {":-", ":+"} else present
         if operator in {"-", ":-"}:
-            return arguments[name] if selected else word
+            return literal(arguments[name]) if selected else word
         if operator in {"+", ":+"}:
             return word if selected else ""
         if present:
-            return arguments[name]
+            return literal(arguments[name])
         if require_resolved:
             raise ValueError(f"unresolved {label} expansion for {original}")
         return original if unset_value is None else unset_value
@@ -626,7 +631,7 @@ def _docker_expand(value: str, arguments: Mapping[str, str | None], require_reso
         if depth >= 32:
             raise ValueError(f"cyclic {label} expansion for {value}")
         return _docker_expand(expanded, arguments, require_resolved, label, depth + 1, unset_value)
-    return expanded
+    return expanded.replace(literal_dollar, "$")
 
 
 def docker_stages(text: str, build_args: Mapping[str, str] | None = None, require_resolved: bool = False) -> list[dict[str, Any]]:

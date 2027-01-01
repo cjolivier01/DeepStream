@@ -1519,6 +1519,7 @@ def _authenticated_docker_info(runtime: dict[str, Any], acceptance_run_id: str) 
     _fail(invocation["argv"] and invocation["argv"][0] == launch_invocation["argv"][0], "Docker info argv executable mismatch")
     _fail(invocation["environment"] == launch_invocation["environment"], "Docker info environment mismatch")
     _fail(invocation["cwd"] == launch_invocation["cwd"], "Docker info cwd mismatch")
+    _fail(evidence["terminal"]["ended_monotonic_ns"] <= launch_invocation["started_monotonic_ns"], "Docker info proof is not pre-launch")
     _fail(invocation["argv"][1:] == ["info", "--format", "{{json .}}"], "Docker info invocation mismatch")
     observed = json.loads(Path(evidence["terminal"]["stdout_path"]).read_text())
     _fail(isinstance(observed, dict) and observed == identity.get("docker_info"), "Docker info identity/output mismatch")
@@ -5108,6 +5109,20 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 markers.add(marker)
         return markers
 
+    def http_receiver_fallback(node: python_ast.AST) -> bool:
+        if isinstance(node, python_ast.Name):
+            return any(token in node.id.lower() for token in ("session", "client", "http", "requests", "urllib"))
+        if isinstance(node, python_ast.Attribute):
+            canonical = python_ast.unparse(node)
+            if canonical in http_namespaces or canonical in supported_constructors:
+                return True
+            return any(token in node.attr.lower() for token in ("session", "client", "http", "requests", "urllib"))
+        if isinstance(node, python_ast.Subscript):
+            return http_receiver_fallback(node.value)
+        if isinstance(node, python_ast.Call):
+            return http_receiver_fallback(node.func)
+        return False
+
     def http_call(node: python_ast.Call, constants: ScopeState) -> set[tuple[str, int]]:
         name = python_ast.unparse(node.func)
         syntactic_api = name.rsplit(".", 1)[-1]
@@ -5120,15 +5135,15 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 interpretations.add((api, offset))
         if syntactic_api not in methods:
             return interpretations
-        if not interpretations and (name.startswith(("requests.", "httpx.", "urllib.")) or syntactic_api in {"urlretrieve", "urlopen"}):
+        if not interpretations and syntactic_api in {"urlretrieve", "urlopen"}:
             interpretations.add((syntactic_api, 0))
-        if isinstance(node.func, python_ast.Attribute) and isinstance(node.func.value, python_ast.Name) and not interpretations:
-            receiver = python_ast.unparse(node.func.value).rsplit(".", 1)[-1].lower()
-            if any(token in receiver for token in ("session", "client", "http", "requests", "urllib")):
-                interpretations.add((syntactic_api, 0))
+        if isinstance(node.func, python_ast.Attribute) and not interpretations and http_receiver_fallback(node.func.value):
+            receiver = python_ast.unparse(node.func.value)
+            interpretations.add((syntactic_api, 1 if receiver in supported_constructors else 0))
         return interpretations
 
     http_methods = {"get", "post", "put", "patch", "delete", "head", "options", "request", "download", "urlretrieve", "urlopen"}
+    http_namespaces = {"requests", "requests.api", "requests.sessions", "httpx", "urllib", "urllib.request"}
     supported_constructors = {"requests.Session", "requests.sessions.Session", "httpx.Client", "httpx.AsyncClient", "urllib.request.Session"}
 
     def http_constructor(node: python_ast.AST, constants: ScopeState) -> set[tuple[str, str, str]]:
@@ -5165,7 +5180,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             if node.attr not in http_methods:
                 receiver_markers = {
                     marker for marker in receiver_markers
-                    if marker[0] == "http-alias" and not (marker[1] in supported_constructors and not marker[2])
+                    if marker[0] == "http-alias" and f"{marker[1]}.{marker[2] + '.' if marker[2] else ''}{node.attr}" in http_namespaces
                 }
             markers = set()
             for marker in receiver_markers:
@@ -5242,7 +5257,14 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             method_values = possible_expression_values(node.args[receiver_offset], constants)
             if method_values and all(isinstance(method, str) and method.upper() in methods for method in method_values):
                 positional_requests.add(receiver_offset)
+        positional_receivers = {
+            receiver_offset for http_api, receiver_offset in http_apis
+            if http_api != "request" and len(node.args) > receiver_offset
+        }
+        required_receiver = max(positional_receivers, default=0)
         for http_api, receiver_offset in sorted(http_apis):
+            if receiver_offset < required_receiver:
+                continue
             if http_api == "request" and positional_requests and receiver_offset not in positional_requests:
                 continue
             if http_api != "request" and receiver_offset in positional_requests:

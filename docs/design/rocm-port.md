@@ -2419,14 +2419,15 @@ ancestry across `fork`/`vfork`/`clone`/`clone3`; `CLONE_FS` shares subsequent
 cwd changes, other children receive a copy, and unknown relative ancestry fails
 closed. Descriptor-only syscalls are traced explicitly, and inherited standard
 I/O descriptors have recorded evidence paths. `fchdir` updates the shared
-`CLONE_FS` cwd and establishes directory state. `close_range` applies range
-closing, unshare, and close-on-exec behavior, while descriptor xattr and other
-mutations resolve through the same table. Descriptor tables are copied across
-process creation and shared for `CLONE_FILES`; successful exec unshares that
-table before close-on-exec handling. `dup`/`dup2`/`dup3`, descriptor duplication
-`fcntl`, `close`, and `O_CLOEXEC`/`FD_CLOEXEC` close-on-exec transitions update
-that state. Syscall argument splitting respects quoted commas and nested
-structures. Content
+`CLONE_FS` cwd and establishes directory state; generic `unshare` separates cwd
+and descriptor state. `close_range` applies range closing, unshare, and
+close-on-exec behavior, while descriptor xattr and other mutations resolve
+through the same table. Unfinished descriptor mutations with ambiguous resume
+ordering fail closed. Descriptor tables are copied across process creation and
+shared for `CLONE_FILES`; successful exec unshares that table before close-on-exec
+handling. `dup`/`dup2`/`dup3`, descriptor duplication `fcntl`, `close`, and
+`O_CLOEXEC`/`FD_CLOEXEC` close-on-exec transitions update that state. Syscall
+argument splitting respects quoted commas and nested structures. Content
 reads are distinct from metadata-only `stat` dependencies:
 builders require content consumption, while chmod/link operations may declare
 metadata-only dependencies. Non-truncating `O_CREAT` opens retain preexisting
@@ -2536,9 +2537,10 @@ start no expansion, and shell double-quote backslash rules that preserve ordinar
 escaped characters. Docker `$$` image-reference expansion resolves to the
 selected image. Stage aliases and targets are case-insensitive. ARG defaults are
 expanded recursively against arguments in scope at declaration, with unset
-variables empty and CLI overrides always preserved literally, including when the
-declaration has a default. External-image operands expand at their instruction
-position using only stage-visible arguments. Expansion follows
+variables empty and CLI overrides preserved literally through dependent
+substitutions, including when the declaration has a default. External-image
+operands expand at their instruction position using only stage-visible
+arguments. Expansion follows
 quoted and empty ARG defaults, the `-`, `:-`, `+`, and `:+` operators,
 balanced nested defaults with suffixes, stage-local declarations,
 and inherited stage arguments. Every effective buildx builder, including the implicit
@@ -2677,10 +2679,12 @@ unbound methods skip their receiver argument. Conditional receivers,
 constructors, module-attribute aliases, and context managers preserve markers,
 and unaliased dotted imports bind their top-level module. General attributes
 propagate only through module/namespace receivers, so instance data lookups are
-not HTTP downloads. Mixed bound/unbound
-`request`/`get` calls select the URL by each interpretation's receiver offset,
-resolving method constants and unions including `TRACE` and `CONNECT` without
-treating an HTTP verb as a download URL.
+not HTTP downloads. Dotted attributes, subscripts, and named factory receivers
+retain session/client calls without reinterpreting adapter or `__dict__` data.
+Mixed bound/unbound `request`/`get` calls select the URL by each
+interpretation's receiver offset, resolving method constants and unions
+including `TRACE` and `CONNECT` without treating an HTTP verb as a download URL.
+Docker info proof must finish no later than the launch it authenticates.
 Comprehension targets stay comprehension-local, loop-else bodies retain lexical
 parents, and methods and class-body lambdas skip every class namespace.
 `httpx.AsyncClient` is recognized in direct, aliased, constructor-bound, and
