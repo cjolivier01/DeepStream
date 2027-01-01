@@ -1071,14 +1071,18 @@ def _runtime_probe_flags() -> dict[str, Any]:
     return {"isolated": 1, "no_site": 1, "no_user_site": 1, "safe_path": True}
 
 
-def _runtime_plugin_probe_code(target: str) -> str:
+def _runtime_plugin_probe_code(target: str, dependencies=()) -> str:
     return (
         "import ctypes,json,sys\n"
         "from pathlib import Path\n"
         f"target={target!r}\n"
+        f"dependencies={list(dependencies)!r}\n"
+        "for dependency in dependencies:\n"
+        "    ctypes.CDLL(dependency)\n"
         "ctypes.CDLL(target)\n"
         "mapped=sorted({fields[-1] for line in Path('/proc/self/maps').read_text().splitlines() if len(fields:=line.split())>=6 and fields[-1].startswith('/')})\n"
         "assert str(Path(target).resolve()) in mapped\n"
+        "assert all(str(Path(dependency).resolve()) in mapped for dependency in dependencies)\n"
         f"print(json.dumps({{'loaded':target,'path':target,'mapped':mapped,'flags':{_runtime_probe_flags()!r}}},sort_keys=True,separators=(',',':')))\n"
     )
 
@@ -1339,7 +1343,7 @@ def _check_oci_launch_state(runtime: dict[str, Any], invocation: dict[str, Any],
     _fail(invocation.get("devices") == runtime.get("devices"), "OCI launch/outer requested device mismatch")
 
 
-def _check_oci_runtime_evidence(runtime: dict[str, Any], acceptance_run_id: str, allowed_paths: set[str]) -> None:
+def _check_oci_runtime_evidence(runtime: dict[str, Any], acceptance_run_id: str, allowed_paths: set[str], native_mounts=None) -> None:
     record = _json_evidence(runtime["record_path"], _file_digest(Path(runtime["record_path"])), "OCI runtime record")
     _fail(record.get("record_digest") == _digest({key: value for key, value in record.items() if key != "record_digest"}), "OCI runtime record digest mismatch")
     changed = sorted(key for key in set(record) | set(runtime) if record.get(key) != runtime.get(key))
@@ -1433,7 +1437,7 @@ def _check_oci_runtime_evidence(runtime: dict[str, Any], acceptance_run_id: str,
         if nested.get("execution_id") == (runtime.get("native_oci_load_execution") or {}).get("execution_id"):
             _fail(execution["terminal"]["exit_code"] != 0 and b"does not contain a manifest.json" in Path(execution["terminal"]["stderr_path"]).read_bytes(), "native OCI load rejection missing")
         _check_allowed_executable(execution, allowed_paths)
-    _check_oci_archive_evidence(runtime)
+    _check_oci_archive_evidence(runtime, native_mounts)
     _check_native_oci_load_evidence(runtime, acceptance_run_id, allowed_paths)
 
 
@@ -1615,19 +1619,59 @@ def _check_oci_native_closure(image: dict[str, Any], mounts=()) -> None:
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.symlink_to(root.joinpath(*PurePosixPath(entry["target"]).parts))
         for mount in mounts:
-            if mount.get("source_type") != "file":
-                continue
             source = Path(mount["source"])
-            _fail(source.is_file() and _file_digest(source) == mount["source_digest"], f"OCI native mount identity mismatch for {source}")
-            content = source.read_bytes()
-            if not content.startswith(b"\x7fELF"):
-                continue
-            _fail(mount.get("read_only") is True, f"OCI native mount is not read-only for {source}")
             target = mount["target"]
             _relative_path(target.lstrip("/"), "OCI native mount target")
-            members[target.lstrip("/")] = inspect_elf_bytes(content, str(source))
-            destination = root.joinpath(*PurePosixPath(target.lstrip("/")).parts)
-            _fail(not destination.is_dir(), f"OCI native mount target is a directory: {target}")
+            target = target.lstrip("/")
+            destination = root.joinpath(*PurePosixPath(target).parts)
+            if mount.get("source_type") == "directory":
+                _fail(source.is_dir(), f"OCI native mount directory is missing for {source}")
+                identity, mounted_entries = _tree_identity(source)
+                _fail(identity == mount["source_digest"], f"OCI native mount identity mismatch for {source}")
+                shadowed = {target, target + "/"}
+                members = {path: inspection for path, inspection in members.items() if not any(path == prefix or path.startswith(prefix) for prefix in shadowed)}
+                if destination.is_dir() and not destination.is_symlink():
+                    shutil.rmtree(destination)
+                elif destination.exists() or destination.is_symlink():
+                    destination.unlink()
+                destination.mkdir(parents=True)
+                native = False
+                links = []
+                for entry in mounted_entries:
+                    relative = entry["path"]
+                    _relative_path(relative, "OCI native mount member")
+                    mounted_path = destination.joinpath(*PurePosixPath(relative).parts)
+                    if entry["type"] == "directory":
+                        mounted_path.mkdir(parents=True, exist_ok=True)
+                        continue
+                    mounted_path.parent.mkdir(parents=True, exist_ok=True)
+                    if entry["type"] in {"symlink", "hardlink"}:
+                        links.append((entry, mounted_path))
+                        continue
+                    content = (source / relative).read_bytes()
+                    mounted_path.write_bytes(b"")
+                    if not content.startswith(b"\x7fELF"):
+                        continue
+                    native = True
+                    logical = f"{target}/{relative}" if target else relative
+                    members[logical] = inspect_elf_bytes(content, str(source / relative))
+                for entry, mounted_path in links:
+                    if entry["type"] == "symlink":
+                        mounted_path.symlink_to(entry["target"])
+                    else:
+                        link_target = destination.joinpath(*PurePosixPath(entry["target"]).parts)
+                        os.link(link_target, mounted_path)
+                _fail(not native or mount.get("read_only") is True, f"OCI native mount is not read-only for {source}")
+                continue
+            _fail(mount.get("source_type") == "file", f"unsupported OCI native mount type for {source}")
+            _fail(source.is_file() and _file_digest(source) == mount["source_digest"], f"OCI native mount identity mismatch for {source}")
+            content = source.read_bytes()
+            if content.startswith(b"\x7fELF"):
+                _fail(mount.get("read_only") is True, f"OCI native mount is not read-only for {source}")
+                members[target] = inspect_elf_bytes(content, str(source))
+            else:
+                members.pop(target, None)
+            _fail(not destination.is_dir(), f"OCI native mount target is a directory: {mount['target']}")
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(b"")
         objects = {}
@@ -2720,6 +2764,15 @@ def _check_physical_package(manifest: dict[str, Any], record: dict[str, Any], st
                 _fail(not entry.get("mode", 0) & 0o6000, f"privileged Debian maintainer script for {output['package_id']}:{entry['path']}")
 
 
+def _check_wheel_host_compatibility(path: Path) -> None:
+    try:
+        _, _, _, tags = parse_wheel_filename(path.name)
+    except ValueError as error:
+        raise ParityError(f"invalid wheel filename for host compatibility: {path.name}") from error
+    supported = {str(tag) for tag in sys_tags()}
+    _fail(any(str(tag) in supported for tag in tags), f"wheel platform incompatibility for {path.name}")
+
+
 def _check_binary_artifact(manifest: dict[str, Any], artifact: dict[str, Any]) -> dict[str, Any] | None:
     path = Path(manifest["root"]) / artifact["path"]
     content = path.read_bytes()
@@ -2767,6 +2820,7 @@ def _check_binary_artifact(manifest: dict[str, Any], artifact: dict[str, Any]) -
     build = f"-{artifact['wheel_build']}" if artifact.get("wheel_build") else ""
     expected_filename = f"{distribution}-{version}{build}-{interpreters}-{abis}-{platforms}.whl"
     _fail(Path(artifact["path"]).name == expected_filename, f"wheel filename/tag mismatch for {artifact['path']}")
+    _check_wheel_host_compatibility(path)
     native_members = wheel["native_elf_members"]
     if native_members:
         _fail(wheel_metadata.get("Root-Is-Purelib", "").lower() == "false" and "py3-none-any" not in tags, f"native wheel tagged as pure Python for {artifact['path']}")
@@ -3069,15 +3123,29 @@ def _permission_document(data: dict[str, Any], digest: str, expected: dict[str, 
         _fail(key_path.is_file(), f"grant trusted key missing for {expected['asset_id']}")
         key_info = subprocess.run(["gpg", "--batch", "--with-colons", "--show-keys", str(key_path)], check=False, capture_output=True, text=True)
         _fail(key_info.returncode == 0, f"grant trusted key is unreadable for {expected['asset_id']}")
-        _fail(any(line.startswith("fpr:") and line.split(":")[9] == key_id for line in key_info.stdout.splitlines()), f"grant key fingerprint mismatch for {expected['asset_id']}")
+        primary_fingerprints = []
+        primary = False
+        for line in key_info.stdout.splitlines():
+            if line.startswith("pub:"):
+                primary = True
+            elif line.startswith("sub:"):
+                primary = False
+            elif line.startswith("fpr:") and primary:
+                primary_fingerprints.append(line.split(":")[9])
+        _fail(len(primary_fingerprints) == 1 and primary_fingerprints[0] == key_id, f"grant trusted keyring coverage mismatch for {expected['asset_id']}")
         _fail(any(line.startswith("uid:") and document["issuer"] in line for line in key_info.stdout.splitlines()), f"grant issuer/key identity mismatch for {expected['asset_id']}")
-        expected_argv = ["gpg", "--batch", "--homedir", str(body_path.parent / "gnupg"), "--no-default-keyring", "--keyring", str(key_path), "--verify", str(signature_path), str(body_path)]
+        expected_argv = ["gpg", "--batch", "--homedir", str(body_path.parent / "gnupg"), "--status-fd", "1", "--no-default-keyring", "--keyring", str(key_path), "--verify", str(signature_path), str(body_path)]
         verification = _check_execution(
             {"command": shlex.join(expected_argv), "execution": authentication.get("verification_execution", {})},
             data["acceptance_run"]["driver_execution"]["execution_id"],
             acceptance_run_id=data["acceptance_run"]["id"],
         )
         _fail(verification["invocation"]["argv"] == expected_argv, f"grant verification argv mismatch for {expected['asset_id']}")
+        terminal = verification["terminal"]
+        status_path = Path(terminal["stdout_path"])
+        _fail(authentication.get("status_path") == str(status_path) and authentication.get("status_digest") == terminal["stdout_digest"], f"grant verification status binding mismatch for {expected['asset_id']}")
+        valid_signatures = [line.split() for line in status_path.read_text().splitlines() if line.startswith("[GNUPG:] VALIDSIG ")]
+        _fail(len(valid_signatures) == 1 and len(valid_signatures[0]) > 2 and valid_signatures[0][2] == key_id, f"grant signer fingerprint mismatch for {expected['asset_id']}")
     return document
 
 
@@ -3201,6 +3269,9 @@ def _check_wheelhouse(data: dict[str, Any], manifests: dict[str, dict[str, Any]]
     acceptance = data["acceptance_run"]
     declarations = acceptance.get("wheelhouse", {})
     requirements = [requirement for artifact in manifest_artifacts.values() for requirement in artifact.get("requires_dist", [])]
+    for (backend, artifact_path), artifact in manifest_artifacts.items():
+        if artifact["file_type"] == "wheel":
+            _check_wheel_host_compatibility(Path(manifests[backend]["root"]) / artifact_path)
     if not declarations and not requirements:
         return
     parser = acceptance.get("wheelhouse_parser", {})
@@ -3468,6 +3539,57 @@ def _package_closure_digest(record: dict[str, Any]) -> str:
     })
 
 
+def _required_dynamic_loads(inventory_records: list[dict[str, Any]], component_ids: list[str]) -> set[str]:
+    required = set()
+    owners = set(component_ids)
+    for record in inventory_records:
+        if record["category"] != "dynamic" or record["component_id"] not in owners:
+            continue
+        origin = record["origin"]
+        if origin.startswith("dynamic:"):
+            required.add(origin.rsplit(":", 1)[-1])
+        elif origin.startswith("dynamic-runtime:"):
+            required.add(origin.rsplit(":", 1)[-1])
+    return required
+
+
+def _check_dynamic_inventory_coverage(record: dict[str, Any], inventory_records: list[dict[str, Any]]) -> set[str]:
+    required = _required_dynamic_loads(inventory_records, record["component_ids"])
+    actual = {dependency["needed"] for dependency in record["elf_dependencies"] if dependency["relationship"] == "dynamic"}
+    _fail(required.issubset(actual), f"missing dynamic-load scanner/build coverage for {record['backend']}: {sorted(required - actual)}")
+    return required
+
+
+def _reviewed_runtime_mapping_paths(data: dict[str, Any], install_manifest: dict[str, Any]) -> set[str]:
+    reviewed = set()
+
+    def add(path_value: str, digest: str) -> None:
+        path = Path(path_value)
+        _fail(_file_digest(path) == digest, f"reviewed runtime object identity mismatch for {path}")
+        reviewed.update((str(path), str(path.resolve())))
+
+    for evidence in data["acceptance_run"].get("immutable_inputs", []):
+        add(evidence["path"], evidence["digest"])
+    for artifact in install_manifest["artifacts"]:
+        if artifact["file_type"] == "elf":
+            add(str(Path(install_manifest["root"]) / artifact["path"]), artifact["digest"])
+    for build in data["build_records"]:
+        if build["backend"] != install_manifest["backend"]:
+            continue
+        for evidence in build.get("dependency_objects", {}).values():
+            add(evidence["path"], evidence["digest"])
+        for artifact_path, root_value in build.get("wheel_extraction_roots", {}).items():
+            artifact = next(item for item in install_manifest["artifacts"] if item["path"] == artifact_path)
+            for member in artifact.get("native_members", []):
+                add(str(Path(root_value) / member["path"]), member["digest"])
+    return reviewed
+
+
+def _check_runtime_mapping_coverage(reviewed_paths: set[str], mapped: list[str]) -> None:
+    unexpected = {str(Path(path).resolve()) for path in mapped} - reviewed_paths
+    _fail(not unexpected, f"unexpected runtime mappings: {sorted(unexpected)}")
+
+
 def _check_manifest_artifact_identity(manifest: dict[str, Any], artifact: dict[str, Any]) -> None:
     if artifact["file_type"] == "elf" and artifact.get("origin", "deepstream") == "deepstream":
         _fail(artifact.get("backend_note") == manifest["backend"], f"artifact backend note mismatch for {artifact['path']}")
@@ -3657,7 +3779,7 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
             disposition = replacement["disposition"]
             if disposition != "build-only":
                 dependency = replacement_edges[id(replacement)]
-                owner = manifest_artifacts[(record["backend"], dependency["artifact_path"])]
+                owner = manifest_artifacts[(record["backend"], dependency["artifact_path"].partition(":")[0])]
                 _fail(replacement["consumer"] == owner["component_id"], f"dependency consumer mismatch for {replacement['consumer']}")
             _fail(replacement["revision"].strip().lower() not in MUTABLE_REVISIONS, f"mutable dependency revision {replacement['revision']}")
             if disposition == "debian":
@@ -3686,8 +3808,9 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
                     asset = assets.get(replacement["asset_id"])
                     _fail(asset is not None and asset["digest"] == replacement["digest"], f"external asset digest mismatch for {replacement['asset_id']}")
                     _fail(record["backend"] != "amd" or asset["amd_use"]["allowed"], f"AMD use denied for {replacement['asset_id']}")
-                dependency_object = record["dependency_objects"].get(dependency["resolved_path"])
-                _fail(dependency_object is not None and _file_digest(Path(dependency_object["path"])) == replacement["digest"], f"external dependency object mismatch for {replacement['to']}")
+                dependency_object = record.get("external_mount_objects", {}).get(dependency["resolved_path"]) or record["dependency_objects"].get(dependency["resolved_path"])
+                _fail(dependency_object is not None, f"missing external dependency object for {replacement['to']}")
+                _fail(_file_digest(Path(dependency_object["path"])) == replacement["digest"], f"external dependency object mismatch for {replacement['to']}")
             else:
                 _check_replacement_physical_evidence(replacement, acceptance)
                 _fail(replacement["from"] not in runtime_names, f"runtime dependency marked build-only {replacement['to']}")
@@ -3893,11 +4016,21 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
                 _fail("via" not in dependency, f"direct dependency has an intermediate owner for {backend}:{dependency['needed']}")
                 resolved = resolve(dependency["artifact_path"], dependency["needed"])
                 _fail(dependency["resolved_path"] == resolved, f"direct dependency resolution mismatch for {backend}:{dependency['needed']}")
+            required_dynamic = _check_dynamic_inventory_coverage(record, data["baseline_catalog"]["records"])
             dynamic_edges = [dependency for dependency in record["elf_dependencies"] if dependency["relationship"] == "dynamic"]
             for dependency in dynamic_edges:
-                resolved = resolve(dependency["artifact_path"], dependency["needed"])
+                owner = dependency["artifact_path"]
+                if dependency["resolved_path"] == owner:
+                    inspection = physical_by_owner.get((backend, owner))
+                    filename = PurePosixPath(owner.rsplit(":", 1)[-1]).name
+                    _fail(
+                        inspection is not None and (inspection.get("soname") == dependency["needed"] or (inspection.get("soname") is None and filename == dependency["needed"])),
+                        f"dynamic self-load identity mismatch for {backend}:{owner}:{dependency['needed']}",
+                    )
+                    continue
+                resolved = resolve(owner, dependency["needed"])
                 _fail(dependency["resolved_path"] == resolved, f"dynamic dependency resolution mismatch for {backend}:{dependency['needed']}")
-            if dynamic_edges:
+            if dynamic_edges or required_dynamic:
                 dynamic_scan = record["dynamic_scan"]
                 execution = _check_execution(dynamic_scan, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"])
                 output_path = Path(dynamic_scan["output_path"])
@@ -3923,8 +4056,9 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
             }
             for via in objects:
                 via_edges = [dependency for dependency in record["elf_dependencies"] if dependency.get("via") == via and dependency["relationship"] == "transitive"]
-                _fail(bool(via_edges) or not objects[via]["needed"], f"missing transitive dependency edges for {backend}:{via}")
-                _fail({dependency["needed"] for dependency in via_edges} == set(objects[via]["needed"]), f"transitive DT_NEEDED mismatch for {backend}:{via}")
+                direct_via_edges = [dependency for dependency in direct_edges if dependency["artifact_path"] == via]
+                _fail(bool(via_edges) or bool(direct_via_edges) or not objects[via]["needed"], f"missing transitive dependency edges for {backend}:{via}")
+                _fail({dependency["needed"] for dependency in [*via_edges, *direct_via_edges]} == set(objects[via]["needed"]), f"transitive DT_NEEDED mismatch for {backend}:{via}")
                 for dependency in via_edges:
                     _fail(dependency["relationship"] == "transitive" and dependency["resolved_path"] in objects, f"invalid transitive dependency edge for {backend}:{via}")
                     resolved = resolve(via, dependency["needed"])
@@ -5267,10 +5401,38 @@ def _json_evidence(path_value: str, digest: str, label: str) -> dict[str, Any]:
     return value
 
 
+def _probe_execution_events(evidence: dict[str, Any], expected_kind: str, manager: str | None = None) -> list[dict[str, Any]]:
+    terminal = evidence["terminal"]
+    events = []
+    for stream in ("stdout", "stderr"):
+        path = Path(terminal[f"{stream}_path"])
+        for line_number, line in enumerate(path.read_bytes().splitlines(), 1):
+            if b'"rocm_confinement_event"' not in line:
+                continue
+            try:
+                event = json.loads(line)
+            except (UnicodeError, json.JSONDecodeError) as error:
+                raise ParityError(f"malformed confinement event in {path}:{line_number}") from error
+            _fail(isinstance(event, dict) and event.get("rocm_confinement_event") == 1 and event.get("kind") == expected_kind, f"unexpected confinement event in {path}:{line_number}")
+            _fail(manager is None or event.get("manager") == manager, f"confinement event manager mismatch in {path}:{line_number}")
+            _fail(event.get("result") == "denied" and isinstance(event.get("operation"), str) and bool(event["operation"]), f"confinement denial operation missing in {path}:{line_number}")
+            observed_exit = event.get("observed_exit")
+            _fail(isinstance(observed_exit, int) and not isinstance(observed_exit, bool) and observed_exit == terminal["exit_code"], f"confinement event exit mismatch in {path}:{line_number}")
+            events.append({
+                "event": event,
+                "source_path": str(path),
+                "source_digest": terminal[f"{stream}_digest"],
+                "stream": stream,
+                "line": line_number,
+            })
+    _fail(bool(events) and terminal["exit_code"] != 0, f"missing {expected_kind} denial evidence")
+    return events
+
+
 def _check_probe(acceptance: dict[str, Any], prefix: str, require_success: bool = True, allowed_paths: set[str] | None = None) -> dict[str, Any]:
     document = _json_evidence(acceptance[f"{prefix}_path"], acceptance[f"{prefix}_digest"], prefix)
     _fail(document["acceptance_run_id"] == acceptance["id"] and document["probe_id"] == prefix, f"{prefix} identity mismatch")
-    for item in document["executions"]:
+    for execution_index, item in enumerate(document["executions"]):
         evidence = _check_execution(item, acceptance["driver_execution"]["execution_id"], require_success, acceptance["id"])
         if allowed_paths is not None:
             _check_allowed_executable(evidence, allowed_paths)
@@ -5279,6 +5441,29 @@ def _check_probe(acceptance: dict[str, Any], prefix: str, require_success: bool 
         if document["observation_mode"] == "canonical":
             expected = json.dumps(document["observations"], sort_keys=True, separators=(",", ":")).encode() + b"\n"
             _fail(Path(evidence["terminal"]["stdout_path"]).read_bytes() == expected, f"{prefix} stdout/observation mismatch")
+        elif document["observation_mode"] == "events" and prefix == "network_probe":
+            events = _probe_execution_events(evidence, "network")
+            expected_attempts = [
+                {
+                    "operation": bound["event"]["operation"],
+                    "denied": bound["event"]["result"] == "denied",
+                    "source_path": bound["source_path"],
+                    "source_digest": bound["source_digest"],
+                }
+                for bound in events
+            ]
+            _fail(document["observations"].get("attempts") == expected_attempts, "network probe event coverage/content mismatch")
+            _fail(document["observations"].get("network_disabled") is True, "network confinement was not denied")
+        elif document["observation_mode"] == "events" and prefix == "package_manager_probe":
+            results = document["observations"].get("runs", [])
+            _fail(len(results) == len(document["executions"]), "package-manager probe execution coverage mismatch")
+            result = results[execution_index]
+            events = _probe_execution_events(evidence, "package_manager", result["manager"])
+            _fail(result.get("events") == events, f"package-manager event coverage/content mismatch for {result['manager']}")
+            _fail(result.get("denied") is True and result["run"]["execution"] == item["execution"], f"package-manager denial/execution mismatch for {result['manager']}")
+            _fail(document["observations"].get("all_denied") is True, f"package-manager aggregate denial mismatch for {result['manager']}")
+        elif document["observation_mode"] != "canonical":
+            raise ParityError(f"unsupported probe observation mode for {prefix}")
     return document["observations"]
 
 
@@ -5370,12 +5555,111 @@ def _check_production_symlink_transition(record: dict[str, Any], expected_before
     _fail(after_links == {**before_links, **declared_links}, f"acceptance method after symlink snapshot mismatch for {method_id}")
 
 
-def _check_production_compiler_invocation(method_id: str, invocation: dict[str, Any], toolchain: dict[str, Any]) -> None:
-    if not method_id.startswith("compile-"):
+def _check_production_compiler_invocation(method: dict[str, Any], invocation: dict[str, Any], toolchain: dict[str, Any]) -> None:
+    method_id = method["id"]
+    method_type = method.get("method_type")
+    _fail(method_type in {"compilation", "auxiliary", "package"}, f"acceptance method has invalid method_type for {method_id}")
+    compiler_path = toolchain["compiler_path"]
+    compiler_tokens = {compiler_path, "cc", "gcc", "clang", "nvcc", "amdclang", "/usr/bin/cc"}
+    argv = invocation["argv"]
+    nested = argv and (argv[0] in compiler_tokens or Path(argv[0]).name in compiler_tokens or Path(invocation["executable_path"]).name in compiler_tokens)
+    for argument in argv[1:]:
+        try:
+            nested = nested or (bool(compiler_path) and compiler_path in argument) or bool(compiler_tokens.intersection(shlex.split(argument)))
+        except ValueError as error:
+            raise ParityError(f"acceptance method has invalid argv quoting for {method_id}") from error
+    if method_type == "compilation":
+        compiler = Path(compiler_path).resolve()
+        _fail(argv and argv[0] == compiler_path, f"acceptance method compiler argv mismatch for {method_id}")
+        _fail(Path(invocation["executable_path"]).resolve() == compiler and invocation["executable_digest"] == toolchain["compiler_digest"], f"acceptance method compiler executable mismatch for {method_id}")
+        _fail(bool(method.get("dependency_file")), f"acceptance compilation lacks dependency-file evidence for {method_id}")
+    else:
+        _fail(not nested, f"acceptance method contains a nested compiler launch for {method_id}")
+
+
+def _dependency_file_inputs(path: Path) -> set[str]:
+    text = re.sub(r"\\\r?\n", " ", path.read_text())
+    inputs = set()
+    for line in text.splitlines():
+        _, separator, dependencies = line.partition(":")
+        _fail(bool(separator), f"invalid compiler dependency file {path}")
+        for value in shlex.split(dependencies):
+            candidate = Path(value)
+            _fail(candidate.is_absolute(), f"non-absolute compiler input in {path}: {value}")
+            inputs.add(str(candidate))
+    _fail(bool(inputs), f"empty compiler input closure in {path}")
+    return inputs
+
+
+def _check_independent_source_input(source_path: str, digest: str, data: dict[str, Any], prior_outputs: dict[str, str]) -> None:
+    acceptance = data["acceptance_run"]
+    candidate = Path(source_path)
+    _fail(candidate.is_absolute() and str(candidate.resolve()) == source_path, f"noncanonical production source input {source_path}")
+    _fail(_file_digest(candidate) == digest, f"production source input digest mismatch for {source_path}")
+    if prior_outputs.get(source_path) == digest:
         return
-    compiler = Path(toolchain["compiler_path"]).resolve()
-    _fail(invocation["argv"] and invocation["argv"][0] == toolchain["compiler_path"], f"acceptance method compiler argv mismatch for {method_id}")
-    _fail(Path(invocation["executable_path"]).resolve() == compiler and invocation["executable_digest"] == toolchain["compiler_digest"], f"acceptance method compiler executable mismatch for {method_id}")
+    repository = Path(acceptance["repository_root"]).resolve()
+    if candidate.is_relative_to(repository):
+        relative = candidate.relative_to(repository).as_posix()
+        exists = subprocess.run(["git", "-C", str(repository), "cat-file", "-e", f"{data['evaluation_commit']}:{relative}"], check=False, capture_output=True)
+        if exists.returncode == 0:
+            _fail("sha256:" + hashlib.sha256(_git(repository, "show", f"{data['evaluation_commit']}:{relative}")).hexdigest() == digest, f"production source is not the tracked input for {source_path}")
+            return
+    for package in data.get("package_records", []):
+        if candidate.name != f"package-{package['backend']}-spec.json":
+            continue
+        manifest = next(item for item in data["install_manifests"] if item["backend"] == package["backend"])
+        expected = json.dumps({"backend": package["backend"], "install_root": manifest["root"], "outputs": package["outputs"]}, sort_keys=True, separators=(",", ":")).encode()
+        _fail("sha256:" + hashlib.sha256(expected).hexdigest() == digest, f"production package spec identity mismatch for {source_path}")
+        return
+    for prefix, root_value in acceptance.get("gitlink_roots", {}).items():
+        root = Path(root_value).resolve()
+        if not candidate.is_relative_to(root):
+            continue
+        relative = candidate.relative_to(root).as_posix()
+        mirror = acceptance.get("source_gitlink_mirrors", {}).get(prefix, {})
+        revision = mirror.get("revision") or _git(root, "rev-parse", "HEAD").decode().strip()
+        exists = subprocess.run(["git", "-C", str(root), "cat-file", "-e", f"{revision}:{relative}"], check=False, capture_output=True)
+        if exists.returncode == 0:
+            _fail("sha256:" + hashlib.sha256(_git(root, "show", f"{revision}:{relative}")).hexdigest() == digest, f"production source is not the sealed gitlink input for {source_path}")
+            return
+    for build in data.get("build_records", []):
+        for evidence in build.get("dependency_objects", {}).values():
+            if Path(evidence["path"]).resolve() == candidate:
+                _fail(evidence["digest"] == digest, f"production source is not the reviewed dependency object for {source_path}")
+                return
+    for environment in acceptance.get("backend_environments", {}).values():
+        root = Path(environment["deps_root"]).resolve()
+        if not root.is_dir() or not candidate.is_relative_to(root):
+            continue
+        relative = candidate.relative_to(root).as_posix()
+        entries = {entry["path"]: entry for entry in snapshot_tree(root)["entries"]}
+        evidence = entries.get(relative)
+        _fail(evidence is not None and evidence["type"] == "file" and evidence.get("digest") == digest, f"production source is not sealed dependency content for {source_path}")
+        return
+    _fail(False, f"production source input is outside tracked/sealed sources for {source_path}")
+
+
+def _check_production_source_closure(record: dict[str, Any], method: dict[str, Any], data: dict[str, Any], evidence: dict[str, Any], prior_outputs: dict[str, str]) -> None:
+    method_id = record["id"]
+    _fail(record.get("method_type") == method.get("method_type"), f"acceptance method type mismatch for {method_id}")
+    _fail(record["source_inputs"] == method["source_inputs"], f"acceptance method source declaration mismatch for {method_id}")
+    for source_path, digest in record["source_inputs"].items():
+        _check_independent_source_input(source_path, digest, data, prior_outputs)
+    if record["method_type"] != "compilation":
+        return
+    _fail(record.get("dependency_file") == method.get("dependency_file") and record.get("link_inputs", []) == method.get("link_inputs", []), f"acceptance compiler evidence identity mismatch for {method_id}")
+    dependency_file = Path(record["dependency_file"])
+    _fail(dependency_file.is_absolute() and str(dependency_file.resolve()) == str(dependency_file), f"noncanonical compiler dependency file for {method_id}")
+    _fail(_file_digest(dependency_file) == record["dependency_file_digest"], f"compiler dependency-file digest mismatch for {method_id}")
+    inputs = _dependency_file_inputs(dependency_file)
+    argv = evidence["invocation"]["argv"]
+    for value in record.get("link_inputs", []):
+        _fail(value in argv, f"compiler link input is not an actual argument for {method_id}:{value}")
+        inputs.add(value)
+    declared = set(record["source_inputs"])
+    _fail(inputs == declared and record.get("compiler_inputs") == sorted(inputs), f"compiler actual/declared input closure mismatch for {method_id}")
+    _fail(evidence["invocation"]["started_wall_ns"] <= dependency_file.stat().st_mtime_ns <= evidence["terminal"]["ended_wall_ns"], f"compiler dependency file is stale for {method_id}")
 
 
 def _check_acceptance_production(data: dict[str, Any]) -> None:
@@ -5402,11 +5686,12 @@ def _check_acceptance_production(data: dict[str, Any]) -> None:
     _fail(set(production_methods) == {method["id"] for method in input_methods} and len(production_methods) == len(input_methods), "acceptance production method coverage mismatch")
     envelopes = {}
     root_snapshots = {}
+    produced_outputs = {}
     for method in input_methods:
         method_id = method["id"]
         record = production_methods[method_id]
         _fail(record.get("record_digest") == _digest({key: value for key, value in record.items() if key != "record_digest"}), f"acceptance method digest mismatch for {method_id}")
-        for key in ("kind", "depends_on", "root", "environment", "outputs", "links", "source_inputs"):
+        for key in ("kind", "method_type", "depends_on", "root", "environment", "outputs", "links", "source_inputs"):
             _fail(record.get(key) == method.get(key), f"acceptance method identity mismatch for {method_id}:{key}")
         evidence = _check_execution({"execution": record["execution"]}, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False, path_mappings={"/workspace": str(repository)})
         invocation = evidence["invocation"]
@@ -5417,7 +5702,8 @@ def _check_acceptance_production(data: dict[str, Any]) -> None:
         compiler = toolchain["compiler_path"]
         _fail(invocation["environment"].get("CC") == compiler, f"acceptance method compiler environment mismatch for {method_id}: actual={invocation['environment'].get('CC')} expected={compiler}")
         _fail(_file_digest(Path(compiler)) == toolchain["compiler_digest"], f"acceptance compiler identity mismatch for {method_id}")
-        _check_production_compiler_invocation(method_id, invocation, toolchain)
+        _check_production_compiler_invocation(method, invocation, toolchain)
+        _check_production_source_closure(record, method, data, evidence, produced_outputs)
         _fail(invocation["cwd"] == method["cwd"], f"acceptance method cwd mismatch for {method_id}")
         _fail(invocation["record_digest"] == record["invocation_digest"] and evidence["terminal"]["record_digest"] == record["terminal_digest"], f"acceptance method envelope binding mismatch for {method_id}")
         for dependency in method.get("depends_on", []):
@@ -5433,6 +5719,7 @@ def _check_acceptance_production(data: dict[str, Any]) -> None:
         _fail(all(before_entries.get(path) != after_entries.get(path) for path in record["outputs"]), f"acceptance method did not change its declared outputs for {method_id}")
         _check_production_entry_transition(record)
         _check_production_symlink_transition(record, expected_before)
+        produced_outputs.update({str(Path(record["root"]) / path): digest for path, digest in record["outputs"].items()})
         envelopes[method_id] = evidence
     for record in data["build_records"]:
         method_ids = record.get("production_method_ids", [])
@@ -5466,6 +5753,23 @@ def _check_acceptance_production(data: dict[str, Any]) -> None:
     _fail(summary == {"path": str(production_path), "digest": _file_digest(production_path), "methods": [method["id"] for method in input_methods]}, "acceptance driver production output mismatch")
 
 
+def _check_host_driver_confinement_record(confinement: dict[str, Any]) -> None:
+    path = Path(confinement["record_path"])
+    record = _json_evidence(path, _file_digest(path), "host-driver confinement aggregate")
+    _fail(record.get("record_digest") == _digest({key: value for key, value in record.items() if key != "record_digest"}), "host-driver confinement aggregate digest mismatch")
+    _fail(record == confinement, "host-driver confinement aggregate content mismatch")
+
+
+def _check_oci_execution_aliases(data: dict[str, Any]) -> None:
+    acceptance = data["acceptance_run"]
+    if "driver_confinement" in acceptance:
+        _fail(acceptance["driver_execution"] == acceptance["driver_confinement"]["driver"]["execution"], "acceptance driver/OCI execution identity mismatch")
+    for component in _leaves(data):
+        for run in component["validation_runs"]:
+            if "oci_runtime" in run:
+                _fail(run["oci_runtime"]["execution"] == run["execution"], f"validation run/OCI execution identity mismatch for {run['run_id']}")
+
+
 def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path: Path = SCHEMA_PATH, allow_fixture: bool = False) -> None:
     if full_parity and data["acceptance_run"]["evidence_mode"] != "production" and not allow_fixture:
         raise ParityError("full parity requires production evidence")
@@ -5475,6 +5779,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         Draft202012Validator(schema).validate(data)
     except ValidationError as error:
         raise ParityError(str(error)) from error
+    _check_oci_execution_aliases(data)
     nodes = list(_components(data["components"]))
     _unique([node["id"] for node in nodes], "component IDs")
     index = {node["id"]: node for node in nodes}
@@ -5607,6 +5912,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         driver = _check_execution({**acceptance, "command": f"bash build/build.sh {' '.join(acceptance['driver_options'])}", "execution": acceptance["driver_execution"]}, acceptance_run_id=acceptance["id"])
         if "driver_confinement" in acceptance:
             confinement = acceptance["driver_confinement"]
+            _check_host_driver_confinement_record(confinement)
             _fail(driver["invocation"]["execution_backend"] == "oci", "acceptance driver is not confined by OCI")
             _fail(driver["invocation"]["container_argv"] == ["bash", "build/build.sh", *acceptance["driver_options"]], "acceptance driver container argv mismatch")
             _fail(driver["invocation"]["container_working_dir"] == "/workspace", "acceptance driver container working directory mismatch")
@@ -5710,8 +6016,10 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             for endpoint_execution in test.get("endpoint_executions", {}).values()
             if endpoint_execution["execution_id"] != test["execution"]["execution_id"]
         )
+        execution_records.extend({"execution": run["execution"]} for run in confined_runs)
         execution_records.extend({"execution": run["cleanup_execution"]} for run in confined_runs)
         execution_records.extend({"execution": nested} for run in confined_runs for nested in _oci_nested_executions(run))
+        execution_records.extend({"execution": run["oci_runtime"]["execution"]} for component in leaves for run in component["validation_runs"] if "oci_runtime" in run)
         execution_records.extend({"execution": run["oci_runtime"]["cleanup_execution"]} for component in leaves for run in component["validation_runs"] if "oci_runtime" in run)
         execution_records.extend({"execution": nested} for component in leaves for run in component["validation_runs"] if "oci_runtime" in run for nested in _oci_nested_executions(run["oci_runtime"]))
         verification_records = []
@@ -5722,12 +6030,12 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             if document.get("document_type") == "snapshot-tree":
                 verification_records.append({"execution": document["source_execution"]})
         execution_records.extend(verification_records)
-        execution_records = _execution_census(execution_records)
-        for execution in [acceptance["driver_execution"], *[record["execution"] for record in execution_records]]:
+        execution_records = _execution_census([{"execution": acceptance["driver_execution"]}, *execution_records])
+        for execution in [record["execution"] for record in execution_records]:
             invocation = _json_evidence(execution["invocation_path"], execution["invocation_digest"], f"execution source identity for {execution['execution_id']}")
             _fail(invocation["acceptance_run_id"] in {acceptance["id"], "baseline-registry"}, f"unexpected execution acceptance identity for {execution['execution_id']}")
             _fail(invocation.get("source_commit") == data["evaluation_commit"] and invocation.get("source_tree_digest") == data["baseline_catalog"]["source_tree_digest"], f"execution source identity mismatch for {execution['execution_id']}")
-        _unique([acceptance["driver_execution"]["execution_id"], *[record["execution"]["execution_id"] for record in execution_records]], "execution IDs")
+        _unique([record["execution"]["execution_id"] for record in execution_records], "execution IDs")
         _fail(acceptance["command"] == "bash build/build.sh", "acceptance command mismatch")
         _fail(set(acceptance["driver_options"]) == {"--stage-only", "--skip-deps", "--skip-artifacts", "--package"}, "unconfined acceptance driver options")
         prs = {record["id"]: {"order": PR_ORDER[record["id"]]} for record in data["baseline_catalog"]["prs"]}
@@ -5826,6 +6134,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         _fail(set(acceptance.get("runtime_plugin_checks", {})) == expected_plugins, "runtime plugin manifest coverage mismatch")
         _fail(set(acceptance.get("runtime_python_checks", {})) == expected_python, "runtime Python manifest coverage mismatch")
         runtime_artifacts = {artifact["path"]: artifact for artifact in install_manifest["artifacts"]}
+        reviewed_runtime_paths = _reviewed_runtime_mapping_paths(data, install_manifest)
         for kind, checks in (("plugin", acceptance.get("runtime_plugin_checks", {})), ("python", acceptance.get("runtime_python_checks", {}))):
             _fail(set(checks) == set(acceptance[f"runtime_{kind}_closure"]), f"runtime {kind} closure/check coverage mismatch")
             for name, check in checks.items():
@@ -5845,7 +6154,14 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                     if separator:
                         member = next(item for item in artifact.get("native_members", []) if item["path"] == member_path)
                         expected_digest = member["digest"]
-                    expected_code = _runtime_plugin_probe_code(target)
+                    dynamic_dependencies = [
+                        str(Path(build["dependency_objects"][dependency["resolved_path"]]["path"]))
+                        for build in data["build_records"]
+                        if build["backend"] == "amd"
+                        for dependency in build["elf_dependencies"]
+                        if dependency["relationship"] in {"dynamic", "audit", "filter"} and dependency["artifact_path"] == name and dependency["resolved_path"] in build["dependency_objects"]
+                    ]
+                    expected_code = _runtime_plugin_probe_code(target, dynamic_dependencies)
                 else:
                     artifact_path, _, _ = name.partition(":")
                     artifact = runtime_artifacts[artifact_path]
@@ -5882,7 +6198,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                         if build["backend"] != "amd" or build["install_digest"] != install_manifest["digest"] or Path(build["root"]) != Path(install_manifest["root"]):
                             continue
                         for dependency in build["elf_dependencies"]:
-                            if not dependency["artifact_path"].startswith(artifact_path + ":"):
+                            if not dependency["artifact_path"].startswith(artifact_path + ":") or dependency["resolved_path"] == dependency["artifact_path"]:
                                 continue
                             evidence = build.get("dependency_objects", {}).get(dependency["resolved_path"])
                             wheel_artifact, separator, wheel_member = dependency["resolved_path"].partition(":")
@@ -5895,6 +6211,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                             if candidate.is_file():
                                 expected_mappings.add(str(candidate.resolve()))
                     _fail(expected_mappings.issubset(set(mapped)), f"runtime Python dependency closure mismatch for {name}")
+                    _check_runtime_mapping_coverage(reviewed_runtime_paths, mapped)
                     wheel_root = Path(check["wheel_root"]).resolve()
                     declared_native = {
                         str((wheel_root / member["path"]).resolve())
@@ -5935,11 +6252,22 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                         if candidate.is_file():
                             expected_mappings.add(str(candidate.resolve()))
                 _fail(expected_mappings.issubset(set(mapped)), f"runtime plugin dependency closure mismatch for {name}")
+                _check_runtime_mapping_coverage(reviewed_runtime_paths, mapped)
         _check_allowed_executable(driver, allowed_paths)
         _check_allowed_executable(runtime_execution, allowed_paths)
+        writable_targets = {
+            mount["target"]
+            for mount in acceptance.get("driver_confinement", {}).get("writable_mounts", [])
+            if mount["read_only"] is False
+        }
         for confined_run in confined_runs:
             _check_container_cleanup(confined_run, acceptance["id"], allowed_paths)
-            _check_oci_runtime_evidence(confined_run, acceptance["id"], allowed_paths)
+            native_mounts = [
+                mount
+                for mount in confined_run.get("requested_mounts", [])
+                if mount["read_only"] is not False or mount["target"] not in writable_targets
+            ]
+            _check_oci_runtime_evidence(confined_run, acceptance["id"], allowed_paths, native_mounts)
         for method in production_document["methods"]:
             execution = _check_execution({"execution": method["execution"]}, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False, path_mappings={"/workspace": str(Path(acceptance["repository_root"]).resolve())})
             _check_allowed_executable(execution, allowed_paths)

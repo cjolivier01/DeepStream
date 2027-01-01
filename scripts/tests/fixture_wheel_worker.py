@@ -25,7 +25,7 @@ def native_payload(work: Path, backend: str, third_party: bool) -> bytes:
             "third_party_entry:\nxor %eax, %eax\nret\n"
         )
         subprocess.run(
-            [os.environ.get("CC", "cc"), "-shared", "-nostdlib", "-Wl,--build-id=none", "-Wl,-soname,libext.so", "-x", "assembler", str(source), "-o", str(output)],
+            [os.environ.get("CC", "cc"), "-shared", "-nostdlib", "-Wl,--build-id=none", "-Wl,-rpath,$ORIGIN", "-Wl,-soname,libext.so", "-x", "assembler", str(source), "-o", str(output)],
             check=True,
         )
     else:
@@ -45,7 +45,7 @@ def native_payload(work: Path, backend: str, third_party: bool) -> bytes:
             f".size ds_gpu_backend_{backend}, .-ds_gpu_backend_{backend}\n"
         )
         subprocess.run(
-            [os.environ.get("CC", "cc"), "-shared", "-nostdlib", "-Wl,--build-id=none", "-Wl,-soname,libprobe.so", "-x", "assembler", str(source), "-o", str(output)],
+            [os.environ.get("CC", "cc"), "-shared", "-nostdlib", "-Wl,--build-id=none", "-Wl,-rpath,$ORIGIN", "-Wl,-soname,libprobe.so", "-x", "assembler", str(source), "-o", str(output)],
             check=True,
         )
         subprocess.run([os.environ.get("STRIP", "strip"), "--strip-all", str(output)], check=True)
@@ -64,7 +64,7 @@ def build_wheel(arguments: argparse.Namespace) -> None:
     arguments.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=arguments.output.parent) as temporary:
         if arguments.native:
-            members["lib/ext.so"] = native_payload(Path(temporary), arguments.backend, arguments.third_party)
+            members["lib/libext.so" if arguments.third_party else "lib/libprobe.so"] = native_payload(Path(temporary), arguments.backend, arguments.third_party)
         record_path = f"{dist_info}/RECORD"
         rows = []
         for path, content in members.items():

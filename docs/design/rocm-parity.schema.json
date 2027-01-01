@@ -1555,6 +1555,18 @@
             "additionalProperties": false
           }
         },
+        "external_mount_objects": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["path", "digest"],
+            "properties": {
+              "path": { "type": "string", "minLength": 1 },
+              "digest": { "$ref": "#/$defs/digest" }
+            },
+            "additionalProperties": false
+          }
+        },
         "ld_library_path": {
           "type": "array",
           "items": { "type": "string" }

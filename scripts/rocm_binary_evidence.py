@@ -14,6 +14,7 @@ import struct
 import tarfile
 import zipfile
 import zlib
+from email.parser import Parser
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 
@@ -1241,6 +1242,19 @@ def _inspect_wheel_open(
     for member_path, content in ((metadata_path, metadata_bytes), (wheel_path, wheel_bytes), (record_path, record_bytes)):
         _fail(_digest_bytes(content) == entries_by_path[member_path]["digest"], f"wheel metadata digest changed during inspection: {member_path}")
     metadata_text = _decode(metadata_bytes, f"wheel METADATA {path}")
+    metadata = Parser().parsestr(metadata_text)
+    names = metadata.get_all("Name") or []
+    versions = metadata.get_all("Version") or []
+    _fail(len(names) == 1 and bool(names[0].strip()), f"wheel METADATA must have one nonempty Name in {path}")
+    _fail(len(versions) == 1 and bool(versions[0].strip()), f"wheel METADATA must have one nonempty Version in {path}")
+    filename_parts = path.name.split("-")
+    _fail(path.suffix == ".whl" and len(filename_parts) >= 5, f"invalid wheel filename in {path}")
+    filename_name, filename_version = filename_parts[:2]
+    normalized_name = re.sub(r"[-_.]+", "_", names[0]).lower()
+    normalized_filename_name = re.sub(r"[-_.]+", "_", filename_name).lower()
+    _fail(normalized_name == normalized_filename_name, f"wheel filename/METADATA name mismatch in {path}")
+    _fail(versions[0] == filename_version, f"wheel filename/METADATA version mismatch in {path}")
+    _fail(dist_info == f"{filename_name}-{filename_version}.dist-info", f"wheel dist-info identity mismatch in {path}")
     wheel_text = _decode(wheel_bytes, f"wheel WHEEL {path}")
     record_text = _decode(record_bytes, f"wheel RECORD {path}")
     try:

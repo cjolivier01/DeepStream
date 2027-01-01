@@ -208,7 +208,9 @@ dependencies resolve against those extracted physical members while retaining
 namespace packages even without `top_level.txt`, and loaded native paths must
 belong to the manifested wheel. Install roots and archives are exhaustively
 walked, including empty directories and root-confined links; special files and
-omissions/additions fail.
+omissions/additions fail. Every manifest wheel's filename tags are checked
+against the target host even when it is dependency-free or absent from the
+wheelhouse resolver.
 
 Each backend has an all-in-one DEB, a split DEB set, and a tarball. Every group
 reconciles exactly to the same install manifest. Physical Debian `ar`,
@@ -238,7 +240,11 @@ redistribution terms, and conditions. Reviewers are an actual list of at least
 two distinct, trimmed, nonempty string IDs, and grant `amd_use` and
 `redistribution` values must be JSON booleans before any permission comparison.
 A detached signature binds the canonical
-instrument body to a fingerprint-matched trusted key and issuer, and a successful
+instrument body to a fingerprint-matched trusted key and issuer. The keyring
+contains only that authorized primary key, and GPG runs with `--status-fd` so a
+`VALIDSIG` record can be required to name the same signing fingerprint. The
+status path and digest are bound into the execution evidence; a multi-key
+keyring or successful signature from another key fails. A successful
 runner-issued GPG verification execution is required; JSON assertions alone are
 insufficient. Dependency replacements carry
 immutable revisions and match physical bundled or external dependency objects.
@@ -2331,7 +2337,12 @@ created with the declared target. Complete entries are compared for every
 preexisting path: type, digest/target, mode, UID, and GID must be preserved and
 directories cannot be removed, except for the current method's declared output
 paths. Chmod and empty-directory removal therefore fail independently of the
-producer's matching checks. A no-op driver with pre-materialized artifacts or an unchanged preexisting declared symlink fails. The confined driver uses
+producer's matching checks. Explicit `compilation`, `auxiliary`, and `package`
+method types replace name-based security decisions. Every compilation executes
+the manifested compiler directly, emits a fresh dependency file, and reconciles
+its actual compiler/link inputs with canonical tracked, gitlink, sealed
+dependency, reviewed object, or prior-production sources. Decoy declarations,
+nested compiler launches, and renamed compilation methods fail. A no-op driver with pre-materialized artifacts or an unchanged preexisting declared symlink fails. The confined driver uses
 a separately built tools image containing its Python/compiler toolchain, with
 repository paths mapped explicitly between container and host for validation.
 
@@ -2351,8 +2362,11 @@ and every prerequisite terminal precedes its dependents. Every test
 resolves nonempty JUnit testcases and raw output. Offline-cache, host-allowlist,
 and failure-shim manifests resolve to physical files. Empty-root, network,
 package-manager, dependency-transition, and runtime probes contain structured
-observations and runner evidence; denial operations must actually fail, and
-runtime closure covers ELF, GStreamer plugin, and Python imports with
+observations and runner evidence; denial operations must actually fail.
+Denial events are parsed from validated execution stdout/stderr and bound by
+kind, manager, operation, observed exit, stream, and complete probe coverage.
+The host-driver confinement aggregate is loaded, digest-checked, and compared
+exactly with the embedded ledger object. Runtime closure covers ELF, GStreamer plugin, and Python imports with
 `DEPS_ROOT` absent. `BUILD_LOG`, `STAGE_STATE_DIR`, and
 `PACKAGE_STAGING_ROOT` are external to the checkout.
 
@@ -2381,6 +2395,13 @@ must be that config digest, and the cidfile must contain the same container ID.
 Launch invocation, outer runtime, and daemon inspection must agree exactly on
 command and command string, environment, working directory, user, requested
 mounts, and requested devices for ordinary and driver/confinement runs.
+Directory mounts are recomputed with `_tree_identity` and applied with Docker
+directory-shadowing semantics before closure resolution. Every mounted ELF,
+including disconnected and cross-mount cycles, is inspected at its target-relative path; native inputs must be read-only and stale, shadowed, mutated, or unrecorded providers fail.
+Every `run.oci_runtime.execution` equals `run.execution`, and the confined
+driver execution equals `driver_confinement.driver.execution`. OCI launches join
+the execution census, where identical duplicates deduplicate and conflicting
+records or source identities fail.
 Digest-check OCI run and daemon inspection records and derive actual network,
 mount, capability, privilege, and AMD device state from them. A component-local compile or hand-written ledger cannot
 satisfy full parity. Generated absolute file references require manifest
@@ -2450,9 +2471,12 @@ runtime closure with `DEPS_ROOT` absent using ELF, plugin-load, and Python-impor
 checks. Probes use isolated `python3 -I -S -B` startup, an exact sanitized
 environment, explicit import roots, and physical loaded-path evidence. Wheel
 imports derive from `top_level.txt` and `RECORD`, including multiple packages,
-namespace packages, and single modules. Native mappings must include the
-manifest dependency closure and exclude NVIDIA libraries and dependency-root
-paths. A later complete `DEPS_ROOT` installer requires the
+namespace packages, and single modules. Every independent literal or resolved
+`dlopen` record must have matching scanner/build edges, even when no dynamic
+edge was declared in advance. Native mappings must include the manifest
+dependency closure and exclude NVIDIA libraries and dependency-root paths;
+every additional mapping must resolve to a validated package, dependency, or
+reviewed system-runtime object with matching physical identity. A later complete `DEPS_ROOT` installer requires the
 same confinement proof. The acceptance driver enumerates every ledger
 `build_method`, including separately built UDP, CUDA-example, text-embedder,
 PyDS, and `deepstream_libraries` wheel artifacts, builds/installs them into the

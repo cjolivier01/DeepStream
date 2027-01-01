@@ -5,6 +5,8 @@
 import argparse
 import hashlib
 import json
+import re
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +22,46 @@ def _digest_file(path: Path) -> str:
 
 def _entries(root: Path) -> list[dict[str, Any]]:
     return snapshot_tree(root)["entries"] if root.is_dir() else []
+
+
+def _dependency_file_inputs(path: Path) -> set[str]:
+    text = re.sub(r"\\\r?\n", " ", path.read_text())
+    inputs = set()
+    for line in text.splitlines():
+        _, separator, dependencies = line.partition(":")
+        if not separator:
+            raise ValueError(f"invalid compiler dependency file {path}")
+        for value in shlex.split(dependencies):
+            candidate = Path(value)
+            if not candidate.is_absolute():
+                raise ValueError(f"non-absolute compiler input in {path}: {value}")
+            inputs.add(str(candidate))
+    if not inputs:
+        raise ValueError(f"empty compiler input closure in {path}")
+    return inputs
+
+
+def _validate_compilation_method(method: dict[str, Any], environment: dict[str, str]) -> None:
+    method_type = method.get("method_type")
+    if method_type not in {"compilation", "auxiliary", "package"}:
+        raise ValueError(f"acceptance method {method['id']} has invalid method_type")
+    argv = method["argv"]
+    compiler = environment.get("CC", "")
+    compiler_tokens = {compiler, "cc", "gcc", "clang", "nvcc", "amdclang", "/usr/bin/cc"}
+    nested = argv and (argv[0] in compiler_tokens or Path(argv[0]).name in compiler_tokens)
+    for argument in argv[1:]:
+        try:
+            nested = nested or (bool(compiler) and compiler in argument) or bool(compiler_tokens.intersection(shlex.split(argument)))
+        except ValueError as error:
+            raise ValueError(f"acceptance method {method['id']} has invalid argv quoting") from error
+    if method_type == "compilation":
+        if not compiler or not argv or argv[0] != compiler:
+            raise ValueError(f"acceptance method {method['id']} must execute the manifested compiler directly")
+        dependency_file = Path(method.get("dependency_file", ""))
+        if not dependency_file.is_absolute() or str(dependency_file.resolve()) != str(dependency_file):
+            raise ValueError(f"acceptance method {method['id']} has a noncanonical dependency file")
+    elif nested:
+        raise ValueError(f"acceptance method {method['id']} contains a nested compiler launch")
 
 
 def _write_canonical(path: Path, document: dict[str, Any]) -> str:
@@ -54,16 +96,31 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
             if dependency["execution"]["exit_code"] != 0:
                 raise ValueError(f"acceptance prerequisite {dependency_id} did not complete successfully")
         root = Path(method["root"]).resolve()
+        environment = method["environment"]
+        _validate_compilation_method(method, environment)
         source_inputs = method.get("source_inputs", {})
         if not source_inputs:
             raise ValueError(f"acceptance method {method_id} has no source input closure")
+        source_roots = [repository, *(Path(value).resolve() for value in manifest.get("sealed_source_roots", []))]
+        prior_outputs = {
+            str(Path(record["root"]) / output_path): digest
+            for record in completed.values()
+            for output_path, digest in record["outputs"].items()
+        }
         for source_path, expected_digest in source_inputs.items():
-            if _digest_file(Path(source_path)) != expected_digest:
+            candidate = Path(source_path)
+            if prior_outputs.get(source_path) == expected_digest:
+                continue
+            if not candidate.is_absolute() or str(candidate.resolve()) != source_path or not any(candidate.is_relative_to(source_root) for source_root in source_roots):
+                raise ValueError(f"acceptance method {method_id} source input is outside sealed roots: {source_path}")
+            if _digest_file(candidate) != expected_digest:
                 raise ValueError(f"acceptance method {method_id} source input digest mismatch for {source_path}")
         before = _entries(root)
         for output_path in [*method.get("outputs", {}), *method.get("links", {})]:
             (root / output_path).parent.mkdir(parents=True, exist_ok=True)
-        environment = method["environment"]
+        dependency_file = Path(method["dependency_file"]) if method["method_type"] == "compilation" else None
+        if dependency_file is not None and dependency_file.exists():
+            dependency_file.unlink()
         execution = execute(
             method["argv"],
             cwd=Path(method.get("cwd", str(repository))).resolve(strict=True),
@@ -86,6 +143,19 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
             parent_execution_id=manifest["parent_execution_id"],
             require_success=True,
         )
+        compiler_inputs = None
+        if dependency_file is not None:
+            compiler_inputs = _dependency_file_inputs(dependency_file)
+            link_inputs = method.get("link_inputs", [])
+            for value in link_inputs:
+                candidate = Path(value)
+                if not candidate.is_absolute() or str(candidate.resolve()) != value or value not in method["argv"]:
+                    raise ValueError(f"acceptance method {method_id} link input is not an actual compiler argument: {value}")
+                if not any(candidate.is_relative_to(source_root) for source_root in source_roots):
+                    raise ValueError(f"acceptance method {method_id} link input is outside sealed roots: {value}")
+            compiler_inputs.update(link_inputs)
+            if compiler_inputs != set(source_inputs):
+                raise ValueError(f"acceptance method {method_id} compiler input closure mismatch: actual={sorted(compiler_inputs)} declared={sorted(source_inputs)}")
         after = _entries(root)
         expected_files = method.get("outputs", {})
         expected_links = method.get("links", {})
@@ -117,6 +187,7 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
         record = {
             "id": method_id,
             "kind": method["kind"],
+            "method_type": method["method_type"],
             "depends_on": method.get("depends_on", []),
             "root": str(root),
             "environment": method["environment"],
@@ -129,6 +200,11 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
             "invocation_digest": evidence["invocation"]["record_digest"],
             "terminal_digest": evidence["terminal"]["record_digest"],
         }
+        if dependency_file is not None:
+            record["dependency_file"] = str(dependency_file)
+            record["dependency_file_digest"] = _digest_file(dependency_file)
+            record["compiler_inputs"] = sorted(compiler_inputs)
+            record["link_inputs"] = list(method.get("link_inputs", []))
         record["record_digest"] = canonical_digest(record)
         completed[method_id] = record
         records.append(record)

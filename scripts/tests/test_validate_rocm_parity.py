@@ -30,7 +30,7 @@ from scripts.rocm_binary_evidence import inspect_archive, inspect_elf_bytes, ins
 from scripts.rocm_config import canonicalize_configuration, canonicalize_pair, canonicalizer_digest
 from scripts.rocm_execution import execute, validate_execution_record
 from scripts.rocm_acceptance import run_production
-from scripts.rocm_oci_runtime import _docker_archive_from_oci, _prepare_oci_archive_layout, _verify_inspected_container_identity, build_image_classic, run_container, run_host_driver_confinement
+from scripts.rocm_oci_runtime import _docker_archive_from_oci, _prepare_oci_archive_layout, _tree_identity, _verify_inspected_container_identity, build_image_classic, run_container, run_host_driver_confinement
 from scripts.rocm_oci_evidence import _apply_layer, _final_regular_content, inspect_oci_layout
 from scripts.rocm_numerical import _hota_assignments, _match_frame, _structured_field_datatypes, _tracker_backend, _tracker_records, _validate_structured_values, compute_metric
 from scripts.rocm_loader import loader_dependencies, resolve_library
@@ -58,9 +58,18 @@ from scripts.validate_rocm_parity import (
     _final_docker_base,
     _check_allowed_executable,
     _check_oci_runtime_evidence,
+    _check_oci_execution_aliases,
     _check_oci_launch_state,
+    _check_host_driver_confinement_record,
+    _probe_execution_events,
+    _check_dynamic_inventory_coverage,
+    _check_runtime_mapping_coverage,
+    _check_wheel_host_compatibility,
+    _check_wheelhouse,
     _check_package_outputs,
     _check_production_compiler_invocation,
+    _check_production_source_closure,
+    _check_probe,
     _check_production_entry_transition,
     _check_production_symlink_transition,
     _check_dependency_architecture,
@@ -130,6 +139,11 @@ ELF_FIXTURE_ROOTS = {}
 FRONTEND_DIGESTS = {}
 PERFORMANCE_BINDINGS = {}
 STRESS_ORCHESTRATIONS = {}
+HOST_RUNTIME_INPUTS = {
+    "/usr/lib/locale/C.utf8/LC_CTYPE",
+    "/usr/lib/locale/locale-archive",
+    "/usr/lib/x86_64-linux-gnu/gconv/gconv-modules.cache",
+}
 INVENTORY_CATEGORIES = ["target", "gitlink", "release", "symbol", "factory", "api", "sample", "workflow", "url", "dynamic", "dependency", "container-definition", "container-base", "container-image"]
 
 
@@ -1049,9 +1063,39 @@ def _refresh_elf_scans(data):
     root = _evidence_root(data)
     for index, record in enumerate(data["build_records"]):
         backend = record["backend"]
+        manifest = next(item for item in data["install_manifests"] if item["backend"] == backend)
+        for artifact in manifest["artifacts"]:
+            if artifact["file_type"] != "wheel" or artifact["path"] not in record["artifact_digests"] or not artifact.get("native_members"):
+                continue
+            wheel = inspect_wheel(Path(record["root"]) / artifact["path"])
+            members = {member["path"]: member for member in wheel["native_elf_members"]}
+            for member in artifact["native_members"]:
+                inspection = members[member["path"]]["inspection"]
+                member["rpath"] = inspection["rpath"]
+                member["runpath"] = inspection["runpath"]
+                member["elf_needed"] = inspection["needed"]
         objects = record.setdefault("dependency_objects", {})
         for dependency in record["elf_dependencies"]:
             resolved = dependency["resolved_path"]
+            wheel_artifact, separator, wheel_member = resolved.partition(":")
+            if separator and wheel_artifact in record.get("wheel_extraction_roots", {}):
+                path = Path(record["wheel_extraction_roots"][wheel_artifact]) / wheel_member
+                for mapping in (objects, record.setdefault("external_mount_objects", {})):
+                    for key in list(mapping):
+                        if key.startswith(f"{wheel_artifact}:") and key != resolved:
+                            mapping.pop(key)
+                objects.pop(resolved, None)
+                record.setdefault("external_mount_objects", {})[resolved] = {
+                    "path": str(path),
+                    "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(),
+                }
+                continue
+            if resolved in objects:
+                existing = Path(objects[resolved]["path"])
+                if existing.is_file():
+                    objects[resolved]["digest"] = "sha256:" + hashlib.sha256(existing.read_bytes()).hexdigest()
+                    continue
+                del objects[resolved]
             if resolved not in objects:
                 if resolved == "libfoo.so":
                     _linked_elf_fixture(backend)
@@ -1528,7 +1572,7 @@ def _shared_stress_execution(data, run, orchestration=None):
 def _normalize_driver_output_permissions(data):
     evidence = _evidence_root(data)
     evidence.chmod(0o777)
-    for pattern in ("*.cid", "rocm-production.json"):
+    for pattern in ("rocm-production.json",):
         for path in evidence.glob(pattern):
             path.unlink()
     roots = [item["root"] for item in data["install_manifests"]]
@@ -1584,6 +1628,11 @@ def _production_manifest(data):
         for artifact in manifest["artifacts"]:
             if artifact["path"] == path:
                 artifact["digest"] = digest
+                if artifact["file_type"] == "elf":
+                    inspection = inspect_elf_bytes((Path(manifest["root"]) / path).read_bytes(), path)
+                    artifact["rpath"] = inspection["rpath"]
+                    artifact["runpath"] = inspection["runpath"]
+                    artifact["elf_needed"] = inspection["needed"]
         for collection in (package["artifacts"], package["payload_entries"]):
             for artifact in collection:
                 if artifact["path"] == path:
@@ -1618,18 +1667,45 @@ def _production_manifest(data):
             if linked is not None or audited is not None:
                 dependency = audited or linked
                 dependency_path = Path(build["dependency_objects"][dependency["resolved_path"]]["path"])
-                arguments.extend([str(repository / f"src/probe_{backend}_linked.s"), "-Wl,--no-as-needed,-soname,libprobe.so"])
+                arguments.extend(["-x", "assembler-with-cpp", str(repository / f"src/probe_{backend}_linked.s"), "-x", "none", "-Wl,--no-as-needed,-soname,libprobe.so"])
                 if audited is not None:
-                    arguments.append(f"-Wl,--audit,{dependency_path}")
+                    arguments.extend(["-Wl,-rpath,$ORIGIN", f"-Wl,--audit,{dependency_path}"])
                 else:
-                    arguments.extend([f"-Wl,-rpath,{dependency_path.parent}", f"-L{dependency_path.parent}", "-l:libfoo.so"])
+                    arguments.extend([f"-Wl,-rpath,{dependency_path.parent}:$ORIGIN", str(dependency_path)])
                 arguments.extend(["-o", str(output)])
                 finalize = "/bin/chmod 777 " + shlex.quote(str(output))
             else:
-                arguments.extend(["-Wl,-soname,libprobe.so", "-s", "-x", "assembler", str(repository / f"src/probe_{backend}.s"), "-o", str(output)])
+                arguments.extend(["-Wl,-rpath,$ORIGIN", "-Wl,-soname,libprobe.so", "-s", "-x", "assembler-with-cpp", str(repository / f"src/probe_{backend}.s"), "-o", str(output)])
                 finalize = "/usr/bin/strip --strip-all " + shlex.quote(str(output)) + " && /bin/chmod 777 " + shlex.quote(str(output))
             compiled_digest = compiler_output_digest(arguments, output, execution_environment)
             bind_compiled_artifact(manifest, build, package, "libprobe.so", compiled_digest)
+            if not any(dependency["relationship"] == "dynamic" and dependency["needed"] == "libprobe.so" for dependency in build["elf_dependencies"]):
+                build["elf_dependencies"].append({
+                    "artifact_path": "libprobe.so",
+                    "needed": "libprobe.so",
+                    "resolved_path": "libprobe.so",
+                    "relationship": "dynamic",
+                })
+            build["dependency_free_artifacts"] = [path for path in build["dependency_free_artifacts"] if path != "libprobe.so"]
+            build["dependency_free_evidence"].pop("libprobe.so", None)
+            external_object = root / f"dependency-{backend}" / "libprobe.so"
+            external_object.parent.mkdir(exist_ok=True)
+            external_object.write_bytes(output.read_bytes())
+            build["external_mount_objects"] = {"libprobe.so": {"path": str(external_object), "digest": compiled_digest}}
+            build["dependency_objects"]["libprobe.so"] = {"path": str(output), "digest": compiled_digest}
+            if not any(replacement["from"] == "libprobe.so" for replacement in build["dependency_replacements"]):
+                build["dependency_replacements"].append({
+                    "from": "libprobe.so",
+                    "to": "libprobe.so",
+                    "disposition": "external-runtime",
+                    "version": "1",
+                    "revision": "v1",
+                    "destination": "libprobe.so",
+                    "digest": compiled_digest,
+                    "external_evidence": {"digest": compiled_digest, "location": "libprobe.so", "license": "Apache-2.0"},
+                    "license": "Apache-2.0",
+                    "consumer": "probe",
+                })
             compile_methods.extend([
                 (
                     f"compile-{backend}-libprobe",
@@ -1667,7 +1743,7 @@ def _production_manifest(data):
                 {artifact_path: build["artifact_digests"][artifact_path]},
                 [],
             ))
-        source4_arguments = ["/usr/bin/cc", "-static-pie", "-nostdlib", "-Wl,--build-id=none", "-s", "-Wl,--export-dynamic", "-x", "assembler", str(repository / f"src/app_{backend}.s"), "-o", str(Path(manifest["root"]) / SOURCE4_APP_PATH)]
+        source4_arguments = ["/usr/bin/cc", "-static-pie", "-nostdlib", "-Wl,--build-id=none", "-s", "-Wl,--export-dynamic", "-x", "assembler-with-cpp", str(repository / f"src/app_{backend}.s"), "-o", str(Path(manifest["root"]) / SOURCE4_APP_PATH)]
         source4_compile_digest = compiler_output_digest(source4_arguments, Path(manifest["root"]) / SOURCE4_APP_PATH, execution_environment)
         bind_compiled_artifact(manifest, build, package, SOURCE4_APP_PATH, source4_compile_digest)
         _refresh_package_legal_metadata(data)
@@ -1710,11 +1786,16 @@ def _production_manifest(data):
         compile_methods[-1][1][2] += " && " + shlex.join(["/usr/bin/python3", "-c", metadata_script])
         compile_methods[-1][2].update({entry["path"]: entry["digest"] for entry in package["package_metadata"]})
         for method_id, argv, outputs, depends_on in compile_methods:
+            method_type = "compilation" if method_id.startswith("compile-") else "auxiliary"
+            dependency_file = str(root / f"{method_id}.d") if method_type == "compilation" else None
+            if dependency_file is not None:
+                argv = [*argv, "-nostdinc", "-MD", "-MF", dependency_file]
+            link_inputs = [str(dependency_path)] if method_id == f"compile-{backend}-libprobe" and linked is not None and audited is None else []
             argv = [argument.replace("/usr/bin/cc", execution_environment["CC"]) for argument in argv]
             if method_id in {f"compile-{backend}-libprobe", f"finalize-{backend}-libprobe"}:
                 source_path = repository / f"src/probe_{backend}{'_linked' if linked or audited else ''}.s"
                 source_inputs = {str(source_path): source_digest(source_path)}
-                if linked is not None or audited is not None:
+                if linked is not None and audited is None:
                     source_inputs[str(dependency_path)] = source_digest(dependency_path)
             elif method_id in {f"compile-{backend}-source4-app", f"finalize-{backend}-source4-app"}:
                 source_path = repository / f"src/app_{backend}.s"
@@ -1727,6 +1808,7 @@ def _production_manifest(data):
             methods.append({
                 "id": method_id,
                 "kind": "build",
+                "method_type": method_type,
                 "depends_on": depends_on,
                 "root": manifest["root"],
                 "cwd": manifest["root"] if method_id.startswith(("compile-", "build-")) else str(repository),
@@ -1735,6 +1817,7 @@ def _production_manifest(data):
                 "outputs": outputs,
                 "links": {},
                 "source_inputs": source_inputs,
+                **({"dependency_file": dependency_file, "link_inputs": link_inputs} if method_type == "compilation" else {}),
             })
         build["production_method_ids"] = [method[0] for method in compile_methods]
         spec_path = root / f"package-{backend}-spec.json"
@@ -1746,6 +1829,7 @@ def _production_manifest(data):
         methods.append({
             "id": method_id,
             "kind": "package",
+            "method_type": "package",
             "depends_on": [f"copy-{backend}-source4-config"],
             "root": environment["package_staging_root"],
             "cwd": str(repository),
@@ -1769,6 +1853,13 @@ def _production_manifest(data):
         "repository_root": str(repository),
         "evidence_root": str(root),
         "production_path": str(root / "rocm-production.json"),
+        "sealed_source_roots": [
+            str(repository),
+            str(root),
+            *acceptance["gitlink_roots"].values(),
+            *(environment["deps_root"] for environment in acceptance["backend_environments"].values()),
+            *(str(Path(evidence["path"]).parent) for record in data["build_records"] for evidence in record.get("dependency_objects", {}).values()),
+        ],
         "methods": methods,
     }
     path = root / "acceptance-production-input.json"
@@ -2090,7 +2181,7 @@ def _refresh_execution_evidence(data):
                 *{
                     evidence["path"]: {"source": evidence["path"], "target": evidence["path"], "read_only": True}
                     for record in data["build_records"]
-                    for evidence in record.get("dependency_objects", {}).values()
+                    for evidence in {**record.get("dependency_objects", {}), **record.get("external_mount_objects", {})}.values()
                 }.values(),
                 *[
                     {"source": manifest["toolchain"]["runtime_root"], "target": manifest["toolchain"]["runtime_root"], "read_only": True}
@@ -2233,7 +2324,7 @@ def _refresh_execution_evidence(data):
                         mounts=[
                             {"source": evidence["path"], "target": evidence["path"], "read_only": True}
                             for build in data["build_records"]
-                            for evidence in build.get("dependency_objects", {}).values()
+                            for evidence in {**build.get("dependency_objects", {}), **build.get("external_mount_objects", {})}.values()
                         ],
                         rocm_devices=True,
                         image_manifest_digest=container["image_digest"],
@@ -2474,15 +2565,16 @@ def _refresh_dependency_roots(data):
 
 def _refresh_runtime_inventory(data):
     root = _evidence_root(data)
+    acceptance = data["acceptance_run"]
     resolutions = {}
     for prefix in ("", "vendor/probe/"):
         resolutions[f"factory-computed:{prefix}src/computed.c:type_name"] = ["v4l2h264enc"]
-        resolutions[f"dynamic-expression:{prefix}src/dynamic_config.c:self->protoLib"] = ["libprobe.so"]
+        key = f"dynamic-expression:{prefix}src/dynamic_config.c:self->protoLib"
+        resolutions[key] = acceptance.get("runtime_inventory_resolutions", {}).get(key, ["libprobe.so"])
     document = json.dumps({"resolutions": resolutions}, sort_keys=True, separators=(",", ":")) + "\n"
     scanner = root / "commands" / "runtime-inventory"
     scanner.write_text(f"#!/bin/sh\nprintf '%s\\n' '{document}'\n")
     scanner.chmod(0o755)
-    acceptance = data["acceptance_run"]
     acceptance["runtime_inventory_command"] = str(scanner)
     acceptance["runtime_inventory_resolutions"] = resolutions
     acceptance["runtime_inventory_execution"] = execute(
@@ -2582,9 +2674,28 @@ def _refresh_runtime_checks(data):
                     destination = module_root / member["path"]
                     native_targets.append((member_path, destination))
                     plugin_index += 1
+        for build in data["build_records"]:
+            if build["backend"] != "amd":
+                continue
+            for dependency in build["elf_dependencies"]:
+                if dependency["relationship"] != "dynamic":
+                    continue
+                evidence = build["dependency_objects"].get(dependency["resolved_path"])
+                if evidence is None:
+                    continue
+                if dependency["artifact_path"] == artifact["path"] or not any(item["file_type"] == "elf" and item["path"] == dependency["artifact_path"] for item in manifest["artifacts"]):
+                    if all(member_path != dependency["artifact_path"] for member_path, _ in native_targets):
+                        native_targets.append((dependency["artifact_path"], Path(evidence["path"])))
         for member_path, library_path in native_targets:
             execution_id = f"runtime-plugin-{plugin_index}"
-            code = _runtime_plugin_probe_code(str(library_path))
+            dependencies = [
+                str(Path(build["dependency_objects"][dependency["resolved_path"]]["path"]))
+                for build in data["build_records"]
+                if build["backend"] == "amd"
+                for dependency in build["elf_dependencies"]
+                if dependency["relationship"] in {"dynamic", "audit", "filter"} and dependency["artifact_path"] == member_path and dependency["resolved_path"] in build["dependency_objects"]
+            ]
+            code = _runtime_plugin_probe_code(str(library_path), dependencies)
             execution = execute(
                 ["/usr/bin/python3", "-I", "-S", "-B", "-c", code],
                 cwd=root,
@@ -2773,6 +2884,10 @@ def _refresh_confinement(data):
     for identity in runtime_identities:
         for path_key, digest_key in (("runtime_path", "runtime_digest"), ("docker_cli_path", "docker_cli_digest"), ("buildx_path", "buildx_digest"), ("container_runtime_path", "container_runtime_digest")):
             add_immutable(identity.get(path_key), identity.get(digest_key), "system-runtime")
+    for path in sorted(HOST_RUNTIME_INPUTS):
+        candidate = Path(path)
+        if candidate.is_file():
+            add_immutable(candidate, "sha256:" + hashlib.sha256(candidate.read_bytes()).hexdigest(), "system-runtime")
     acceptance["immutable_inputs"] = sorted(immutable.values(), key=lambda item: item["path"])
     shims = []
     for manager in shim_managers:
@@ -2968,7 +3083,7 @@ def _refresh_asset_documents(data):
             capture_output=True,
         )
         signature_digest = "sha256:" + hashlib.sha256(signature_path.read_bytes()).hexdigest()
-        argv = ["gpg", "--batch", "--homedir", str(home), "--no-default-keyring", "--keyring", str(public_key), "--verify", str(signature_path), str(body_path)]
+        argv = ["gpg", "--batch", "--homedir", str(home), "--status-fd", "1", "--no-default-keyring", "--keyring", str(public_key), "--verify", str(signature_path), str(body_path)]
         execution = execute(
             argv,
             cwd=root,
@@ -2983,6 +3098,7 @@ def _refresh_asset_documents(data):
         data.setdefault("grant_signatures", {})[signature_digest] = str(signature_path)
         data.setdefault("trusted_keys", {})[fingerprint] = str(public_key)
         data["baseline_catalog"].setdefault("trusted_grant_fingerprints", {})[fingerprint] = body["issuer"]
+        terminal = json.loads(Path(execution["terminal_path"]).read_text())
         return write_document(label, {
             **body,
             "authenticated_provenance": {
@@ -2990,6 +3106,8 @@ def _refresh_asset_documents(data):
                 "body_digest": body_digest,
                 "signature_digest": signature_digest,
                 "verification_execution": execution,
+                "status_path": terminal["stdout_path"],
+                "status_digest": terminal["stdout_digest"],
             },
         })
 
@@ -3139,12 +3257,12 @@ def _prepare_host_tools(data):
     if root.is_dir():
         return root
     root.parent.chmod(0o755)
-    for directory in ("bin", "usr/bin", "lib", "lib64", "usr/lib/python3.12", "usr/lib/x86_64-linux-gnu", "usr/lib/gcc"):
+    for directory in ("bin", "usr/bin", "lib", "lib64", "usr/lib/python3.12", "usr/lib/x86_64-linux-gnu", "usr/lib/gcc", "usr/libexec/gcc"):
         (root / directory).mkdir(parents=True, exist_ok=True)
-    for directory in (root, root / "usr", *(root / name for name in ("bin", "usr/bin", "lib", "lib64", "usr/lib/python3.12", "usr/lib/x86_64-linux-gnu", "usr/lib/gcc"))):
+    for directory in (root, root / "usr", *(root / name for name in ("bin", "usr/bin", "lib", "lib64", "usr/lib/python3.12", "usr/lib/x86_64-linux-gnu", "usr/lib/gcc", "usr/libexec/gcc"))):
         directory.chmod(0o755)
     native_tool_inputs = [
-        str(path) for base in ("/usr/lib/gcc", "/usr/lib/python3.12") for path in Path(base).rglob("*")
+        str(path) for base in ("/usr/lib/gcc", "/usr/libexec/gcc", "/usr/lib/python3.12") for path in Path(base).rglob("*")
         if path.is_file() and (path.stat().st_mode & 0o111 or ".so" in path.name) and not {"32", "x32"}.intersection(path.parts)
     ]
     for binary in ("/bin/bash", "/bin/sh", "/usr/bin/python3", "/usr/bin/make", "/bin/cp", "/usr/bin/strip", "/bin/chmod", "/usr/bin/cc", "/usr/bin/as", "/usr/bin/ld", *native_tool_inputs):
@@ -3157,11 +3275,13 @@ def _prepare_host_tools(data):
         for source in dict.fromkeys(sources):
             resolved = Path(source).resolve()
             for logical in dict.fromkeys((source, str(resolved))):
+                HOST_RUNTIME_INPUTS.update((source, str(resolved), logical))
                 destination = root / Path(logical).relative_to("/")
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(resolved, destination)
     shutil.copytree("/usr/lib/python3.12", root / "usr/lib/python3.12", dirs_exist_ok=True)
     shutil.copytree("/usr/lib/gcc", root / "usr/lib/gcc", dirs_exist_ok=True, ignore=shutil.ignore_patterns("32", "x32"))
+    shutil.copytree("/usr/libexec/gcc", root / "usr/libexec/gcc", dirs_exist_ok=True, ignore=shutil.ignore_patterns("32", "x32"))
     for directory in (root, *(path for path in root.rglob("*") if path.is_dir() and not path.is_symlink())):
         directory.chmod(0o755)
     return root
@@ -4231,7 +4351,7 @@ def _elf_fixture(backend, soname="libprobe.so"):
             f'.size ds_gpu_backend_{backend}, .-ds_gpu_backend_{backend}\n'
         )
         subprocess.run(
-            ["cc", "-shared", "-nostdlib", "-Wl,--build-id=none", f"-Wl,-soname,{soname}", "-x", "assembler", str(source), "-o", str(output)],
+            ["cc", "-shared", "-nostdlib", "-Wl,--build-id=none", "-Wl,-rpath,$ORIGIN", f"-Wl,-soname,{soname}", "-x", "assembler", str(source), "-o", str(output)],
             check=True,
             capture_output=True,
         )
@@ -4261,7 +4381,7 @@ def _linked_elf_fixture(backend):
         )
         output = root / "libprobe.so"
         subprocess.run(
-            ["cc", "-shared", "-nostdlib", "-Wl,--build-id=none", str(source), "-Wl,--no-as-needed,-soname,libprobe.so", f"-Wl,-rpath,{root}", f"-L{root}", "-l:libfoo.so", "-o", str(output)],
+            ["cc", "-shared", "-nostdlib", "-Wl,--build-id=none", str(source), "-Wl,--no-as-needed,-soname,libprobe.so", f"-Wl,-rpath,{root}:$ORIGIN", f"-L{root}", "-l:libfoo.so", "-o", str(output)],
             check=True,
             capture_output=True,
         )
@@ -4289,7 +4409,7 @@ def _audit_elf_fixture(backend):
         )
         output = root / "libprobe.so"
         subprocess.run(
-            ["cc", "-shared", "-nostdlib", "-Wl,--build-id=none", str(source), "-Wl,--no-as-needed,-soname,libprobe.so", f"-Wl,--audit,{root / 'libaudit.so'}", "-o", str(output)],
+            ["cc", "-shared", "-nostdlib", "-Wl,--build-id=none", "-Wl,-rpath,$ORIGIN", str(source), "-Wl,--no-as-needed,-soname,libprobe.so", f"-Wl,--audit,{root / 'libaudit.so'}", "-o", str(output)],
             check=True,
             capture_output=True,
         )
@@ -4311,7 +4431,7 @@ def _third_party_elf_fixture():
             ".type third_party_entry,@function\n"
             "third_party_entry:\nxor %eax, %eax\nret\n"
         )
-        subprocess.run(["cc", "-shared", "-nostdlib", "-Wl,--build-id=none", "-Wl,-soname,libext.so", "-x", "assembler", str(source), "-o", str(output)], check=True, capture_output=True)
+        subprocess.run(["cc", "-shared", "-nostdlib", "-Wl,--build-id=none", "-Wl,-rpath,$ORIGIN", "-Wl,-soname,libext.so", "-x", "assembler", str(source), "-o", str(output)], check=True, capture_output=True)
         ELF_FIXTURES[key] = output.read_bytes()
     return ELF_FIXTURES[key]
 
@@ -4417,6 +4537,33 @@ def test_dlopen_only_lineage_inherits_application_rpath(tmp_path):
     assert selected == "rpath"
 
 
+def test_dynamic_inventory_requires_scanner_edges_for_every_load():
+    inventory = [
+        {"category": "dynamic", "component_id": "probe", "origin": "dynamic:src/load.c:libexample.so"},
+        {"category": "dynamic", "component_id": "probe", "origin": "dynamic-runtime:dynamic-expression:src/config.c:name:libresolved.so"},
+        {"category": "dynamic", "component_id": "probe", "origin": "release-dynamic:asset:member:libsystem.so"},
+    ]
+    record = {"backend": "amd", "component_ids": ["probe"], "elf_dependencies": []}
+    with pytest.raises(ParityError, match="missing dynamic-load scanner/build coverage"):
+        _check_dynamic_inventory_coverage(record, inventory)
+    record["elf_dependencies"] = [
+        {"artifact_path": "libprobe.so", "needed": "libexample.so", "resolved_path": "libexample.so", "relationship": "dynamic"},
+        {"artifact_path": "libprobe.so", "needed": "libresolved.so", "resolved_path": "libresolved.so", "relationship": "dynamic"},
+    ]
+    assert _check_dynamic_inventory_coverage(record, inventory) == {"libexample.so", "libresolved.so"}
+
+
+def test_runtime_unexpected_non_nvidia_mapping_is_rejected(tmp_path):
+    known = tmp_path / "libknown.so"
+    unexpected = tmp_path / "libunexpected.so"
+    known.write_bytes(b"known")
+    unexpected.write_bytes(b"unexpected")
+    reviewed = {str(known), str(known.resolve())}
+    _check_runtime_mapping_coverage(reviewed, [str(known)])
+    with pytest.raises(ParityError, match="unexpected runtime mappings.*libunexpected"):
+        _check_runtime_mapping_coverage(reviewed, [str(known), str(unexpected)])
+
+
 def test_production_compiler_requires_actual_executable_identity(tmp_path):
     compiler = tmp_path / "clang"
     compiler.write_text("#!/bin/sh\nexec /usr/bin/cc \"$@\"\n")
@@ -4430,20 +4577,103 @@ def test_production_compiler_requires_actual_executable_identity(tmp_path):
         "executable_path": str(compiler),
         "executable_digest": toolchain["compiler_digest"],
     }
-    _check_production_compiler_invocation("compile-amd-probe", invocation, toolchain)
+    method = {"id": "build-amd-renamed", "method_type": "compilation", "dependency_file": str(tmp_path / "probe.d")}
+    _check_production_compiler_invocation(method, invocation, toolchain)
     substituted = {
         "argv": ["/bin/sh", "-c", f"echo {compiler}; /usr/bin/cc -shared probe.s"],
         "executable_path": "/bin/sh",
         "executable_digest": "sha256:" + hashlib.sha256(Path("/bin/sh").read_bytes()).hexdigest(),
     }
     with pytest.raises(ParityError, match="compiler argv mismatch"):
-        _check_production_compiler_invocation("compile-amd-probe", substituted, toolchain)
+        _check_production_compiler_invocation(method, substituted, toolchain)
     substituted["argv"] = invocation["argv"]
     with pytest.raises(ParityError, match="compiler executable mismatch"):
-        _check_production_compiler_invocation("compile-amd-probe", substituted, toolchain)
+        _check_production_compiler_invocation(method, substituted, toolchain)
+    with pytest.raises(ParityError, match="nested compiler launch"):
+        _check_production_compiler_invocation({**method, "method_type": "auxiliary"}, substituted, toolchain)
 
 
-@pytest.mark.parametrize("owner", ["libprobe.so", "py-1.0-py3-none-any.whl:lib/ext.so"])
+def _compile_production_fixture(tmp_path, decoy=False):
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    _test_git(repository, "init", "-q")
+    _test_git(repository, "config", "user.name", "Parity Test")
+    _test_git(repository, "config", "user.email", "parity@example.invalid")
+    assembly = ".section .text\n.globl fixture_entry\nfixture_entry:\nxor %eax, %eax\nret\n"
+    source = repository / "actual.s"
+    decoy_source = repository / "decoy.s"
+    source.write_text(assembly)
+    decoy_source.write_text(assembly + ".globl decoy_entry\ndecoy_entry:\nret\n")
+    _test_git(repository, "add", ".")
+    _test_git(repository, "commit", "-q", "-m", "compiler inputs")
+    commit = _test_git(repository, "rev-parse", "HEAD")
+    root = tmp_path / "output"
+    evidence = tmp_path / "evidence"
+    root.mkdir()
+    evidence.mkdir()
+    dependency_file = evidence / "actual.d"
+    output = root / "libactual.so"
+    expected = tmp_path / "expected.so"
+    argv = [
+        "/usr/bin/cc", "-shared", "-nostdlib", "-Wl,-soname,libactual.so", "-x", "assembler-with-cpp",
+        str(source), "-nostdinc", "-MD", "-MF", str(dependency_file), "-o", str(output),
+    ]
+    expected_argv = list(argv)
+    expected_argv[-1] = str(expected)
+    expected_argv[expected_argv.index(str(dependency_file))] = str(tmp_path / "expected.d")
+    subprocess.run(expected_argv, check=True, capture_output=True)
+    selected_source = decoy_source if decoy else source
+    manifest = {
+        "schema": "deepstream-rocm-acceptance-production-v1",
+        "evaluation_commit": commit, "source_tree_digest": DIGEST,
+        "acceptance_run_id": "acceptance", "parent_execution_id": "driver",
+        "repository_root": str(repository), "evidence_root": str(evidence),
+        "production_path": str(evidence / "production.json"), "sealed_source_roots": [str(repository)],
+        "methods": [{
+            "id": "build-renamed-compilation", "kind": "build", "method_type": "compilation",
+            "depends_on": [], "root": str(root), "cwd": str(repository),
+            "environment": {"PATH": "/usr/bin:/bin", "CC": "/usr/bin/cc"},
+            "argv": argv, "dependency_file": str(dependency_file), "link_inputs": [],
+            "outputs": {"libactual.so": "sha256:" + hashlib.sha256(expected.read_bytes()).hexdigest()},
+            "links": {}, "source_inputs": {str(selected_source): "sha256:" + hashlib.sha256(selected_source.read_bytes()).hexdigest()},
+        }],
+    }
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+    return manifest, manifest_path
+
+
+def test_production_compiler_input_closure_rejects_decoys_and_substitution(tmp_path):
+    manifest, manifest_path = _compile_production_fixture(tmp_path)
+    result = run_production(manifest_path)
+    production = json.loads(Path(result["path"]).read_text())
+    record = production["methods"][0]
+    evidence = validate_execution_record(
+        record["execution"], acceptance_run_id="acceptance", parent_execution_id="driver", require_success=True,
+    )
+    data = {
+        "evaluation_commit": manifest["evaluation_commit"],
+        "acceptance_run": {
+            "repository_root": manifest["repository_root"], "gitlink_roots": {},
+            "backend_environments": {"amd": {"deps_root": str(tmp_path / "empty-deps")}},
+        },
+        "build_records": [], "package_records": [], "install_manifests": [],
+    }
+    _check_production_source_closure(record, manifest["methods"][0], data, evidence, {})
+    decoy_source = next(iter(Path(manifest["repository_root"]).glob("decoy.s")))
+    decoy_digest = "sha256:" + hashlib.sha256(decoy_source.read_bytes()).hexdigest()
+    record["source_inputs"] = {str(decoy_source): decoy_digest}
+    manifest["methods"][0]["source_inputs"] = {str(decoy_source): decoy_digest}
+    with pytest.raises(ParityError, match="compiler actual/declared input closure mismatch"):
+        _check_production_source_closure(record, manifest["methods"][0], data, evidence, {})
+    decoy_root = tmp_path / "decoy-case"
+    decoy_root.mkdir()
+    _, decoy_manifest = _compile_production_fixture(decoy_root, decoy=True)
+    with pytest.raises(ValueError, match="compiler input closure mismatch"):
+        run_production(decoy_manifest)
+
+
+@pytest.mark.parametrize("owner", ["libprobe.so", "py-1.0-py3-none-any.whl:lib/libprobe.so"])
 def test_physical_dependency_provider_architecture_is_checked(owner):
     consumer = inspect_elf_bytes(_elf_fixture("amd", "libconsumer.so"), owner)
     provider = inspect_elf_bytes(_elf_fixture("amd", "libprovider.so"), "libprovider.so")
@@ -5467,7 +5697,7 @@ def test_production_producer_rejects_unchanged_preexisting_symlink(tmp_path):
         "evidence_root": str(evidence),
         "production_path": str(evidence / "production-output.json"),
         "methods": [{
-            "id": "link-method", "kind": "build", "depends_on": [], "root": str(output),
+            "id": "link-method", "kind": "build", "method_type": "auxiliary", "depends_on": [], "root": str(output),
             "cwd": str(repository), "environment": {"PATH": "/usr/bin:/bin"},
             "argv": ["/bin/sh", "-c", "true"], "outputs": {}, "links": {"current": "target"},
             "source_inputs": {str(source): "sha256:" + hashlib.sha256(source.read_bytes()).hexdigest()},
@@ -5545,7 +5775,7 @@ def test_production_producer_rejects_chmod_and_empty_directory_removal(tmp_path)
             "repository_root": str(repository), "evidence_root": str(evidence),
             "production_path": str(evidence / "production-output.json"),
             "methods": [{
-                "id": f"metadata-{name}", "kind": "build", "depends_on": [], "root": str(root),
+                "id": f"metadata-{name}", "kind": "build", "method_type": "auxiliary", "depends_on": [], "root": str(root),
                 "cwd": str(repository), "environment": {"PATH": "/usr/bin:/bin"},
                 "argv": argv, "outputs": {}, "links": {}, "source_inputs": {str(source): source_digest},
             }],
@@ -6203,7 +6433,7 @@ def _wheel_fixture(backend, native=False, requires=(), name="py", version=None, 
         members.pop("actual_package/__init__.py", None)
         members[f"actual_package/__init__{native_package_suffix}"] = native_package_content
     if native:
-        members["lib/ext.so"] = native_content if native_content is not None else _elf_fixture(backend)
+        members[f"lib/{inspect_elf_bytes(native_content)['soname'] if native_content is not None else 'libprobe.so'}"] = native_content if native_content is not None else _elf_fixture(backend)
     record_path = f"{dist_info}/RECORD"
     rows = []
     for path, content in members.items():
@@ -6314,7 +6544,7 @@ def rename_backend_artifact(data, backend, old_path, new_path, native_wheel=Fals
                     wheel_tags=["cp312-cp312-linux_x86_64" if native_wheel else "py3-none-any"],
                     requires_dist=[],
                     native_members=[{
-                        "path": "lib/ext.so", "digest": native_digest,
+                        "path": "lib/libprobe.so", "digest": native_digest,
                         "backend_note": backend, "backend_symbol": f"ds_gpu_backend_{backend}",
                         "elf_needed": [], "rpath": [], "runpath": [],
                     }] if native_wheel else [],
@@ -6327,7 +6557,7 @@ def rename_backend_artifact(data, backend, old_path, new_path, native_wheel=Fals
                 record["dependency_free_artifacts"] = [path for path in record["dependency_free_artifacts"] if path != old_path]
                 record["dependency_free_evidence"].pop(old_path, None)
                 if native_wheel:
-                    owner = f"{new_path}:lib/ext.so"
+                    owner = f"{new_path}:lib/libprobe.so"
                     record["dependency_free_artifacts"].append(owner)
                     record["dependency_free_evidence"][owner] = DIGEST
             else:
@@ -6348,6 +6578,39 @@ def rename_backend_artifact(data, backend, old_path, new_path, native_wheel=Fals
         for test in run["test_results"]:
             test["artifact_paths"] = [new_path if path == old_path else path for path in test["artifact_paths"]]
     old_file = Path(manifest["root"]) / old_path
+    if new_path.endswith(".whl"):
+        artifact = next(item for item in manifest["artifacts"] if item["path"] == new_path)
+        for record in data["build_records"]:
+            if record["backend"] != backend:
+                continue
+            dynamic = [dependency for dependency in record["elf_dependencies"] if dependency["relationship"] == "dynamic" and dependency["resolved_path"] == "libprobe.so"]
+            if not dynamic:
+                continue
+            if native_wheel:
+                resolved = f"{new_path}:lib/libprobe.so"
+                digest = artifact["native_members"][0]["digest"]
+                record["dependency_objects"].pop("libprobe.so", None)
+                module_root = _evidence_root(data) / "runtime-python" / hashlib.sha256(new_path.encode()).hexdigest()[:16]
+                record.setdefault("wheel_extraction_roots", {})[new_path] = str(module_root)
+            else:
+                resolved = "libprobe.so"
+                external = _evidence_root(data) / f"external-{backend}-libprobe.so"
+                external.write_bytes(old_file.read_bytes() if old_file.is_file() else _elf_fixture(backend))
+                digest = "sha256:" + hashlib.sha256(external.read_bytes()).hexdigest()
+                record["dependency_objects"]["libprobe.so"] = {"path": str(external), "digest": digest}
+            for dependency in dynamic:
+                dependency["resolved_path"] = resolved
+                if native_wheel:
+                    dependency["artifact_path"] = resolved
+            for replacement in record["dependency_replacements"]:
+                if replacement["from"] != "libprobe.so":
+                    continue
+                replacement.update(to=resolved, destination=resolved, digest=digest)
+                replacement["external_evidence"].update(digest=digest, location=resolved)
+            if native_wheel:
+                owner = f"{new_path}:lib/libprobe.so"
+                record["dependency_free_artifacts"] = [path for path in record["dependency_free_artifacts"] if path != owner]
+                record["dependency_free_evidence"].pop(owner, None)
     if old_file.exists():
         new_file = Path(manifest["root"]) / new_path
         new_file.parent.mkdir(parents=True, exist_ok=True)
@@ -6468,6 +6731,7 @@ def test_third_party_native_wheel_does_not_require_deepstream_notes():
     artifact["native_members"][0].pop("backend_note")
     artifact["native_members"][0].pop("backend_symbol")
     native_content = _third_party_elf_fixture()
+    artifact["native_members"][0]["path"] = "lib/libext.so"
     artifact["native_members"][0]["digest"] = "sha256:" + hashlib.sha256(native_content).hexdigest()
     content = _wheel_fixture(backend, native=True, native_content=native_content)
     path = Path(manifest["root"]) / wheel_path
@@ -6487,9 +6751,109 @@ def test_third_party_native_wheel_does_not_require_deepstream_notes():
                 item["digest"] = digest
     _refresh_archive(data, backend)
     set_third_party_provenance(data, wheel_path, backend)
-    refresh_acceptance(data)
-    _materialize_container_manifests(data)
-    _refresh_repository_metadata(data)
+    for dependency in build["elf_dependencies"]:
+        if dependency["relationship"] == "dynamic" and dependency["needed"] == "libprobe.so":
+            dependency["needed"] = "libext.so"
+            dependency["resolved_path"] = f"{wheel_path}:lib/libext.so"
+            dependency["artifact_path"] = dependency["resolved_path"]
+    for replacement in build["dependency_replacements"]:
+        if replacement["from"] == "libprobe.so":
+            replacement.update(
+                to="libext.so",
+                destination=f"{wheel_path}:lib/libext.so",
+                digest=artifact["native_members"][0]["digest"],
+            )
+            replacement["from"] = "libext.so"
+            replacement["external_evidence"].update(
+                digest=artifact["native_members"][0]["digest"],
+                location=f"{wheel_path}:lib/libext.so",
+            )
+    repository = Path(data["acceptance_run"]["repository_root"])
+    dynamic_source = repository / "src/dynamic.c"
+    dynamic_source.write_text(dynamic_source.read_text().replace("libprobe.so", "libext.so"))
+    _test_git(repository, "add", "src/dynamic.c")
+    _test_git(repository, "commit", "-q", "-m", "third-party dynamic identity")
+    nested_repository = Path(data["acceptance_run"]["gitlink_roots"]["vendor/probe"])
+    nested_dynamic_source = nested_repository / "src/dynamic.c"
+    nested_dynamic_source.write_text(nested_dynamic_source.read_text().replace("libprobe.so", "libext.so"))
+    _test_git(nested_repository, "add", "src/dynamic.c")
+    _test_git(nested_repository, "commit", "-q", "-m", "nested third-party dynamic identity")
+    nested_revision = _test_git(nested_repository, "rev-parse", "HEAD")
+    _test_git(repository, "update-index", "--add", "--cacheinfo", f"160000,{nested_revision},vendor/probe")
+    _test_git(repository, "commit", "-q", "-m", "nested third-party dynamic identity")
+    for checkout in (repository, nested_repository):
+        inline_loader = checkout / "includes/inline_loader.h"
+        inline_loader.write_text(inline_loader.read_text().replace("libprobe.so", "libext.so"))
+        _test_git(checkout, "add", "includes/inline_loader.h")
+        _test_git(checkout, "commit", "-q", "-m", "third-party inline loader identity")
+    nested_revision = _test_git(nested_repository, "rev-parse", "HEAD")
+    _test_git(repository, "update-index", "--add", "--cacheinfo", f"160000,{nested_revision},vendor/probe")
+    _test_git(repository, "commit", "-q", "-m", "third-party inline loader identity")
+    for key, value in list(data["acceptance_run"]["runtime_inventory_resolutions"].items()):
+        if value == ["libprobe.so"]:
+            data["acceptance_run"]["runtime_inventory_resolutions"][key] = ["libext.so"]
+    inventory_records = _source_inventory(
+        repository,
+        _test_git(repository, "rev-parse", "HEAD"),
+        data["acceptance_run"]["gitlink_roots"],
+        data["baseline_catalog"]["owner_rules"],
+        data["acceptance_run"].get("offline_assets", {}),
+        data["acceptance_run"]["inventory_frontend"],
+        data["acceptance_run"].get("dependency_locks", {}),
+        data["acceptance_run"].get("resolved_urls", {}),
+        data["acceptance_run"]["runtime_inventory_resolutions"],
+        data["acceptance_run"].get("resolved_revisions", {}),
+        data["acceptance_run"].get("source_gitlink_mirrors", {}),
+    )
+    dynamic_records = [record for record in inventory_records if record["category"] == "dynamic"]
+    old_dynamic_ids = {record["id"] for record in data["baseline_catalog"]["records"] if record["category"] == "dynamic"}
+    data["baseline_catalog"]["records"] = inventory_records
+    for behavior in (data["components"][0]["behaviors"][0], data["baseline_catalog"]["behaviors"][0]):
+        behavior["inventory_ids"] = sorted(
+            {inventory_id for inventory_id in behavior["inventory_ids"] if inventory_id not in old_dynamic_ids}
+            | {record["id"] for record in dynamic_records if record["component_id"] == "probe" and record["behavior_id"] == "probe/artifact"}
+        )
+    data["baseline_items"] = sorted(
+        [item for item in data["baseline_items"] if item["inventory_id"] not in old_dynamic_ids]
+        + [
+            {
+                "id": f"baseline/{record['id']}",
+                "inventory_id": record["id"],
+                "origin": record["origin"],
+                "platform_scope": "linux-x86_64",
+                "evaluation_applicability": "in-scope",
+                "backend_scope": ["amd", "nvidia"],
+                "digest": record["digest"],
+                "component_id": "probe",
+                "behavior_id": "probe/artifact",
+            }
+            for record in dynamic_records
+        ],
+        key=lambda item: item["id"],
+    )
+    inventory_by_id = {record["id"]: record for record in inventory_records}
+    for item in data["baseline_items"]:
+        record = inventory_by_id.get(item["inventory_id"])
+        if record is not None:
+            for key in ("origin", "digest", "component_id", "behavior_id"):
+                item[key] = record[key]
+    nvidia_build = next(record for record in data["build_records"] if record["backend"] == "nvidia")
+    third_party_object = _evidence_root(data) / "libext.so"
+    third_party_object.write_bytes(native_content)
+    third_party_digest = "sha256:" + hashlib.sha256(native_content).hexdigest()
+    for dependency in nvidia_build["elf_dependencies"]:
+        if dependency["relationship"] == "dynamic" and dependency["needed"] == "libprobe.so":
+            dependency["needed"] = "libext.so"
+            dependency["resolved_path"] = "libext.so"
+    nvidia_build["dependency_objects"]["libext.so"] = {"path": str(third_party_object), "digest": third_party_digest}
+    nvidia_build["external_mount_objects"]["libext.so"] = {"path": str(third_party_object), "digest": third_party_digest}
+    nvidia_build["ld_library_path"] = [str(third_party_object.parent)]
+    for replacement in nvidia_build["dependency_replacements"]:
+        if replacement["from"] == "libprobe.so":
+            replacement.update(to="libext.so", destination="libext.so", digest=third_party_digest)
+            replacement["from"] = "libext.so"
+            replacement["external_evidence"].update(digest=third_party_digest, location="libext.so")
+    refresh_catalog(data)
     validate_ledger(data, full_parity=True)
 
 
@@ -6546,11 +6910,50 @@ def test_package_modes_directories_relationships_and_identity_checks():
         validate_ledger(data, full_parity=True)
 
 
+def test_dependency_free_wheel_host_tags_are_always_checked(tmp_path):
+    tag = "cp312-cp312-linux_aarch64"
+    artifact_path = f"py-1+amd-{tag}.whl"
+    content = _wheel_fixture("amd", name="py", version="1+amd", tag=tag)
+    (tmp_path / artifact_path).write_bytes(content)
+    digest = "sha256:" + hashlib.sha256(content).hexdigest()
+    manifest = {"backend": "amd", "root": str(tmp_path)}
+    artifact = {
+        "path": artifact_path, "digest": digest, "component_id": "probe", "file_type": "wheel",
+        "wheel_name": "py", "wheel_version": "1+amd", "wheel_tags": [tag],
+        "requires_dist": [], "native_members": [],
+    }
+    with pytest.raises(ParityError, match="wheel platform incompatibility"):
+        _check_binary_artifact(manifest, artifact)
+    with pytest.raises(ParityError, match="wheel platform incompatibility"):
+        _check_wheel_host_compatibility(tmp_path / artifact_path)
+    data = {"acceptance_run": {"wheelhouse": {}}}
+    with pytest.raises(ParityError, match="wheel platform incompatibility"):
+        _check_wheelhouse(data, {"amd": manifest}, {("amd", artifact_path): artifact})
+
+
 def test_backend_specific_wheel_filenames_pass_full_parity():
     data = ledger()
     make_full_acceptance(data)
-    rename_backend_artifact(data, "amd", "libprobe.so", "py-1+amd-py3-none-any.whl")
-    rename_backend_artifact(data, "nvidia", "libprobe.so", "py-1+nvidia-py3-none-any.whl")
+    for backend in ("amd", "nvidia"):
+        version = f"1+{backend}"
+        tag = "py3-none-any"
+        wheel_path = f"py-{version}-{tag}.whl"
+        manifest = next(item for item in data["install_manifests"] if item["backend"] == backend)
+        content = _wheel_fixture(backend, name="py", version=version, tag=tag)
+        (Path(manifest["root"]) / wheel_path).write_bytes(content)
+        digest = "sha256:" + hashlib.sha256(content).hexdigest()
+        data["components"][0]["installed_artifacts"][backend].append(wheel_path)
+        manifest["artifacts"].append({
+            "path": wheel_path, "digest": digest, "component_id": "probe", "file_type": "wheel",
+            "wheel_name": "py", "wheel_version": version, "wheel_tags": [tag],
+            "requires_dist": [], "native_members": [],
+        })
+        build = next(item for item in data["build_records"] if item["backend"] == backend)
+        build["artifact_digests"][wheel_path] = digest
+        package = next(item for item in data["package_records"] if item["backend"] == backend)
+        package["artifacts"].append({"path": wheel_path, "digest": digest, "component_id": "probe"})
+        package["payload_entries"].append({"path": wheel_path, "digest": digest})
+    refresh_catalog(data)
     _materialize_container_manifests(data)
     _refresh_repository_metadata(data)
     validate_ledger(data, full_parity=True)
@@ -6967,6 +7370,63 @@ def test_component_grants_require_actual_boolean_permissions(tmp_path, permissio
     digest = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
     with pytest.raises(ParityError, match="grant permission type mismatch"):
         _permission_document({"asset_documents": {digest: str(path)}}, digest, expected, "grant")
+
+
+def test_grant_rejects_multi_key_keyring_and_unauthorized_signer():
+    data = ledger()
+    data["components"][0]["assets"] = [{
+        "id": "asset", "uri": "test", "revision": "v1.0", "digest": DIGEST, "license": "MIT",
+        "license_evidence": DIGEST,
+        "amd_use": {"allowed": True, "grant_evidence": DIGEST, "reviewer": "test"},
+        "redistribution": {"allowed": True, "grant_evidence": DIGEST, "reviewer": "test"},
+    }]
+    mark_passing(data)
+    asset = data["components"][0]["assets"][0]
+    document_path = Path(data["asset_documents"][asset["amd_use"]["grant_evidence"]])
+    document = json.loads(document_path.read_text())
+    authentication = document["authenticated_provenance"]
+    body_path = Path(data["grant_bodies"][authentication["body_digest"]])
+    home = body_path.parent / "gnupg"
+    subprocess.run([
+        "gpg", "--batch", "--homedir", str(home), "--pinentry-mode", "loopback", "--passphrase", "",
+        "--quick-generate-key", "Unauthorized Signer <unauthorized@example.invalid>", "rsa2048", "sign", "never",
+    ], check=True, capture_output=True)
+    untrusted = next(
+        line.split(":")[9]
+        for line in subprocess.run(["gpg", "--homedir", str(home), "--list-keys", "--with-colons"], check=True, capture_output=True, text=True).stdout.splitlines()
+        if line.startswith("fpr:") and line.split(":")[9] != authentication["key_id"]
+    )
+    keyring = body_path.parent / "multi-keyring.gpg"
+    subprocess.run([
+        "gpg", "--homedir", str(home), "--batch", "--yes", "--export", "--output", str(keyring),
+        authentication["key_id"], untrusted,
+    ], check=True, capture_output=True)
+    data["trusted_keys"][authentication["key_id"]] = str(keyring)
+    signature = body_path.parent / "unauthorized.sig"
+    subprocess.run([
+        "gpg", "--homedir", str(home), "--batch", "--yes", "--pinentry-mode", "loopback", "--passphrase", "",
+        "--local-user", untrusted, "--detach-sign", "--output", str(signature), str(body_path),
+    ], check=True, capture_output=True)
+    signature_digest = "sha256:" + hashlib.sha256(signature.read_bytes()).hexdigest()
+    data["grant_signatures"][signature_digest] = str(signature)
+    authentication["signature_digest"] = signature_digest
+    argv = ["gpg", "--batch", "--homedir", str(home), "--status-fd", "1", "--no-default-keyring", "--keyring", str(keyring), "--verify", str(signature), str(body_path)]
+    execution = execute(
+        argv, cwd=body_path.parent, evidence_root=body_path.parent,
+        execution_id="grant-verify-unauthorized", acceptance_run_id=data["acceptance_run"]["id"],
+        parent_execution_id="driver", environment={"PATH": "/usr/bin:/bin"}, **_source_identity(data),
+    )
+    terminal = json.loads(Path(execution["terminal_path"]).read_text())
+    authentication.update(
+        verification_execution=execution,
+        status_path=terminal["stdout_path"], status_digest=terminal["stdout_digest"],
+    )
+    document_path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+    digest = "sha256:" + hashlib.sha256(document_path.read_bytes()).hexdigest()
+    data["asset_documents"][digest] = str(document_path)
+    expected = {"asset_id": asset["id"], "uri": asset["uri"], "revision": asset["revision"], "asset_digest": asset["digest"], "license": asset["license"]}
+    with pytest.raises(ParityError, match="trusted keyring coverage mismatch"):
+        _permission_document(data, digest, expected, "grant")
 
 
 def test_mutable_asset_revision_is_rejected():
@@ -7773,10 +8233,9 @@ def test_native_wheel_member_requires_dependency_audit():
     data = ledger()
     make_full_acceptance(data)
     rename_backend_artifact(data, "amd", "libprobe.so", "py-1+amd-cp312-cp312-linux_x86_64.whl", native_wheel=True)
-    owner = "py-1+amd-cp312-cp312-linux_x86_64.whl:lib/ext.so"
+    owner = "py-1+amd-cp312-cp312-linux_x86_64.whl:lib/libprobe.so"
     record = next(item for item in data["build_records"] if item["backend"] == "amd")
-    record["dependency_free_artifacts"].remove(owner)
-    record["dependency_free_evidence"].pop(owner)
+    record["elf_dependencies"] = [dependency for dependency in record["elf_dependencies"] if dependency["artifact_path"] != owner]
     with pytest.raises(ParityError, match="missing native wheel dependency audit"):
         validate_ledger(data, full_parity=True)
 
@@ -7850,6 +8309,26 @@ def test_bare_gitlink_object_mirror_is_supported():
     bare = Path(temporary.name) / "mirror.git"
     subprocess.run(["git", "clone", "--bare", "-q", data["acceptance_run"]["gitlink_roots"]["vendor/probe"], str(bare)], check=True)
     data["acceptance_run"]["gitlink_roots"]["vendor/probe"] = str(bare)
+    license_bytes = subprocess.run(["git", "-C", str(bare), "show", "HEAD:LICENSE"], check=True, capture_output=True).stdout
+    license_path = _evidence_root(data) / "bare-gitlink-LICENSE"
+    license_path.write_bytes(license_bytes)
+    mirror = data["acceptance_run"]["source_gitlink_mirrors"]["vendor/probe"]
+    mirror["license_path"] = str(license_path)
+    mirror["license_evidence"] = "sha256:" + hashlib.sha256(license_bytes).hexdigest()
+    refresh_acceptance(data)
+    _materialize_container_manifests(data)
+    refresh_acceptance(data)
+    for container in data["container_records"]:
+        image_id = container["image_id"]
+        for reference in data["baseline_runs"]:
+            reference["backend_input_digests"][f"container-image:{image_id}"] = container["image_digest"]
+            reference["backend_input_digests"][f"container-context:{image_id}"] = container["context_digest"]
+            reference["backend_input_digests"][f"container-base:{image_id}"] = container["base_image_digest"]
+            refresh_baseline(reference)
+        for run in data["components"][0]["validation_runs"]:
+            run["backend_input_digests"][f"container-image:{image_id}"] = container["image_digest"]
+            run["backend_input_digests"][f"container-context:{image_id}"] = container["context_digest"]
+            run["backend_input_digests"][f"container-base:{image_id}"] = container["base_image_digest"]
     _refresh_baseline_registry(data)
     _refresh_detached_ledger(data)
     validate_ledger(data, full_parity=True)
@@ -7949,7 +8428,7 @@ def test_physical_linked_elf_closure_passes():
     backend = "amd"
     _replace_artifact_bytes(data, backend, "libprobe.so", _linked_elf_fixture(backend))
     build = next(record for record in data["build_records"] if record["backend"] == backend)
-    build["dependency_free_artifacts"].remove("libprobe.so")
+    build["dependency_free_artifacts"] = [path for path in build["dependency_free_artifacts"] if path != "libprobe.so"]
     build["dependency_free_evidence"].pop("libprobe.so", None)
     dependency_digest = "sha256:" + hashlib.sha256(_elf_fixture(backend, "libfoo.so")).hexdigest()
     build["elf_dependencies"] = [
@@ -7983,7 +8462,7 @@ def test_physical_debian_and_build_tool_replacements_pass():
     backend = "amd"
     _replace_artifact_bytes(data, backend, "libprobe.so", _linked_elf_fixture(backend))
     build = next(record for record in data["build_records"] if record["backend"] == backend)
-    build["dependency_free_artifacts"].remove("libprobe.so")
+    build["dependency_free_artifacts"] = [path for path in build["dependency_free_artifacts"] if path != "libprobe.so"]
     build["dependency_free_evidence"].pop("libprobe.so", None)
     build["elf_dependencies"] = [
         {"artifact_path": "libprobe.so", "needed": "libfoo.so", "resolved_path": "libfoo.so", "relationship": "direct"},
@@ -8051,7 +8530,7 @@ def test_audit_dependency_closure_passes():
     backend = "amd"
     _replace_artifact_bytes(data, backend, "libprobe.so", _audit_elf_fixture(backend))
     build = next(record for record in data["build_records"] if record["backend"] == backend)
-    build["dependency_free_artifacts"].remove("libprobe.so")
+    build["dependency_free_artifacts"] = [path for path in build["dependency_free_artifacts"] if path != "libprobe.so"]
     build["dependency_free_evidence"].pop("libprobe.so", None)
     audit_path = ELF_FIXTURE_ROOTS[(backend, "audit")] / "libaudit.so"
     dependency_digest = "sha256:" + hashlib.sha256(audit_path.read_bytes()).hexdigest()
@@ -8085,7 +8564,7 @@ def test_loader_rejects_canonical_nvidia_alias_target():
     backend = "amd"
     _replace_artifact_bytes(data, backend, "libprobe.so", _linked_elf_fixture(backend))
     build = next(record for record in data["build_records"] if record["backend"] == backend)
-    build["dependency_free_artifacts"].remove("libprobe.so")
+    build["dependency_free_artifacts"] = [path for path in build["dependency_free_artifacts"] if path != "libprobe.so"]
     build["dependency_free_evidence"].pop("libprobe.so", None)
     dependency_digest = "sha256:" + hashlib.sha256(_elf_fixture(backend, "libfoo.so")).hexdigest()
     build["elf_dependencies"] = [
@@ -8471,16 +8950,17 @@ def test_oci_native_closure_resolves_soname_symlink():
 
 def test_oci_native_closure_resolves_digest_bound_external_mount(tmp_path):
     consumer = inspect_elf_bytes(_elf_fixture("amd", "libconsumer.so"), "libconsumer.so")
-    consumer["needed"] = ["libfoo.so"]
-    consumer["soname"] = None
-    consumer["rpath"] = ["/external"]
+    consumer.update(needed=["libfoo.so"], soname=None, rpath=["/external"], runpath=[])
     provider_bytes = _elf_fixture("amd", "libfoo.so")
     provider_path = tmp_path / "libfoo.so"
     provider_path.write_bytes(provider_bytes)
     image = {
-        "file_digests": {"libprobe.so": DIGEST},
+        "file_digests": {"libprobe.so": DIGEST, "external/libfoo.so": DIGEST},
         "rootfs_entries": [],
-        "native_elf_members": [{"path": "libprobe.so", "inspection": consumer}],
+        "native_elf_members": [
+            {"path": "libprobe.so", "inspection": consumer},
+            {"path": "external/libfoo.so", "inspection": inspect_elf_bytes(provider_bytes, "external/libfoo.so")},
+        ],
     }
     mount = {
         "source": str(provider_path),
@@ -8493,6 +8973,60 @@ def test_oci_native_closure_resolves_digest_bound_external_mount(tmp_path):
     mount["source_digest"] = DIGEST
     with pytest.raises(ParityError, match="native mount identity mismatch"):
         _check_oci_native_closure(image, [mount])
+    mount["source_digest"] = "sha256:" + hashlib.sha256(provider_bytes).hexdigest()
+    mount["read_only"] = False
+    with pytest.raises(ParityError, match="native mount is not read-only"):
+        _check_oci_native_closure(image, [mount])
+    mount["read_only"] = True
+    provider_path.write_bytes(b"not an ELF\n")
+    mount["source_digest"] = "sha256:" + hashlib.sha256(provider_path.read_bytes()).hexdigest()
+    with pytest.raises(ParityError, match="declared physical objects"):
+        _check_oci_native_closure(image, [mount])
+
+
+def test_oci_native_closure_directory_mounts_shadow_and_close_cycles(tmp_path):
+    consumer = inspect_elf_bytes(_elf_fixture("amd", "liba.so"), "usr/lib/liba.so")
+    consumer.update(needed=["libb.so"], rpath=["/external"], runpath=[])
+    shadowed = inspect_elf_bytes(_elf_fixture("amd", "libwrong.so"), "external/libb.so")
+    shadowed.update(needed=[], rpath=[], runpath=[])
+    provider = tmp_path / "provider"
+    provider.mkdir()
+    build = tmp_path / "build"
+    build.mkdir()
+    (build / "liba.so").write_bytes(_elf_fixture("amd", "liba.so"))
+    (build / "b.s").write_text(".section .text\n.globl cycle_b\ncycle_b:\nxor %eax, %eax\nret\n")
+    subprocess.run([
+        "/usr/bin/cc", "-shared", "-nostdlib", str(build / "b.s"),
+        "-Wl,--no-as-needed,-soname,libb.so", "-L" + str(build), "-l:liba.so",
+        "-o", str(provider / "libb.so"),
+    ], check=True, capture_output=True)
+    provider_bytes = (provider / "libb.so").read_bytes()
+    image = {
+        "file_digests": {"usr/lib/liba.so": DIGEST, "external/libb.so": DIGEST},
+        "rootfs_entries": [],
+        "native_elf_members": [
+            {"path": "usr/lib/liba.so", "inspection": consumer},
+            {"path": "external/libb.so", "inspection": shadowed},
+        ],
+    }
+
+    def mount(read_only=True):
+        return {
+            "source": str(provider), "target": "/external", "source_type": "directory",
+            "source_digest": _tree_identity(provider)[0], "read_only": read_only,
+        }
+
+    _check_oci_native_closure(image, [mount()])
+    with pytest.raises(ParityError, match="native mount is not read-only"):
+        _check_oci_native_closure(image, [mount(read_only=False)])
+    stale_mount = mount()
+    (provider / "libb.so").write_bytes(provider_bytes + b"mutation")
+    with pytest.raises(ParityError, match="native mount identity mismatch"):
+        _check_oci_native_closure(image, [stale_mount])
+    (provider / "libb.so").write_bytes(provider_bytes)
+    consumer["needed"].append("libmissing.so")
+    with pytest.raises(ParityError, match="libmissing.so"):
+        _check_oci_native_closure(image, [mount()])
 
 
 def test_oci_native_closure_rejects_non_elf_and_wrong_architecture_providers():
@@ -8683,6 +9217,14 @@ def test_oci_launch_envelope_tamper_is_rejected(driver):
         document["inspection"]["Config"].setdefault("Env", []).append("FORGED=1")
 
     _rewrite_oci_daemon_inspection(runtime, tamper)
+    if driver:
+        confinement = data["acceptance_run"]["driver_confinement"]
+        aggregate_path = Path(confinement["record_path"])
+        aggregate = json.loads(aggregate_path.read_text())
+        aggregate["driver"] = copy.deepcopy(runtime)
+        aggregate["record_digest"] = _digest({key: value for key, value in aggregate.items() if key != "record_digest"})
+        confinement["record_digest"] = aggregate["record_digest"]
+        aggregate_path.write_bytes(json.dumps(aggregate, sort_keys=True, separators=(",", ":")).encode())
     with pytest.raises(ParityError, match="OCI launch/outer/daemon environment mismatch"):
         validate_ledger(data, full_parity=True)
 
@@ -9669,6 +10211,145 @@ def test_execution_census_deduplicates_shared_records_only(tmp_path):
     assert len(census) == 2
     with pytest.raises(ParityError, match="duplicate execution IDs"):
         _unique([record["execution"]["execution_id"] for record in census], "execution IDs")
+
+
+def test_oci_execution_aliases_and_launch_census_conflicts_are_rejected():
+    execution = {"execution_id": "run-oci", "invocation_digest": DIGEST}
+    data = {
+        "acceptance_run": {
+            "driver_execution": execution,
+            "driver_confinement": {"driver": {"execution": copy.deepcopy(execution)}},
+        },
+        "components": [{
+            "node_type": "leaf", "children": [],
+            "validation_runs": [{"run_id": "oci-run", "execution": execution, "oci_runtime": {"execution": copy.deepcopy(execution)}}],
+        }],
+    }
+    _check_oci_execution_aliases(data)
+    census = _execution_census([
+        {"execution": data["components"][0]["validation_runs"][0]["execution"]},
+        {"execution": data["components"][0]["validation_runs"][0]["oci_runtime"]["execution"]},
+    ])
+    assert len(census) == 1
+    data["components"][0]["validation_runs"][0]["oci_runtime"]["execution"] = {**execution, "invocation_digest": "sha256:" + "1" * 64}
+    with pytest.raises(ParityError, match="validation run/OCI execution identity mismatch"):
+        _check_oci_execution_aliases(data)
+    conflicting = _execution_census([
+        {"execution": execution},
+        {"execution": data["components"][0]["validation_runs"][0]["oci_runtime"]["execution"]},
+    ])
+    with pytest.raises(ParityError, match="duplicate execution IDs"):
+        _unique([record["execution"]["execution_id"] for record in conflicting], "execution IDs")
+    data["acceptance_run"]["driver_confinement"]["driver"]["execution"] = {**execution, "execution_id": "other-driver"}
+    with pytest.raises(ParityError, match="acceptance driver/OCI execution identity mismatch"):
+        _check_oci_execution_aliases(data)
+
+
+def test_host_driver_confinement_aggregate_is_loaded_and_compared(tmp_path):
+    path = tmp_path / "confinement.json"
+    confinement = {"record_path": str(path), "record_type": "host_driver_confinement", "driver": {"execution_id": "driver"}}
+    confinement["record_digest"] = _digest(confinement)
+    path.write_bytes(json.dumps(confinement, sort_keys=True, separators=(",", ":")).encode())
+    _check_host_driver_confinement_record(confinement)
+    document = json.loads(path.read_text())
+    document["driver"]["execution_id"] = "substituted-driver"
+    document["record_digest"] = _digest({key: value for key, value in document.items() if key != "record_digest"})
+    path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+    with pytest.raises(ParityError, match="aggregate content mismatch"):
+        _check_host_driver_confinement_record(confinement)
+
+
+def _network_denial_fixture(tmp_path, event_changes=None, stream="stdout"):
+    event = {
+        "rocm_confinement_event": 1, "kind": "network", "operation": "connect",
+        "result": "denied", "observed_exit": 2,
+        **(event_changes or {}),
+    }
+    source = (
+        "import json,sys\n"
+        f"event={event!r}\n"
+        f"sys.{stream}.write(json.dumps(event,sort_keys=True,separators=(',',':'))+'\\n')\n"
+        "raise SystemExit(2)\n"
+    )
+    execution = execute(
+        ["/usr/bin/python3", "-c", source], cwd=tmp_path, evidence_root=tmp_path,
+        execution_id="network-denial-test", acceptance_run_id="acceptance",
+        parent_execution_id="driver", environment={"PATH": "/usr/bin:/bin"},
+    )
+    evidence = validate_execution_record(execution, acceptance_run_id="acceptance", parent_execution_id="driver", require_success=False)
+    kind = (event_changes or {}).get("kind", "network")
+    events = _probe_execution_events(evidence, kind)
+    attempts = [{
+        "operation": bound["event"]["operation"], "denied": bound["event"]["result"] == "denied",
+        "source_path": bound["source_path"], "source_digest": bound["source_digest"],
+    } for bound in events]
+    document = {
+        "acceptance_run_id": "acceptance", "probe_id": "network_probe", "observation_mode": "events",
+        "executions": [{"execution": execution, "command": json.loads(Path(execution["terminal_path"]).read_text())["command"]}],
+        "observations": {"attempts": attempts, "network_disabled": True},
+    }
+    path = tmp_path / "network-probe.json"
+    path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+    acceptance = {
+        "id": "acceptance", "driver_execution": {"execution_id": "driver"},
+        "network_probe_path": str(path),
+        "network_probe_digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(),
+    }
+    return acceptance, evidence
+
+
+def test_denial_events_are_derived_from_validated_streams(tmp_path):
+    acceptance, evidence = _network_denial_fixture(tmp_path)
+    _check_probe(acceptance, "network_probe", False)
+    document_path = Path(acceptance["network_probe_path"])
+    original = json.loads(document_path.read_text())
+
+    def expect_failure(update, message):
+        document = copy.deepcopy(original)
+        update(document)
+        document_path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+        acceptance["network_probe_digest"] = "sha256:" + hashlib.sha256(document_path.read_bytes()).hexdigest()
+        with pytest.raises(ParityError, match=message):
+            _check_probe(acceptance, "network_probe", False)
+
+    expect_failure(lambda document: document["observations"]["attempts"][0].update(source_path=str(tmp_path / "unrelated.json")), "event coverage/content mismatch")
+    other_stream = "stderr"
+    expect_failure(lambda document: document["observations"]["attempts"][0].update(source_path=evidence["terminal"][f"{other_stream}_path"]), "event coverage/content mismatch")
+
+
+def test_denial_events_reject_allowed_wrong_manager_and_mismatched_exit(tmp_path):
+    with pytest.raises(ParityError, match="denial operation missing"):
+        _network_denial_fixture(tmp_path, {"result": "allowed"})
+    with pytest.raises(ParityError, match="event exit mismatch"):
+        _network_denial_fixture(tmp_path, {"observed_exit": 0})
+    _, evidence = _network_denial_fixture(tmp_path, {"kind": "package_manager", "manager": "apt"})
+    with pytest.raises(ParityError, match="manager mismatch"):
+        _probe_execution_events(evidence, "package_manager", "pip")
+
+
+def test_package_probe_duplicate_executions_cannot_hide_manager_results(tmp_path):
+    acceptance, evidence = _network_denial_fixture(tmp_path, {"kind": "package_manager", "manager": "apt"})
+    path = Path(acceptance.pop("network_probe_path"))
+    acceptance["package_manager_probe_path"] = str(path)
+    acceptance["package_manager_probe_digest"] = acceptance.pop("network_probe_digest")
+    document = json.loads(path.read_text())
+    item = document["executions"][0]
+    result = {
+        "manager": "apt",
+        "events": _probe_execution_events(evidence, "package_manager", "apt"),
+        "denied": True,
+        "run": {"execution": item["execution"]},
+    }
+    document["probe_id"] = "package_manager_probe"
+    document["executions"] = [item, copy.deepcopy(item)]
+    document["observations"] = {
+        "runs": [result, {**copy.deepcopy(result), "manager": "pip"}],
+        "all_denied": True,
+    }
+    path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+    acceptance["package_manager_probe_digest"] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    with pytest.raises(ParityError, match="manager mismatch"):
+        _check_probe(acceptance, "package_manager_probe", False)
 
 
 def test_native_only_namespace_and_exact_wheel_installation(tmp_path):

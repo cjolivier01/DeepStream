@@ -480,6 +480,49 @@ def _container_path(value: str, label: str) -> str:
     return value
 
 
+def _seal_directory_mounts(mounts: Iterable[Mapping[str, Any]], evidence_root: Path) -> list[Mapping[str, Any]]:
+    result = []
+    snapshot_root = evidence_root / ".sealed-mounts"
+    for mount in mounts or []:
+        source = Path(str(mount["source"])).resolve(strict=True)
+        if not source.is_dir() or mount.get("read_only", True) is False:
+            result.append(mount)
+            continue
+        if snapshot_root.is_relative_to(source):
+            raise ValueError(f"sealed mount destination is inside the source directory: {source}")
+        original_digest = _tree_identity(source)[0]
+        snapshot = snapshot_root / original_digest.removeprefix("sha256:")
+        identity_path = snapshot_root / f"{original_digest.removeprefix('sha256:')}.json"
+        if snapshot.exists() or identity_path.exists():
+            identity = json.loads(identity_path.read_text())
+            sealed_digest = _tree_identity(snapshot)[0]
+            if identity != {
+                "original_source": str(source),
+                "original_source_digest": original_digest,
+                "sealed_source_digest": sealed_digest,
+            }:
+                raise ValueError(f"sealed mount snapshot identity mismatch for {source}")
+        else:
+            snapshot_root.mkdir(parents=True, exist_ok=True)
+            staging = snapshot_root / f".{uuid.uuid4().hex}.tmp"
+            shutil.copytree(source, staging, symlinks=True)
+            sealed_digest = _tree_identity(staging)[0]
+            staging.rename(snapshot)
+            identity_path.write_text(json.dumps({
+                "original_source": str(source),
+                "original_source_digest": original_digest,
+                "sealed_source_digest": sealed_digest,
+            }, sort_keys=True, separators=(",", ":")))
+        result.append({
+            **mount,
+            "source": str(snapshot),
+            "original_source": str(source),
+            "original_source_digest": original_digest,
+            "sealed": True,
+        })
+    return result
+
+
 def _normalize_mounts(
     mounts: Iterable[Mapping[str, Any]] | None,
     *,
@@ -488,7 +531,7 @@ def _normalize_mounts(
     result = []
     targets = set()
     for mount in mounts or []:
-        unknown = set(mount) - {"source", "target", "read_only"}
+        unknown = set(mount) - {"source", "target", "read_only", "original_source", "original_source_digest", "sealed"}
         if unknown:
             raise ValueError(f"unknown bind mount fields: {sorted(unknown)}")
         source = Path(str(mount["source"])).resolve(strict=True)
@@ -512,6 +555,7 @@ def _normalize_mounts(
         else:
             raise ValueError(f"bind mount source must be a regular file or directory: {source}")
         result.append({
+            **{key: mount[key] for key in ("original_source", "original_source_digest", "sealed") if key in mount},
             "source": str(source),
             "target": target,
             "read_only": read_only,
@@ -1218,7 +1262,7 @@ def _run_container(
     evidence_root.mkdir(parents=True, exist_ok=True)
     cwd = Path(cwd).resolve(strict=True) if cwd is not None else evidence_root
     environment_map = _docker_environment(environment)
-    normalized_mounts = _normalize_mounts(mounts)
+    normalized_mounts = _normalize_mounts(_seal_directory_mounts(mounts, evidence_root))
     devices = _rocm_devices(rocm_devices)
     command_arguments = None if command is None else [str(argument) for argument in command]
     if command_arguments is not None and any("\0" in argument for argument in command_arguments):
