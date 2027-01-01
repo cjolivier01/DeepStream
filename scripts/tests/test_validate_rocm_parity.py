@@ -5341,6 +5341,57 @@ def test_fchdir_and_fchmod_are_tracked(tmp_path):
     assert (outside / "escaped").is_file()
 
 
+def test_fchdir_preserves_clone_fs_cwd(tmp_path):
+    method = tmp_path / "method"
+    outside = tmp_path / "outside"
+    method.mkdir()
+    outside.mkdir()
+    script = (
+        "import ctypes,os,threading; from pathlib import Path; "
+        f"descriptor = os.open({str(outside)!r}, os.O_RDONLY); "
+        "libc = ctypes.CDLL(None, use_errno=True); "
+        "worker = threading.Thread(target=lambda: libc.fchdir(descriptor)); "
+        "worker.start(); worker.join(); Path('escaped').write_text('payload')"
+    )
+    execution = execute(
+        ["/usr/bin/python3", "-c", script], cwd=method, evidence_root=tmp_path,
+        execution_id="clone-fs-fchdir", acceptance_run_id="acceptance",
+        parent_execution_id="driver", environment={"PATH": "/usr/bin:/bin"}, activity_trace=True,
+    )
+    assert execution["exit_code"] == 0 and (outside / "escaped").is_file()
+    result = _read_execution_activity(execution, method)
+    assert result["outputs"] == [str(outside / "escaped")]
+
+
+def test_close_range_forgets_removed_descriptors(tmp_path):
+    method = tmp_path / "method"
+    outside = tmp_path / "outside"
+    method.mkdir()
+    outside.mkdir()
+    trace = tmp_path / "close-range.strace"
+    trace.write_text(
+        f'100 openat(AT_FDCWD, "{method}", O_RDONLY|O_DIRECTORY) = 3\n'
+        f'100 openat(AT_FDCWD, "{outside}", O_RDONLY|O_DIRECTORY) = 4\n'
+        '100 close_range(3, 4, 0) = 0\n'
+        '100 fchdir(3) = 0\n'
+    )
+    with pytest.raises(ValueError, match="unresolved fchdir descriptor"):
+        read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
+
+
+def test_descriptor_xattr_mutations_are_recorded(tmp_path):
+    execution = execute(
+        ["/usr/bin/python3", "-c", "import ctypes; libc=ctypes.CDLL(None,use_errno=True); assert libc.fsetxattr(1,b'user.rocm_review',b'payload',7,0)==0"],
+        cwd=tmp_path, evidence_root=tmp_path, execution_id="descriptor-xattr",
+        acceptance_run_id="acceptance", parent_execution_id="driver",
+        environment={"PATH": "/usr/bin:/bin"}, activity_trace=True,
+    )
+    assert execution["exit_code"] == 0
+    stdout_path = json.loads(Path(execution["terminal_path"]).read_text())["stdout_path"]
+    result = _read_execution_activity(execution, tmp_path)
+    assert stdout_path in result["mutations"]
+
+
 def test_renameat_quoted_comma_preserves_dirfd(tmp_path):
     method = tmp_path / "method"
     outside = tmp_path / "outside"
@@ -10974,7 +11025,14 @@ def test_docker_syntax_preserves_token_and_stage_identity():
     assert docker_external_image_references(declaration_time) == ["debian:12"]
     assert docker_external_image_references("FROM scratch\nARG UNUSED=$MISSING\n") == []
     assert docker_stages("ARG A=$UNSET\nFROM ${A:-scratch}\n", require_resolved=True)[0]["image"] == "scratch"
+    nested_default = "ARG C=debian:12\nARG B=\nARG A=${B:-$C}\nARG C=scratch\nFROM $A\n"
+    assert docker_stages(nested_default, require_resolved=True)[0]["image"] == "debian:12"
+    assert docker_external_image_references(nested_default) == ["debian:12"]
     assert docker_stages("ARG A\nFROM ${A:+scratch}\n", {"A": "$UNSET"}, require_resolved=True)[0]["image"] == "scratch"
+    assert docker_stages("ARG A=default\nFROM ${A:+scratch}\n", {"A": "$UNSET"}, require_resolved=True)[0]["image"] == "scratch"
+    cli_nested = "ARG A=default\nARG B=${A:+debian:12}\nFROM ${B:-scratch}\n"
+    assert docker_stages(cli_nested, {"A": "$UNSET"}, require_resolved=True)[0]["image"] == "debian:12"
+    assert docker_external_image_references(cli_nested, {"A": "$UNSET"}) == ["debian:12"]
     stage_scope = "ARG BASE=scratch\nFROM scratch\nARG FINAL=${BASE:-fallback}\nENV RESULT=$FINAL\n"
     assert docker_stages(stage_scope)[0]["final_arguments"]["FINAL"] == "fallback"
     assert docker_stages(stage_scope, {"BASE": "scratch"})[0]["final_arguments"]["FINAL"] == "fallback"
@@ -13463,6 +13521,17 @@ def test_http_submodule_aliases_and_mixed_request_signatures():
         "https://example.invalid/unbound.bin",
     }
     assert len(downloads) == 2
+
+
+def test_http_instance_data_attributes_are_not_downloads():
+    source = (
+        "import requests\n"
+        "s = requests.Session()\n"
+        "adapters = s.adapters\n"
+        "adapter = adapters.get('https://example.invalid/api/')\n"
+    )
+    _, downloads = _python_dynamic_inventory("instance_data.py", source)
+    assert downloads == []
 
 
 def test_http_aliases_reanalyze_module_and_converge_competing_writers():

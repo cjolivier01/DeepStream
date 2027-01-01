@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 EXECUTION_SCHEMA_VERSION = 2
-ACTIVITY_TRACE_SYSCALLS = "%file,process,fchdir,fchmod,fchown,ftruncate,close,dup,dup2,dup3,fcntl"
+ACTIVITY_TRACE_SYSCALLS = "%file,process,fchdir,fchmod,fchown,ftruncate,close,close_range,dup,dup2,dup3,fcntl,fsetxattr,fremovexattr"
 
 
 def canonical_digest(value: Any) -> str:
@@ -796,10 +796,10 @@ def read_activity_trace(
     process_syscalls = {"fork", "vfork", "clone", "clone3"}
     pending_syscalls = {
         "execve", "execveat", "open", "openat", "openat2", "creat", "chdir", "fchdir",
-        "close", "dup", "dup2", "dup3", "fcntl", "rename", "renameat", "renameat2",
+        "close", "close_range", "dup", "dup2", "dup3", "fcntl", "rename", "renameat", "renameat2",
         "link", "linkat", "symlink", "symlinkat", "unlink", "unlinkat", "rmdir",
         "mkdir", "mkdirat", "mknod", "mknodat", "fchmod", "fchown", "ftruncate",
-        "futimens", "futimes", "chmod", "chown", "lchown", "truncate", "fchmodat", "fchownat",
+        "futimens", "futimes", "fsetxattr", "fremovexattr", "chmod", "chown", "lchown", "truncate", "fchmodat", "fchownat",
         "utimensat", "utimes", "utime", "setxattr", "lsetxattr", "removexattr", "lremovexattr",
         "stat", "lstat", "newfstatat", "fstatat64", "statx", "fchmodat2", *process_syscalls,
     }
@@ -873,9 +873,13 @@ def read_activity_trace(
                 if not fields or not fields[0].isdigit():
                     raise ValueError(f"unresolved fchdir descriptor for PID {pid}: {arguments}")
                 entry = descriptor_tables[pid].get(int(fields[0]))
-                if entry is None or entry["path"] is None or not entry.get("directory", False):
+                if entry is None or entry["path"] is None:
                     raise ValueError(f"unresolved fchdir descriptor for PID {pid}: {arguments}")
-                working_directories[pid] = {"cwd": Path(entry["path"])}
+                entry["directory"] = True
+                if pid in working_directories:
+                    working_directories[pid]["cwd"] = Path(entry["path"])
+                else:
+                    working_directories[pid] = {"cwd": Path(entry["path"])}
                 continue
             if strings:
                 target = _trace_string(strings[0])
@@ -914,7 +918,7 @@ def read_activity_trace(
             path_state[link_path] = _trace_string(strings[0])
             path_identities[link_path] = object()
             continue
-        if syscall in {"fchmod", "fchown", "ftruncate", "futimens", "futimes"}:
+        if syscall in {"fchmod", "fchown", "ftruncate", "futimens", "futimes", "fsetxattr", "fremovexattr"}:
             mutate_descriptor(pid, _trace_arguments(arguments)[0].strip())
             continue
         if syscall == "utimensat":
@@ -979,6 +983,21 @@ def read_activity_trace(
                 }
             elif command == "F_SETFD":
                 descriptor_tables[pid][number] = {**entry, "cloexec": "FD_CLOEXEC" in arguments}
+            continue
+        if syscall == "close_range":
+            fields = _trace_arguments(arguments)
+            if len(fields) < 2 or not fields[0].isdigit() or not fields[1].isdigit():
+                raise ValueError(f"unresolved close_range for PID {pid}: {arguments}")
+            first, last = int(fields[0]), int(fields[1])
+            if "CLOSE_RANGE_UNSHARE" in arguments:
+                descriptor_tables[pid] = dict(descriptor_tables[pid])
+            table = descriptor_tables[pid]
+            for descriptor in list(table):
+                if first <= descriptor <= last:
+                    if "CLOSE_RANGE_CLOEXEC" in arguments:
+                        table[descriptor] = {**table[descriptor], "cloexec": True}
+                    else:
+                        table.pop(descriptor, None)
             continue
         if syscall == "close":
             descriptor_match = re.match(r"\s*(\d+)", arguments)

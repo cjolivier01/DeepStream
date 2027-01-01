@@ -549,7 +549,7 @@ def _docker_argument(declaration: str, current: dict[str, str | None], inherited
         value = current[name]
     else:
         value = inherited.get(name)
-    if value is not None and separator:
+    if value is not None and separator and name not in build_args:
         value = _docker_expand(value, current, False, "ARG", unset_value="")
     return name, value
 
@@ -622,7 +622,7 @@ def _docker_expand(value: str, arguments: Mapping[str, str | None], require_reso
             expanded.append(value[index])
             index += 1
     expanded = "".join(expanded)
-    if require_resolved and re.search(r"\$\{?[A-Za-z_]", expanded):
+    if re.search(r"\$\{?[A-Za-z_]", expanded) and (require_resolved or unset_value is not None):
         if depth >= 32:
             raise ValueError(f"cyclic {label} expansion for {value}")
         return _docker_expand(expanded, arguments, require_resolved, label, depth + 1, unset_value)

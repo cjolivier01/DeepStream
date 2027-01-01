@@ -2418,13 +2418,15 @@ renames preserve both names. Process creation carries cwd
 ancestry across `fork`/`vfork`/`clone`/`clone3`; `CLONE_FS` shares subsequent
 cwd changes, other children receive a copy, and unknown relative ancestry fails
 closed. Descriptor-only syscalls are traced explicitly, and inherited standard
-I/O descriptors have recorded evidence paths. `fchdir` changes the tracked cwd,
-while descriptor mutations resolve through the same table. Descriptor tables are
-copied across process creation and shared for `CLONE_FILES`; successful exec
-unshares that table before close-on-exec handling. `dup`/`dup2`/`dup3`,
-descriptor duplication `fcntl`, `close`, and `O_CLOEXEC`/`FD_CLOEXEC`
-close-on-exec transitions update that state. Syscall argument splitting respects
-quoted commas and nested structures. Content
+I/O descriptors have recorded evidence paths. `fchdir` updates the shared
+`CLONE_FS` cwd and establishes directory state. `close_range` applies range
+closing, unshare, and close-on-exec behavior, while descriptor xattr and other
+mutations resolve through the same table. Descriptor tables are copied across
+process creation and shared for `CLONE_FILES`; successful exec unshares that
+table before close-on-exec handling. `dup`/`dup2`/`dup3`, descriptor duplication
+`fcntl`, `close`, and `O_CLOEXEC`/`FD_CLOEXEC` close-on-exec transitions update
+that state. Syscall argument splitting respects quoted commas and nested
+structures. Content
 reads are distinct from metadata-only `stat` dependencies:
 builders require content consumption, while chmod/link operations may declare
 metadata-only dependencies. Non-truncating `O_CREAT` opens retain preexisting
@@ -2533,9 +2535,10 @@ support escapes, punctuation, parentheses, mixed quoting, literal dollars that
 start no expansion, and shell double-quote backslash rules that preserve ordinary
 escaped characters. Docker `$$` image-reference expansion resolves to the
 selected image. Stage aliases and targets are case-insensitive. ARG defaults are
-expanded against arguments in scope at declaration, with unset variables empty
-and CLI overrides preserved literally. External-image operands expand at their
-instruction position using only stage-visible arguments. Expansion follows
+expanded recursively against arguments in scope at declaration, with unset
+variables empty and CLI overrides always preserved literally, including when the
+declaration has a default. External-image operands expand at their instruction
+position using only stage-visible arguments. Expansion follows
 quoted and empty ARG defaults, the `-`, `:-`, `+`, and `:+` operators,
 balanced nested defaults with suffixes, stage-local declarations,
 and inherited stage arguments. Every effective buildx builder, including the implicit
@@ -2672,7 +2675,9 @@ interpretations. Assigned `Session`, `Client`, and `AsyncClient` attributes reta
 constructor markers, with constructor objects distinguished from instances so
 unbound methods skip their receiver argument. Conditional receivers,
 constructors, module-attribute aliases, and context managers preserve markers,
-and unaliased dotted imports bind their top-level module. Mixed bound/unbound
+and unaliased dotted imports bind their top-level module. General attributes
+propagate only through module/namespace receivers, so instance data lookups are
+not HTTP downloads. Mixed bound/unbound
 `request`/`get` calls select the URL by each interpretation's receiver offset,
 resolving method constants and unions including `TRACE` and `CONNECT` without
 treating an HTTP verb as a download URL.

@@ -5111,7 +5111,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
     def http_call(node: python_ast.Call, constants: ScopeState) -> set[tuple[str, int]]:
         name = python_ast.unparse(node.func)
         syntactic_api = name.rsplit(".", 1)[-1]
-        methods = {"get", "post", "put", "patch", "delete", "head", "options", "request", "download", "urlretrieve", "urlopen"}
+        methods = http_methods
         interpretations = set()
         for marker in http_attribute(node.func, constants):
             api = marker[2].rsplit(".", 1)[-1] if marker[2] else syntactic_api
@@ -5122,17 +5122,13 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return interpretations
         if not interpretations and (name.startswith(("requests.", "httpx.", "urllib.")) or syntactic_api in {"urlretrieve", "urlopen"}):
             interpretations.add((syntactic_api, 0))
-        if not interpretations:
-            for candidate in python_ast.walk(node.func):
-                for marker in http_attribute(candidate, constants):
-                    offset = 1 if marker[0] in {"http-constructor", "http-unbound-method"} else 0
-                    interpretations.add((syntactic_api, offset))
-        if isinstance(node.func, python_ast.Attribute) and not interpretations:
+        if isinstance(node.func, python_ast.Attribute) and isinstance(node.func.value, python_ast.Name) and not interpretations:
             receiver = python_ast.unparse(node.func.value).rsplit(".", 1)[-1].lower()
             if any(token in receiver for token in ("session", "client", "http", "requests", "urllib")):
                 interpretations.add((syntactic_api, 0))
         return interpretations
 
+    http_methods = {"get", "post", "put", "patch", "delete", "head", "options", "request", "download", "urlretrieve", "urlopen"}
     supported_constructors = {"requests.Session", "requests.sessions.Session", "httpx.Client", "httpx.AsyncClient", "urllib.request.Session"}
 
     def http_constructor(node: python_ast.AST, constants: ScopeState) -> set[tuple[str, str, str]]:
@@ -5166,6 +5162,11 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     constructors.add(("http-constructor", canonical, ""))
             if constructors:
                 return constructors
+            if node.attr not in http_methods:
+                receiver_markers = {
+                    marker for marker in receiver_markers
+                    if marker[0] == "http-alias" and not (marker[1] in supported_constructors and not marker[2])
+                }
             markers = set()
             for marker in receiver_markers:
                 kind = "http-unbound-method" if marker[0] == "http-constructor" else "http-alias"
