@@ -32,7 +32,7 @@ from scripts.rocm_binary_evidence import inspect_archive, inspect_elf_bytes, ins
 from scripts.rocm_config import canonicalize_configuration, canonicalize_pair, canonicalizer_digest
 from scripts.rocm_execution import compiler_argument_inputs, execute, read_activity_trace, validate_activity_executions, validate_execution_record
 from scripts.rocm_acceptance import run_production
-from scripts.rocm_oci_runtime import _docker_archive_from_oci, _prepare_oci_archive_layout, _probe_events, _tree_identity, _verify_inspected_confinement, _verify_inspected_container_identity, build_image, build_image_classic, run_container, run_host_driver_confinement
+from scripts.rocm_oci_runtime import _docker_archive_from_oci, _docker_userns_remapping, _prepare_oci_archive_layout, _probe_events, _tree_identity, _verify_inspected_confinement, _verify_inspected_container_identity, _verify_userns_confinement, build_image, build_image_classic, docker_external_image_references, run_container, run_host_driver_confinement
 from scripts.rocm_oci_evidence import _apply_layer, _final_regular_content, inspect_oci_layout
 from scripts.rocm_numerical import _hota_assignments, _match_frame, _structured_field_datatypes, _tracker_backend, _tracker_records, _validate_structured_values, compute_metric
 from scripts.rocm_loader import loader_dependencies, resolve_library
@@ -1226,7 +1226,7 @@ def _refresh_stress_sessions(data):
                 "coordinator_started_wall_ns": observation["started_wall_ns"],
                 "coordinator_ended_wall_ns": observation["ended_wall_ns"],
                 "coordinator_process_id": observation["process_id"],
-                "time_namespace": terminal["process_namespaces"].get("time"),
+                "time_namespace": raw.get("time_namespace"),
                 "coordinator_ready_execution": observation["ready_execution"],
                 "coordinator_spawn_execution": observation["spawn_execution"],
                 "coordinator_completion_execution": observation["completion_execution"],
@@ -1296,6 +1296,7 @@ def _refresh_stress_evidence(data):
                 "run_id": run["run_id"],
                 "acceptance_run_id": run["acceptance_run_id"],
                 "session_id": _stress_session_id(data, run),
+                "time_namespace": terminal["process_namespaces"].get("time"),
                 "started_monotonic_ns": invocation["started_monotonic_ns"],
                 "ended_monotonic_ns": terminal["ended_monotonic_ns"],
             }
@@ -4914,6 +4915,146 @@ def test_activity_trace_propagates_cwd_across_fork_and_clone_fs(tmp_path):
     assert result["inputs"] == sorted([str(sealed / "payload.s"), str(other / "payload.s")])
 
 
+def test_real_strace_pid_prefixes_capture_descendant_activity(tmp_path):
+    source = tmp_path / "source.txt"
+    destination = tmp_path / "destination.txt"
+    source.write_text("payload\n")
+    execution = execute(
+        ["/bin/sh", "-c", f"/bin/cp {source} {destination}; /bin/chmod 0644 {destination}"],
+        cwd=tmp_path, evidence_root=tmp_path, execution_id="real-strace-descendants",
+        acceptance_run_id="acceptance", parent_execution_id="driver",
+        environment={"PATH": "/usr/bin:/bin"}, activity_trace=True,
+    )
+    assert execution["exit_code"] == 0
+    invocation = json.loads(Path(execution["invocation_path"]).read_text())
+    trace_path = Path(invocation["activity_trace"]["path"])
+    prefixed = tmp_path / "prefixed.strace"
+    prefixed.write_text(re.sub(r"(?m)^(\d+)(?=\s)", r"[pid \1] ", trace_path.read_text()))
+    assert "[pid " in prefixed.read_text()
+    result = read_activity_trace(prefixed, tmp_path)
+    assert str(source) in result["inputs"]
+    assert str(destination) in result["outputs"] and str(destination) in result["mutations"]
+    assert {Path(value).name for value in result["executions"]} >= {"cp", "chmod"}
+
+
+def test_parent_symlink_replacement_does_not_rebind_earlier_writes(tmp_path):
+    root = tmp_path / "root"
+    outside = tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    alias = root / "alias"
+    command = f"ln -s {outside} {alias}; printf payload > {alias}/payload; rm {alias}; ln -s {root} {alias}"
+    execution = execute(
+        ["/bin/sh", "-c", command], cwd=tmp_path, evidence_root=tmp_path,
+        execution_id="symlink-replacement", acceptance_run_id="acceptance",
+        parent_execution_id="driver", environment={"PATH": "/usr/bin:/bin"}, activity_trace=True,
+    )
+    assert execution["exit_code"] == 0 and (outside / "payload").is_file()
+    invocation = json.loads(Path(execution["invocation_path"]).read_text())
+    result = read_activity_trace(Path(invocation["activity_trace"]["path"]), tmp_path)
+    assert str(outside / "payload") in result["outputs"]
+    assert str(root / "payload") not in result["outputs"]
+
+    fixture_root = tmp_path / "production"
+    fixture_root.mkdir()
+    manifest, manifest_path = _compile_production_fixture(fixture_root)
+    method = manifest["methods"][0]
+    method_root = Path(method["root"])
+    outside = fixture_root / "outside"
+    outside.mkdir()
+    alias = method_root / "alias"
+    source_path, source_digest = next(iter(method["source_inputs"].items()))
+    script = (
+        "import os,shutil; "
+        f"os.symlink({str(outside)!r},{str(alias)!r}); "
+        f"shutil.copyfile({str(source_path)!r},{str(alias / 'payload')!r}); "
+        f"os.unlink({str(alias)!r}); os.symlink({str(method_root)!r},{str(alias)!r})"
+    )
+    method.update({
+        "id": "build-amd-symlink-replacement", "method_type": "auxiliary", "operation": "install-assets",
+        "argv": ["/bin/sh", "-c", shlex.join(["/usr/bin/python3", "-c", script])], "source_inputs": {source_path: source_digest}, "outputs": {},
+    })
+    method.pop("dependency_file")
+    method.pop("link_inputs")
+    manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+    with pytest.raises(ValueError, match="wrote outside its declared root"):
+        run_production(manifest_path)
+
+
+def test_directory_rename_preserves_symlink_cwd_and_dirfd_state(tmp_path):
+    for mode in ("cwd", "dirfd"):
+        case_root = tmp_path / mode
+        method = case_root / "method"
+        outside = case_root / "outside"
+        tree = method / "tree"
+        moved = method / "moved"
+        tree.mkdir(parents=True)
+        outside.mkdir()
+        if mode == "cwd":
+            argv = [
+                "/bin/sh", "-c",
+                f"ln -s {outside} tree/alias; cd tree; mv {tree} {moved}; "
+                f"printf payload > alias/payload; cd {method}; rm moved/alias; ln -s {method} moved/alias",
+            ]
+        else:
+            script = (
+                "import os; "
+                f"os.symlink({str(outside)!r}, {str(tree / 'alias')!r}); "
+                f"descriptor = os.open({str(tree)!r}, os.O_RDONLY | os.O_DIRECTORY); "
+                f"os.rename({str(tree)!r}, {str(moved)!r}); "
+                "output = os.open('alias/payload', os.O_WRONLY | os.O_CREAT, 0o666, dir_fd=descriptor); "
+                "os.write(output, b'payload'); os.close(output); os.close(descriptor); "
+                f"os.unlink({str(moved / 'alias')!r}); os.symlink({str(method)!r}, {str(moved / 'alias')!r})"
+            )
+            argv = ["/usr/bin/python3", "-c", script]
+        execution = execute(
+            argv, cwd=method, evidence_root=case_root,
+            execution_id=f"rename-{mode}", acceptance_run_id="acceptance",
+            parent_execution_id="driver", environment={"PATH": "/usr/bin:/bin"}, activity_trace=True,
+        )
+        assert execution["exit_code"] == 0 and (outside / "payload").is_file()
+        invocation = json.loads(Path(execution["invocation_path"]).read_text())
+        result = read_activity_trace(Path(invocation["activity_trace"]["path"]), method)
+        assert str(outside / "payload") in result["outputs"]
+        assert str(method / "payload") not in result["outputs"]
+
+
+def test_directory_exchange_preserves_both_symlink_subtrees(tmp_path):
+    method = tmp_path / "method"
+    left = method / "left"
+    right = method / "right"
+    outside_left = tmp_path / "outside-left"
+    outside_right = tmp_path / "outside-right"
+    left.mkdir(parents=True)
+    right.mkdir()
+    outside_left.mkdir()
+    outside_right.mkdir()
+    script = (
+        "import ctypes, os; "
+        f"os.symlink({str(outside_left)!r}, {str(left / 'alias')!r}); "
+        f"os.symlink({str(outside_right)!r}, {str(right / 'alias')!r}); "
+        f"os.rename({str(left)!r}, {str(left)!r}); "
+        "renameat2 = ctypes.CDLL(None, use_errno=True).renameat2; "
+        f"result = renameat2(-100, {str(left)!r}.encode(), -100, {str(right)!r}.encode(), 2); "
+        "assert result == 0, ctypes.get_errno(); "
+        f"output = os.open({str(left / 'alias' / 'payload')!r}, os.O_WRONLY | os.O_CREAT); "
+        "os.write(output, b'payload'); os.close(output); "
+        f"os.unlink({str(left / 'alias')!r}); os.symlink({str(method)!r}, {str(left / 'alias')!r}); "
+        f"os.unlink({str(right / 'alias')!r}); os.symlink({str(method)!r}, {str(right / 'alias')!r})"
+    )
+    execution = execute(
+        ["/usr/bin/python3", "-c", script], cwd=method, evidence_root=tmp_path,
+        execution_id="exchange-symlinks", acceptance_run_id="acceptance",
+        parent_execution_id="driver", environment={"PATH": "/usr/bin:/bin"}, activity_trace=True,
+    )
+    assert execution["exit_code"] == 0 and (outside_right / "payload").is_file()
+    invocation = json.loads(Path(execution["invocation_path"]).read_text())
+    result = read_activity_trace(Path(invocation["activity_trace"]["path"]), method)
+    assert str(outside_right / "payload") in result["outputs"]
+    assert str(outside_left / "payload") not in result["outputs"]
+    assert str(left / "payload") not in result["outputs"]
+
+
 def test_activity_trace_parses_each_operand_dirfd_and_descriptor_mutations(tmp_path):
     trace = tmp_path / "dirfd.strace"
     trace.write_text(
@@ -5011,6 +5152,35 @@ def test_descendant_tools_require_physical_allowlisted_identity(tmp_path):
     validate_activity_executions(compilation, nvcc_invocation, executions, allowlist)
     with pytest.raises(ValueError, match="unexpected descendant executable"):
         validate_activity_executions(compilation, nvcc_invocation, executions, {**allowlist, str(host_compiler): "sha256:" + "0" * 64})
+
+
+def test_amdclang_llvm_offload_descendants_are_allowlisted(tmp_path):
+    compiler = Path("/home/colivier/.local/rocm/bin/amdclang++")
+    if not compiler.is_file():
+        pytest.skip("amdclang++ is not available")
+    source = tmp_path / "probe.hip"
+    source.write_text("extern \"C\" int hipGetDevice(int*);\nint main() { int device = 0; return hipGetDevice(&device); }\n")
+    output = tmp_path / "probe"
+    execution = execute(
+        [str(compiler), "-x", "hip", "-O0", "--rocm-path=/home/colivier/.local/rocm", "--offload-arch=gfx1200", "-Xclang", "-I", "-Xclang", "/home/colivier/.local/rocm/include", str(source), "-o", str(output)],
+        cwd=tmp_path, evidence_root=tmp_path, execution_id="amdclang-offload",
+        acceptance_run_id="acceptance", parent_execution_id="driver",
+        environment={"PATH": "/home/colivier/.local/rocm/bin:/usr/bin:/bin", "CC": str(compiler)},
+        activity_trace=True,
+    )
+    if execution["exit_code"] != 0:
+        terminal = json.loads(Path(execution["terminal_path"]).read_text())
+        pytest.fail(Path(terminal["stderr_path"]).read_text(errors="replace"))
+    invocation = json.loads(Path(execution["invocation_path"]).read_text())
+    result = read_activity_trace(Path(invocation["activity_trace"]["path"]), tmp_path)
+    names = {Path(value).name for value in result["executions"]}
+    assert {"clang-linker-wrapper", "llvm-offload-binary", "clang-offload-bundler"}.issubset(names)
+    allowlist = {
+        str(Path(value).resolve()): "sha256:" + hashlib.sha256(Path(value).resolve().read_bytes()).hexdigest()
+        for value in result["executions"]
+    }
+    method = {"id": "amdclang-offload", "method_type": "compilation", "operation": "compile"}
+    validate_activity_executions(method, invocation, result["executions"], allowlist)
 
 
 def test_unowned_tmp_deletion_is_not_exempted(tmp_path):
@@ -5743,12 +5913,17 @@ def _materialize_container_manifests(data):
             elif path.exists():
                 path.unlink()
         context.mkdir(parents=True)
+        context.chmod(0o755)
         definition = image_definition(package)
         (context / "Dockerfile").write_bytes(definition)
         for item in package["payload_entries"]:
             source = Path(manifest_owner["root"]) / item["path"]
             destination = context / item["path"]
             destination.parent.mkdir(parents=True, exist_ok=True)
+            for parent in destination.parents:
+                parent.chmod(0o755)
+                if parent == context:
+                    break
             destination.write_bytes(source.read_bytes())
             if source.stat().st_mode & 0o111:
                 destination.chmod(source.stat().st_mode)
@@ -9964,6 +10139,49 @@ def test_nvidia_oci_runner_enumerates_devices_and_exports_daemon_image(tmp_path)
     _check_native_oci_load_evidence(result, "acceptance", {result["runtime_identity"]["docker_cli_path"]})
 
 
+def test_amd_oci_runner_revalidates_complete_runtime_evidence(tmp_path):
+    context = tmp_path / "context"
+    context.mkdir()
+    application = context / "deepstream-app"
+    application.write_bytes(_static_app_fixture("amd"))
+    application.chmod(0o755)
+    (context / "Dockerfile").write_text('FROM scratch\nCOPY deepstream-app /usr/local/bin/deepstream-app\nENTRYPOINT ["/usr/local/bin/deepstream-app"]\n')
+    image_reference = f"parity-amd-runner:{hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16]}"
+    build = build_image_classic(
+        context_path=context,
+        definition_path=context / "Dockerfile",
+        output_archive=tmp_path / "image.tar",
+        output_layout=tmp_path / "layout",
+        evidence_root=tmp_path,
+        execution_id="amd-runner-build",
+        acceptance_run_id="acceptance",
+        parent_execution_id="driver",
+        environment={"PATH": "/usr/bin:/bin"},
+        image_reference=image_reference,
+        image_id="amd-runner",
+        source_commit=COMMIT,
+        source_tree_digest=DIGEST,
+    )
+    result = run_container(
+        image=image_reference,
+        evidence_root=tmp_path,
+        execution_id="amd-runner",
+        acceptance_run_id="acceptance",
+        parent_execution_id="driver",
+        container_environment={"GPU_VENDOR": "amd"},
+        working_dir="/",
+        rocm_devices=True,
+        image_manifest_digest=build["image_manifest_digest"],
+        image_config_digest=build["image_config_digest"],
+        environment={"PATH": "/usr/bin:/bin"},
+        source_commit=COMMIT,
+        source_tree_digest=DIGEST,
+        require_success=True,
+    )
+    _check_oci_device_policy("amd", {device["source"] for device in result["devices"]})
+    _check_oci_runtime_evidence(result, "acceptance", {result["runtime_identity"]["docker_cli_path"]})
+
+
 def _secure_oci_host_config():
     return {
         "NetworkMode": "none", "ReadonlyRootfs": True, "CapDrop": ["ALL"],
@@ -9995,13 +10213,36 @@ def test_oci_seccomp_unconfined_is_rejected():
         _check_oci_namespace_policy(inspection["HostConfig"])
 
 
+def test_default_userns_requires_actual_isolation_or_authenticated_remapping():
+    inspection = {"HostConfig": {**_secure_oci_host_config(), "UsernsMode": ""}}
+    shared = {"proc_namespaces": {"user": "user:[1]"}, "host_user_namespace": "user:[1]"}
+    with pytest.raises(ValueError, match="requires a non-root workload"):
+        _verify_inspected_confinement(inspection, shared, False)
+    with pytest.raises(ParityError, match="requires a non-root workload"):
+        _check_oci_namespace_policy(inspection["HostConfig"], shared, False)
+    with pytest.raises(ValueError, match="lacks actual namespace evidence"):
+        _verify_inspected_confinement(inspection, None, False)
+    isolated = {"proc_namespaces": {"user": "user:[2]"}, "host_user_namespace": "user:[1]"}
+    _verify_inspected_confinement(inspection, isolated, False)
+    _check_oci_namespace_policy(inspection["HostConfig"], isolated, False)
+    _verify_inspected_confinement(inspection, shared, True)
+    _verify_inspected_confinement(inspection, None, True)
+    _check_oci_namespace_policy(inspection["HostConfig"], shared, True)
+    nonroot_inspection = {**inspection, "Config": {"User": "1000:1000"}}
+    _verify_inspected_confinement(nonroot_inspection, shared, False)
+    _verify_inspected_confinement(nonroot_inspection, None, False)
+    _check_oci_namespace_policy(nonroot_inspection["HostConfig"], shared, False, "1000:1000")
+    assert _docker_userns_remapping({"SecurityOptions": ["name=seccomp", "name=userns"]})
+    assert not _docker_userns_remapping({"SecurityOptions": ["name=seccomp"]})
+
+
 def test_buildx_and_classic_builder_commands_enforce_offline_identity(tmp_path):
     context = tmp_path / "context"
     context.mkdir()
     application = context / "deepstream-app"
     application.write_bytes(_static_app_fixture("amd"))
     application.chmod(0o755)
-    (context / "Dockerfile").write_text('ARG BASE\nFROM ${BASE}\nCOPY deepstream-app /usr/local/bin/deepstream-app\nENTRYPOINT ["/usr/local/bin/deepstream-app"]\n')
+    (context / "Dockerfile").write_text('ARG BASE\nFROM ${BASE} AS final\nCOPY deepstream-app /usr/local/bin/deepstream-app\nENTRYPOINT ["/usr/local/bin/deepstream-app"]\n')
     image_reference = f"parity-buildx:{hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16]}"
     docker_shim = tmp_path / "buildx-shim"
     docker_shim.write_text(
@@ -10048,13 +10289,17 @@ def test_buildx_and_classic_builder_commands_enforce_offline_identity(tmp_path):
         parent_execution_id="driver",
         environment={"PATH": "/usr/bin:/bin"},
         docker=str(docker_shim),
+        builder="default",
+        target="final",
         image_reference=image_reference,
         build_args={"BASE": "scratch"},
         source_commit=COMMIT,
         source_tree_digest=DIGEST,
     )
+    assert build["builder_driver"] == "docker" and build["target"] == "final"
+    assert build["target_stage"]["selected"]["alias"] == "final"
     definition_text = (context / "Dockerfile").read_text()
-    resolved = _final_docker_base("Dockerfile", definition_text, build["build_args"])
+    resolved = _final_docker_base("Dockerfile", definition_text, build["build_args"], build["target"])
     source_base = {"category": "container-base", "origin": "base:Dockerfile:${BASE}", "digest": _digest("${BASE}")}
     resolved_record = {
         "image_id": "buildx-image",
@@ -10070,6 +10315,12 @@ def test_buildx_and_classic_builder_commands_enforce_offline_identity(tmp_path):
         _container_base_selection({**resolved_record, "resolved_base_origin": "base:Dockerfile:${BASE}"}, source_base, "Dockerfile", definition_text, build["build_args"])
     execution = validate_execution_record(build["execution"], acceptance_run_id="acceptance", parent_execution_id="driver")
     _check_container_build_command(execution, build)
+    with pytest.raises(ParityError, match="buildx builder argument mismatch"):
+        _check_container_build_command(execution, {**build, "builder": "remote"})
+    with pytest.raises(ParityError, match="buildx target argument mismatch"):
+        _check_container_build_command(execution, {**build, "target": "other"})
+    with pytest.raises(ParityError, match="buildx builder driver is not local"):
+        _check_container_build_command(execution, {**build, "builder_driver": "docker-container"})
     wrong_output = copy.deepcopy(execution)
     output_index = wrong_output["invocation"]["argv"].index("--output") + 1
     wrong_output["invocation"]["argv"][output_index] = "type=oci,dest=/tmp/substituted.tar"
@@ -10136,6 +10387,13 @@ def test_docker_arg_base_selection_is_preserved_and_unresolved_from_fails():
     sequential = "ARG BASE=scratch\nFROM ${BASE}\nARG BASE=alpine\n"
     assert _final_docker_base("Dockerfile", sequential)["image"] == "scratch"
     assert _final_docker_base("Dockerfile", sequential, {"BASE": "busybox"})["image"] == "busybox"
+    targeted = "FROM scratch AS first\nFROM alpine AS second\nFROM first AS final\n"
+    second = _final_docker_base("Dockerfile", targeted, target="second")
+    assert second["image"] == "alpine" and second["target_stage"]["selected"]["alias"] == "second"
+    final = _final_docker_base("Dockerfile", targeted, target="final")
+    assert final["image"] == "scratch" and [stage["image"] for stage in final["target_stage"]["ancestors"]] == ["first", "scratch"]
+    with pytest.raises(ParityError, match="unknown Docker target stage"):
+        _final_docker_base("Dockerfile", targeted, target="missing")
 
 
 def test_classic_selective_copy_payload_does_not_require_dockerfile(tmp_path):
@@ -10211,9 +10469,17 @@ def test_non_scratch_classic_build_requires_local_base_proof(tmp_path):
         source_commit=COMMIT,
         source_tree_digest=DIGEST,
     )
+    second_reference = base_reference + "-copy"
+    subprocess.run(["/usr/bin/docker", "tag", base_reference, second_reference], check=True, capture_output=True)
     child_context = tmp_path / "child-context"
     child_context.mkdir()
     (child_context / "Dockerfile").write_text(f"FROM {base_reference}\n")
+    mount_definition = (
+        f"FROM {base_reference}\n"
+        f"COPY --from={second_reference} /usr/local/bin/deepstream-app /usr/local/bin/deepstream-app-copy\n"
+        f"RUN --mount=type=bind,from={second_reference},source=/usr/local/bin,target=/mnt [\"/mnt/deepstream-app\"]\n"
+    )
+    assert docker_external_image_references(mount_definition) == [base_reference, second_reference]
     child_reference = f"parity-local-child:{hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16]}"
     child = build_image_classic(
         context_path=child_context,
@@ -12344,6 +12610,7 @@ def test_abbreviated_http_session_and_client_constructors_are_tracked():
         "import httpx\n"
         "import requests as rq\n"
         "import httpx as hx\n"
+        "import urllib.request\n"
         "from requests import Session as S\n"
         "s = requests.Session()\n"
         "s.get('https://example.invalid/session.bin')\n"
@@ -12357,6 +12624,18 @@ def test_abbreviated_http_session_and_client_constructors_are_tracked():
         "    context.get('https://example.invalid/context-session.bin')\n"
         "with hx.Client() as client_context:\n"
         "    client_context.get('https://example.invalid/context-client.bin')\n"
+        "fetch = requests.get\n"
+        "fetch('https://example.invalid/function-alias.bin')\n"
+        "bound = c.get\n"
+        "bound('https://example.invalid/bound-alias.bin')\n"
+        "fetch_url = urllib.request.urlretrieve\n"
+        "fetch_url('https://example.invalid/urllib-alias.bin')\n"
+        "async def direct_async():\n"
+        "    async with httpx.AsyncClient() as async_client:\n"
+        "        await async_client.get('https://example.invalid/async-client.bin')\n"
+        "async def aliased_async():\n"
+        "    async with hx.AsyncClient() as async_client:\n"
+        "        await async_client.get('https://example.invalid/alias-async-client.bin')\n"
     )
     _, downloads = _python_dynamic_inventory("abbreviated.py", source)
     assert [download["url"] for download in downloads] == [
@@ -12366,6 +12645,11 @@ def test_abbreviated_http_session_and_client_constructors_are_tracked():
         "https://example.invalid/alias-session.bin",
         "https://example.invalid/context-session.bin",
         "https://example.invalid/context-client.bin",
+        "https://example.invalid/function-alias.bin",
+        "https://example.invalid/bound-alias.bin",
+        "https://example.invalid/urllib-alias.bin",
+        "https://example.invalid/async-client.bin",
+        "https://example.invalid/alias-async-client.bin",
     ]
 
 

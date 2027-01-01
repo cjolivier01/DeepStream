@@ -374,6 +374,67 @@ def docker_stages(text: str, build_args: Mapping[str, str] | None = None, requir
     return stages
 
 
+def docker_external_image_references(text: str, build_args: Mapping[str, str] | None = None) -> list[str]:
+    stages = docker_stages(text, build_args, require_resolved=True)
+    references = [stage["image"] for stage in stages if stage["base"] is None and stage["image"] != "scratch"]
+    aliases = {stage["alias"] for stage in stages if stage["alias"]}
+    global_arguments: dict[str, str | None] = {}
+    for match in re.finditer(r"(?m)^\s*ARG\s+([A-Za-z_]\w*)(?:=([^\s#]+))?", text.split("FROM", 1)[0]):
+        global_arguments[match.group(1)] = match.group(2)
+    arguments = {**global_arguments, **(build_args or {})}
+
+    def expand(value: str) -> str:
+        def replacement(match: re.Match[str]) -> str:
+            name, fallback = match.group(1) or match.group(3), match.group(2)
+            if name in arguments and arguments[name] is not None:
+                return arguments[name]
+            if fallback is not None:
+                return fallback
+            raise ValueError(f"unresolved external image expansion for {match.group(0)}")
+        expanded = re.sub(r"\$\{([A-Za-z_]\w*)(?::-([^}]+))?\}|\$([A-Za-z_]\w*)", replacement, value)
+        if re.search(r"\$\{?[A-Za-z_]", expanded):
+            raise ValueError(f"unresolved external image expansion for {value}")
+        return expanded
+
+    operands = []
+    for match in re.finditer(r"(?m)^\s*(?:COPY|RUN)\s+(.+)$", text):
+        declaration = match.group(1)
+        for flag in re.finditer(r"--from(?:=|\s+)([^\s]+)", declaration):
+            operands.append(flag.group(1))
+        for mount in re.finditer(r"--mount(?:=|\s+)([^\s]+)", declaration):
+            for option in mount.group(1).split(","):
+                if option.startswith("from="):
+                    operands.append(option.removeprefix("from="))
+    for operand in operands:
+        image = expand(operand)
+        if image not in aliases and not image.isdigit() and image != "scratch":
+            references.append(image)
+    return list(dict.fromkeys(references))
+
+
+def docker_target_stage(text: str, build_args: Mapping[str, str] | None = None, target: str | None = None) -> dict[str, Any]:
+    stages = docker_stages(text, build_args, require_resolved=True)
+    if not stages:
+        raise ValueError("container definition has no FROM stage")
+    selected = None
+    if target is None:
+        selected = stages[-1]
+    elif target.isdigit():
+        index = int(target)
+        if index < len(stages):
+            selected = stages[index]
+    else:
+        selected = next((stage for stage in stages if stage["alias"] == target), None)
+    if selected is None:
+        raise ValueError(f"unknown Docker target stage: {target}")
+    ancestors = []
+    current = selected
+    while current is not None:
+        ancestors.append({"offset": current["offset"], "image": current["image"], "alias": current["alias"]})
+        current = current["base"]
+    return {"selected": ancestors[0], "ancestors": ancestors}
+
+
 def _prove_local_base_layouts(
     *,
     definition: Path,
@@ -390,8 +451,7 @@ def _prove_local_base_layouts(
     source_commit: str | None,
     source_tree_digest: str | None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    stages = docker_stages(definition.read_text(), dict(build_args or {}), require_resolved=True)
-    references = list(dict.fromkeys(stage["image"] for stage in stages if stage["base"] is None and stage["image"] != "scratch"))
+    references = docker_external_image_references(definition.read_text(), build_args)
     supplied = dict(local_base_layouts or {})
     if set(supplied) != set(references):
         raise ValueError(f"local base layout coverage mismatch: required={references}, supplied={sorted(supplied)}")
@@ -439,6 +499,38 @@ def _prove_local_base_layouts(
             "inspection_stdout_digest": evidence["terminal"]["stdout_digest"],
         })
     return records, executions
+
+
+def _verify_local_builder(
+    *,
+    docker: str,
+    builder: str,
+    cwd: Path,
+    evidence_root: Path,
+    execution_id: str,
+    acceptance_run_id: str,
+    parent_execution_id: str | None,
+    environment: dict[str, str],
+    runtime_identity: dict[str, Any],
+    source_commit: str | None,
+    source_tree_digest: str | None,
+) -> dict[str, Any]:
+    execution, _, output, _ = _invoke(
+        [docker, "buildx", "inspect", builder],
+        cwd=cwd,
+        evidence_root=evidence_root,
+        execution_id=f"{execution_id}-builder-inspect",
+        acceptance_run_id=acceptance_run_id,
+        parent_execution_id=parent_execution_id,
+        environment=environment,
+        source_commit=source_commit,
+        source_tree_digest=source_tree_digest,
+        runtime_identity=runtime_identity,
+        require_success=True,
+    )
+    if re.search(r"(?m)^Driver:\s*docker\s*$", output.decode("utf-8", errors="strict")) is None:
+        raise ValueError(f"buildx builder {builder} does not use the verified local docker driver")
+    return execution
 
 
 def build_image(
@@ -489,6 +581,20 @@ def build_image(
         source_commit=source_commit,
         source_tree_digest=source_tree_digest,
     )
+    if builder is not None:
+        runtime_executions["builder_inspect"] = _verify_local_builder(
+            docker=docker,
+            builder=builder,
+            cwd=cwd,
+            evidence_root=evidence_root,
+            execution_id=execution_id,
+            acceptance_run_id=acceptance_run_id,
+            parent_execution_id=parent_execution_id,
+            environment=environment_map,
+            runtime_identity=runtime_identity,
+            source_commit=source_commit,
+            source_tree_digest=source_tree_digest,
+        )
     local_base_inputs, base_executions = _prove_local_base_layouts(
         definition=definition,
         build_args=build_args,
@@ -505,6 +611,7 @@ def build_image(
         source_tree_digest=source_tree_digest,
     )
     runtime_executions.update(base_executions)
+    target_stage = docker_target_stage(definition.read_text(), build_args, target)
     argv = [
         docker, "buildx", "build", "--network=none", "--pull=false",
         "--output", f"type=oci,dest={archive}", "--tag", image_reference,
@@ -581,7 +688,10 @@ def build_image(
         "runtime_executions": runtime_executions,
         "runtime_identity": runtime_identity,
         "builder": builder,
+        "builder_driver": "docker" if builder is not None else None,
         "build_args": dict(sorted((build_args or {}).items())),
+        "target": target,
+        "target_stage": target_stage,
         "local_base_inputs": local_base_inputs,
         "image_reference": image_reference,
         "image_reference_annotations": references,
@@ -777,7 +887,12 @@ def _namespace_snapshot(inspection: dict[str, Any]) -> dict[str, Any]:
         "security_opt": host.get("SecurityOpt"),
         "pid": state.get("Pid"),
         "proc_namespaces": None,
+        "host_user_namespace": None,
     }
+    try:
+        result["host_user_namespace"] = os.readlink("/proc/self/ns/user")
+    except OSError:
+        pass
     pid = state.get("Pid")
     if isinstance(pid, int) and pid > 0:
         namespaces = {}
@@ -794,7 +909,30 @@ def _namespace_snapshot(inspection: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _verify_inspected_confinement(inspection: dict[str, Any]) -> None:
+def _docker_userns_remapping(docker_info: Mapping[str, Any]) -> bool:
+    if docker_info.get("UsernsRemap"):
+        return True
+    return any(str(option).strip().lower() in {"userns", "name=userns"} for option in docker_info.get("SecurityOptions") or [])
+
+
+def _verify_userns_confinement(host: Mapping[str, Any], evidence: Mapping[str, Any] | None, daemon_remapping: bool, container_user: str = "") -> None:
+    if str(host.get("UsernsMode") or ""):
+        return
+    namespaces = (evidence or {}).get("proc_namespaces") or {}
+    actual = namespaces.get("user")
+    host_namespace = (evidence or {}).get("host_user_namespace")
+    if actual and host_namespace and actual != host_namespace:
+        return
+    if daemon_remapping:
+        return
+    if container_user and container_user not in {"0", "0:0", "root", "root:root"}:
+        return
+    if not actual or not host_namespace:
+        raise ValueError("default Docker user namespace lacks actual namespace evidence")
+    raise ValueError("default Docker user namespace requires a non-root workload or daemon remapping")
+
+
+def _verify_inspected_confinement(inspection: dict[str, Any], namespace_evidence: Mapping[str, Any] | None = None, daemon_remapping: bool = False) -> None:
     host = inspection.get("HostConfig") or {}
     if host.get("NetworkMode") != "none" or host.get("ReadonlyRootfs") is not True:
         raise ValueError("inspected container does not have network=none and a read-only rootfs")
@@ -802,6 +940,7 @@ def _verify_inspected_confinement(inspection: dict[str, Any]) -> None:
         value = str(host.get(field) or "").lower()
         if value == "host" or value == "shared" or value.startswith(("container:", "ns:")):
             raise ValueError(f"inspected container has a host/shared namespace mode: {field}={host.get(field)}")
+    _verify_userns_confinement(host, namespace_evidence, daemon_remapping, str((inspection.get("Config") or {}).get("User") or ""))
     if "ALL" not in (host.get("CapDrop") or []):
         raise ValueError("inspected container did not drop all capabilities")
     security_options = host.get("SecurityOpt") or []
@@ -894,7 +1033,7 @@ def _inspect_container_on_spawn(
             cidfile=cidfile,
         )
         observed["namespaces"] = _namespace_snapshot(inspection)
-        _verify_inspected_confinement(inspection)
+        _verify_inspected_confinement(inspection, observed.get("namespaces"), observed.get("daemon_userns_remapping", False))
         observed["confinement_verified"] = True
     except Exception as error:
         observed["inspect_error"] = f"{type(error).__name__}: {error}"
@@ -1619,7 +1758,7 @@ def _run_container(
         raise ValueError("selected image and command provide no in-container executable")
     effective_working_dir = working_dir or image_config.get("WorkingDir") or "/"
     effective_working_dir = _container_path(effective_working_dir, "container working directory")
-    effective_user = user if user is not None else image_config.get("User") or ""
+    effective_user = user if user is not None else image_config.get("User") or f"{os.getuid()}:{os.getgid()}"
     if not isinstance(effective_user, str) or "\0" in effective_user:
         raise ValueError("invalid container user")
 
@@ -1646,14 +1785,17 @@ def _run_container(
         argv.extend(["--env", f"{key}={value}"])
     if working_dir is not None or image_config.get("WorkingDir"):
         argv.extend(["--workdir", effective_working_dir])
-    if user is not None or image_config.get("User"):
+    if effective_user:
         argv.extend(["--user", effective_user])
     launch_image_index = len(argv)
     argv.append(local_config_digest)
     if command_arguments is not None:
         argv.extend(command_arguments)
 
-    observed: dict[str, Any] = {"confinement_verified": False}
+    observed: dict[str, Any] = {
+        "confinement_verified": False,
+        "daemon_userns_remapping": _docker_userns_remapping(runtime_identity.get("docker_info") or {}),
+    }
 
     def observe(process: Any) -> None:
         _inspect_container_on_spawn(

@@ -325,7 +325,7 @@ def _trace_string(value: str) -> str:
 
 def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | None = None) -> dict[str, list[str]]:
     initial_cwd = Path(cwd).resolve(strict=True)
-    working_directories: dict[str, dict[str, Path]] = {}
+    working_directories: dict[str, dict[str, Path | None]] = {}
     descriptor_tables: dict[str, dict[int, dict[str, Any]]] = {}
     pending: dict[tuple[str, str], str] = {}
     reads: dict[str, int] = {}
@@ -336,12 +336,49 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
     first_write: set[str] = set()
     directories: set[str] = set()
     executions: dict[str, int] = {}
+    path_state: dict[str, str | None] = {}
+    untracked = object()
     ordinal = 0
 
     def note_pid(pid: str) -> None:
         if not working_directories:
             working_directories[pid] = {"cwd": initial_cwd}
         descriptor_tables.setdefault(pid, {})
+
+    def current_symlink_target(path: Path | str) -> str | None:
+        try:
+            return os.readlink(path)
+        except OSError:
+            return None
+
+    def resolve_filesystem_path(candidate: Path, preserve_final: bool, active: set[str] | None = None) -> str:
+        normalized = Path(os.path.normpath(str(candidate)))
+        current = Path(normalized.anchor)
+        parts = normalized.parts[1:]
+        active = set() if active is None else active
+
+        def visit(path: Path) -> Path:
+            target = path_state.get(str(path), untracked)
+            if target is untracked:
+                target = current_symlink_target(path)
+            if target is None:
+                return path
+            replacement = Path(target)
+            if not replacement.is_absolute():
+                replacement = path.parent / replacement
+            replacement = Path(os.path.normpath(str(replacement)))
+            if str(replacement) in active:
+                raise ValueError(f"cyclic symlink state in activity trace: {path}")
+            active.add(str(replacement))
+            resolved = resolve_filesystem_path(replacement, False, active)
+            active.remove(str(replacement))
+            return Path(resolved)
+
+        for index, part in enumerate(parts):
+            if preserve_final and index == len(parts) - 1:
+                return str(current / part)
+            current = visit(current / part)
+        return str(current)
 
     def resolve(pid: str, value: str, dirfd: str = "AT_FDCWD", preserve_final: bool = False) -> str:
         candidate = Path(value)
@@ -361,28 +398,78 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
                     base = base.parent
                 candidate = base / candidate
             else:
-                if pid not in working_directories:
+                if pid not in working_directories or working_directories[pid]["cwd"] is None:
                     raise ValueError(f"cannot establish cwd ancestry for PID {pid}: {value}")
                 candidate = working_directories[pid]["cwd"] / candidate
-        if preserve_final:
-            normalized = Path(os.path.normpath(str(candidate)))
-            return str(normalized.parent.resolve(strict=False) / normalized.name)
-        return str(candidate.resolve(strict=False))
+        return resolve_filesystem_path(candidate, preserve_final)
 
-    def mutate(pid: str, value: str, dirfd: str = "AT_FDCWD") -> None:
+    def mutate(pid: str, value: str, dirfd: str = "AT_FDCWD") -> str:
         nonlocal ordinal
         filename = resolve(pid, value, dirfd, preserve_final=True)
         if filename not in mutations:
             mutations[filename] = ordinal
             ordinal += 1
+        return filename
 
     def mutate_descriptor(pid: str, descriptor: str) -> None:
         if not descriptor.isdigit():
             raise ValueError(f"unresolved descriptor mutation for PID {pid}: {descriptor}")
         entry = descriptor_tables[pid].get(int(descriptor))
-        if entry is None:
+        if entry is None or entry["path"] is None:
             raise ValueError(f"unresolved descriptor mutation for PID {pid}: {descriptor}")
         mutate(pid, entry["path"])
+
+    def update_location_state(source: str, destination: str, exchange: bool = False) -> None:
+        if source == destination:
+            return
+
+        def contained(root: str, value: str) -> bool:
+            return value == root or value.startswith(root + "/")
+
+        def subtree(root: str) -> dict[str, str | None]:
+            return {key: value for key, value in path_state.items() if contained(root, key)}
+
+        source_entries = subtree(source)
+        destination_entries = subtree(destination)
+        source_target = source_entries.get(source, untracked)
+        destination_target = destination_entries.get(destination, untracked)
+        if source_target is untracked:
+            source_target = current_symlink_target(destination)
+        if exchange and destination_target is untracked:
+            destination_target = current_symlink_target(source)
+        for key in [*source_entries, *destination_entries]:
+            path_state.pop(key, None)
+
+        def restore(root: str, previous: str, entries: dict[str, str | None], target: str | None) -> None:
+            for key, value in entries.items():
+                if key != previous:
+                    path_state[root + key[len(previous):]] = value
+            path_state[root] = target
+
+        restore(destination, source, source_entries, source_target)
+        if exchange:
+            restore(source, destination, destination_entries, destination_target)
+        else:
+            path_state[source] = None
+
+        def rebase(value: str) -> str | None:
+            if contained(source, value):
+                return destination + value[len(source):]
+            if contained(destination, value):
+                return source + value[len(destination):] if exchange else None
+            return value
+
+        for context in {id(context): context for context in working_directories.values()}.values():
+            if context["cwd"] is not None:
+                context["cwd"] = Path(rebased) if (rebased := rebase(str(context["cwd"]))) is not None else None
+        for table in {id(table): table for table in descriptor_tables.values()}.values():
+            for entry in table.values():
+                if entry["path"] is not None:
+                    entry["path"] = rebase(entry["path"])
+        for values in (directories, owned_temporary):
+            previous = list(values)
+            values.clear()
+            values.update(rebased for value in previous if (rebased := rebase(value)) is not None)
 
     def returned_descriptor(result: str) -> int:
         match = re.match(r"(\d+)", result)
@@ -393,6 +480,9 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
     process_syscalls = {"fork", "vfork", "clone", "clone3"}
     pending_syscalls = {"execve", "execveat", "open", "openat", "openat2", "creat", "chdir", "fchdir", "close", "dup", "dup2", "dup3", "fcntl", *process_syscalls}
     for line in Path(path).read_text().splitlines():
+        pid_prefix = re.match(r"^\[pid\s+(\d+)\]\s+(.+)$", line)
+        if pid_prefix is not None:
+            line = f"{pid_prefix.group(1)} {pid_prefix.group(2)}"
         unfinished = re.match(r"^(\d+)\s+([A-Za-z0-9_]+)\((.*)\s+<unfinished \.\.\.>$", line)
         if unfinished is not None:
             pid, syscall, arguments = unfinished.groups()
@@ -451,22 +541,37 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
             continue
         if syscall in {"rename", "renameat", "renameat2", "link", "linkat"} and strings:
             fields = arguments.split(",")
+            resolved = []
             for index, value in enumerate(strings):
                 dirfd = fields[index * 2].strip() if syscall in {"renameat", "renameat2", "linkat"} and index * 2 < len(fields) else "AT_FDCWD"
-                mutate(pid, _trace_string(value), dirfd)
+                resolved.append(mutate(pid, _trace_string(value), dirfd))
+            if len(resolved) == 2:
+                source, destination = resolved
+                flags = arguments[arguments.rfind('"') + 1:]
+                if syscall.startswith("rename"):
+                    update_location_state(source, destination, "RENAME_EXCHANGE" in flags)
+                else:
+                    target = None if "AT_SYMLINK_FOLLOW" in flags else path_state.get(source, untracked)
+                    if target is untracked:
+                        target = current_symlink_target(source)
+                    path_state[destination] = target
             continue
         if syscall in {"symlink", "symlinkat"} and strings:
             dirfd = arguments.split(",")[1].strip() if syscall == "symlinkat" else "AT_FDCWD"
-            mutate(pid, _trace_string(strings[-1]), dirfd)
+            link_path = mutate(pid, _trace_string(strings[-1]), dirfd)
+            path_state[link_path] = _trace_string(strings[0])
             continue
         if syscall in {"fchmod", "fchown", "ftruncate", "futimens"}:
             mutate_descriptor(pid, arguments.split(",", 1)[0].strip())
             continue
         if syscall in {"chmod", "chown", "lchown", "truncate", "fchmodat", "fchownat", "utimensat", "utimes", "unlink", "unlinkat", "rmdir", "mkdir", "mkdirat", "mknod", "mknodat", "setxattr", "lsetxattr", "removexattr", "lremovexattr"} and strings:
             dirfd = arguments.split(",", 1)[0].strip() if syscall in {"fchmodat", "fchownat", "utimensat", "unlinkat", "mkdirat", "mknodat"} else "AT_FDCWD"
-            mutate(pid, _trace_string(strings[0]), dirfd)
+            filename = mutate(pid, _trace_string(strings[0]), dirfd)
+            if syscall in {"unlink", "unlinkat", "rmdir"}:
+                path_state[filename] = None
             if syscall in {"mkdir", "mkdirat"}:
-                directories.add(resolve(pid, _trace_string(strings[0]), dirfd))
+                directories.add(filename)
+                path_state[filename] = None
             continue
         if syscall in {"stat", "lstat", "newfstatat", "fstatat64", "statx"} and strings:
             dirfd = arguments.split(",", 1)[0].strip() if syscall in {"newfstatat", "fstatat64", "statx"} else "AT_FDCWD"
@@ -552,11 +657,17 @@ def read_activity_trace(path: Path, cwd: Path, preexisting_paths: set[str] | Non
 
 def _compiler_descendant_role(path: Path) -> bool:
     name = path.name
+    if re.fullmatch(r"clang(?:\+\+|-cl|-cpp)?-\d+(?:\.\d+)*", name):
+        return True
     roles = {
         "as", "cc1", "cc1plus", "cc1obj", "cc1objplus", "collect2", "cpp",
         "ld", "ld.bfd", "ld.gold", "ld.lld", "lld", "lld-link", "ld64.lld",
         "lto1", "lto-wrapper", "cicc", "cudafe++", "ptxas", "fatbinary",
         "nvlink", "nvdisasm", "gcc-ar", "gcc-nm", "gcc-ranlib", "ranlib",
+        "llvm-offload-binary", "clang-linker-wrapper", "clang-offload-bundler",
+        "clang-offload-packager", "clang-offload-deps", "clang-offload-extract",
+        "clang-offload-wrapper", "llvm-objcopy", "llvm-readelf", "llvm-nm",
+        "llvm-link", "llvm-ar", "llvm-ranlib", "llvm-strip", "opt", "llc",
     }
     return name in roles or any(name.endswith("-" + role) for role in roles)
 

@@ -4,6 +4,7 @@
 
 import hashlib
 import json
+import os
 import time
 from pathlib import Path
 
@@ -19,6 +20,7 @@ def main():
     output_directory = arguments.spec.parent
     output_path = output_directory / "stress-output.bin"
     started = time.monotonic_ns()
+    time_namespace = os.readlink("/proc/self/ns/time")
     checkpoints = []
     cycles = []
     restarts = []
@@ -96,6 +98,7 @@ def main():
         "execution_id": spec["execution_id"],
         "run_id": spec["run_id"],
         "acceptance_run_id": spec["acceptance_run_id"],
+        "time_namespace": time_namespace,
         "started_monotonic_ns": started,
         "ended_monotonic_ns": ended,
     }

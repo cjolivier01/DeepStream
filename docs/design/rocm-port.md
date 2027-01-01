@@ -2393,7 +2393,10 @@ paths. Chmod and empty-directory removal therefore fail independently of the
 producer's matching checks. Explicit `compilation`, `auxiliary`, and `package`
 method types replace name-based security decisions. Each method records a
 digest-bound `strace` activity envelope, including descendant executable
-identities and actual read-before-write inputs. Process creation carries cwd
+identities and actual read-before-write inputs. Real `strace -f` output may use
+bare numeric PIDs or `[pid N]` prefixes; both forms are normalized before
+matching complete, unfinished, and resumed syscalls so descendant exec/read/
+mutation evidence is complete. Process creation carries cwd
 ancestry across `fork`/`vfork`/`clone`/`clone3`; `CLONE_FS` shares subsequent
 cwd changes, other children receive a copy, and unknown relative ancestry fails
 closed. Descriptor tables are copied across process creation and shared for
@@ -2410,8 +2413,13 @@ operand with its own dirfd, `symlinkat` uses its destination dirfd, and
 `fchmod`, `fchown`, `ftruncate`, and `futimens` mutations resolve through the
 observed descriptor table or fail closed. Mutation handling resolves parent
 directories while preserving the final symlink, link, rename, or metadata
-operand rather than rebinding the mutation to its target. Every traced write
-and metadata mutation, including chmod, rename, unlink, and root-directory
+operand rather than rebinding the mutation to its target. Symlink creation,
+rename, link, and deletion update a syscall-time path-state map, so replacing a
+parent symlink cannot rebind an earlier outside-root write to the declared root.
+Directory renames move recorded symlink subtrees and rebase live cwd/descriptor
+locations; exchanged names swap both subtrees, while locations invalidated by
+replacement fail closed.
+Every traced write and metadata mutation, including chmod, rename, unlink, and root-directory
 metadata, is confined to the declared root. The sole external exemption is a direct `/tmp`
 child whose successful `O_CREAT|O_EXCL` open proves method ownership and which
 is absent, including as a symlink, before method completion. Auxiliary methods
@@ -2424,7 +2432,10 @@ operation or the compiler's assembler/linker frontend chain, with a resolved
 physical ELF identity and allowlisted digest. Only the already authenticated
 root executable is exempt from that per-descendant check; auxiliary tools and
 NVCC host compilers require the same physical ELF and allowlist-digest proof.
-Explicitly selected tools such as `STRIP` receive the same checks. Basename-only
+Versioned Clang frontends and the LLVM/HIP offload chain, including
+`llvm-offload-binary`, `clang-linker-wrapper`, and `clang-offload-bundler`, are
+recognized only with those same physical and digest checks. Explicitly selected
+tools such as `STRIP` receive the same checks. Basename-only
 helpers and out-of-tree scripts
 named `as` cannot smuggle another driver into the build.
 Every compilation executes a physical ELF compiler directly without an
@@ -2488,8 +2499,13 @@ and hybrid normalization and are checked during manifest selection; conflicting
 annotations fail. Every non-scratch external stage base requires a sealed local
 OCI layout and a pre-build `docker image inspect` proving that the daemon's
 local config ID and ordered diff IDs equal that layout. `--pull=false` alone is
-not local-base or registry-confinement proof. Build arguments are preserved and
-matched to the invocation, and every `FROM` expansion resolves to a recorded
+not local-base or registry-confinement proof. The same proof covers external
+images named by `COPY --from` and `RUN --mount from=`. Named buildx builders
+must return the local `docker` driver from a pre-build inspection, and validation
+matches the exact `--builder` argument and driver output. Build records preserve
+`--target`; provenance resolves that selected stage and its ancestor chain rather
+than always following the Dockerfile's final stage. Build arguments are preserved
+and matched to the invocation, and every `FROM` expansion resolves to a recorded
 base selection or fails. ARG processing is sequential and distinguishes global,
 stage-local, and command-line values, so a later stage-local default cannot
 retroactively change an earlier base. Source inventory retains the unexpanded
@@ -2540,8 +2556,12 @@ records or source identities fail.
 Digest-check OCI run and daemon inspection records and derive actual network,
 mount, capability, privilege, and backend-appropriate AMD/NVIDIA device state
 from them. PID/IPC/UTS/user/cgroup modes must be private rather than host or
-joined namespaces, and `seccomp=unconfined` fails both runtime inspection and
-ledger revalidation. A component-local compile or hand-written ledger cannot
+joined namespaces. Empty/default `UsernsMode` additionally requires a
+container `/proc/<pid>/ns/user` identity distinct from the host, authenticated
+Docker daemon user-namespace remapping, or an observed non-root workload with
+all capabilities dropped; missing evidence and root workloads fail.
+`seccomp=unconfined` fails both runtime inspection and ledger
+revalidation. A component-local compile or hand-written ledger cannot
 satisfy full parity. Generated absolute file references require manifest
 coverage unless they are digest-verified entries in the typed immutable-input
 registry.
@@ -2591,7 +2611,10 @@ Constructor assignments such as `s = requests.Session()` and
 `requests.sessions.Session`, imported constructor aliases, and annotated
 assignments receive the same tracking. Constructor attributes resolve through
 module aliases such as `rq.Session()` and `hx.Client()`, and synchronous or
-asynchronous context-manager assignments retain the client marker.
+asynchronous context-manager assignments retain the client marker. Assigned
+function and bound-method aliases propagate the same marker through function
+scopes, and `httpx.AsyncClient` is recognized in direct, aliased, and async
+context forms.
 Reaching-definition analysis invalidates imports, deletions, repeated-loop
 bindings, and comprehension assignment expressions, and merges loop-else paths
 conservatively; comprehension-local targets do not leak. Ambiguous revisions
@@ -2750,8 +2773,9 @@ Then run the complete ledger, including:
   overlap. These executions join the global census and executable allowlist. The
   common barrier must precede both coordinator-observed starts. Each worker's
   validated evaluation platform must match that authenticated clock domain.
-  Each worker also records and validates its `/proc/<pid>/ns/time` identity;
-  both workers must share that Linux time namespace before their raw monotonic
+  Each raw workload records and validates `/proc/self/ns/time`, and the session
+  binds that measured process identity rather than only the runner's namespace.
+  Both workers must share that Linux time namespace before their raw monotonic
   intervals can be compared. Within that domain, the digest-bound raw workload
   `started_monotonic_ns`/`ended_monotonic_ns` intervals must have strictly
   positive overlap; delayed coordinator completion observations cannot extend
