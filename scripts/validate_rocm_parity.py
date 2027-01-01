@@ -5150,6 +5150,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         return instances
 
     def http_attribute(node: python_ast.AST, constants: ScopeState) -> set[tuple[str, str, str]]:
+        if isinstance(node, python_ast.IfExp):
+            return http_attribute(node.body, constants) | http_attribute(node.orelse, constants)
         if isinstance(node, python_ast.Name):
             return http_named_markers(node, constants)
         if isinstance(node, python_ast.Call):
@@ -5215,6 +5217,15 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     return reaching_values(*markers)
         return _python_expression(node, constants)[0]
 
+    def possible_expression_values(node: python_ast.AST, constants: ScopeState) -> set[Any]:
+        if isinstance(node, python_ast.IfExp):
+            return possible_expression_values(node.body, constants) | possible_expression_values(node.orelse, constants)
+        if isinstance(node, python_ast.Name):
+            value = constants.get(node.id)
+            return set(value.values) if isinstance(value, ReachingValues) else {value}
+        value, _ = _python_expression(node, constants)
+        return {value}
+
     def emit_call(node: python_ast.Call, constants: ScopeState) -> None:
         load_results.pop(node, None)
         for key in list(download_results):
@@ -5231,8 +5242,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         for http_api, receiver_offset in http_apis:
             if http_api != "request" or len(node.args) <= receiver_offset + 1:
                 continue
-            method, _ = _python_expression(node.args[receiver_offset], constants)
-            if isinstance(method, str) and method.upper() in methods:
+            method_values = possible_expression_values(node.args[receiver_offset], constants)
+            if method_values and all(isinstance(method, str) and method.upper() in methods for method in method_values):
                 positional_requests.add(receiver_offset)
         for http_api, receiver_offset in sorted(http_apis):
             if http_api != "request" and receiver_offset in positional_requests:
@@ -5363,7 +5374,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                         continue
                     if isinstance(node, python_ast.Import):
                         target_name = alias.asname or alias.name.split(".", 1)[0]
-                        module = alias.name
+                        module = alias.name if alias.asname else target_name
                         attribute = ""
                     else:
                         target_name = alias.asname or alias.name

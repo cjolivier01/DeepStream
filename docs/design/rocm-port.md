@@ -2524,13 +2524,14 @@ not local-base or registry-confinement proof. The same proof covers external
 images named by `COPY --from` and `RUN --mount from=`. Dockerfile instructions
 are parsed case-insensitively as logical lines with token-preserving
 continuations and quote/arithmetic/parameter/command-substitution-aware heredoc
-boundaries. Delimiters support escapes, punctuation, parentheses, mixed quoting,
-literal dollars that start no expansion, and shell double-quote backslash rules
-that preserve ordinary escaped characters. Docker `$$` image-reference expansion
-resolves to the selected image. Stage aliases and targets are
-case-insensitive. External-image expansion follows quoted and empty ARG defaults,
-the `-`, `:-`, `+`, and `:+` operators, balanced nested defaults with suffixes,
-stage-local declarations,
+boundaries. Only nested `${` starts increase parameter-brace depth. Delimiters
+support escapes, punctuation, parentheses, mixed quoting, literal dollars that
+start no expansion, and shell double-quote backslash rules that preserve ordinary
+escaped characters. Docker `$$` image-reference expansion resolves to the
+selected image. Stage aliases and targets are case-insensitive. ARG defaults are
+expanded against arguments in scope at declaration. External-image expansion
+follows quoted and empty ARG defaults, the `-`, `:-`, `+`, and `:+` operators,
+balanced nested defaults with suffixes, stage-local declarations,
 and inherited stage arguments. Every effective buildx builder, including the implicit
 default, must return its name and the local `docker` driver from a pre-build
 inspection. Validation binds that identity and output, and also matches an
@@ -2663,10 +2664,11 @@ writers use finite conservative reaching-value unions rather than oscillating,
 and every reachable HTTP marker is evaluated for compatible call and constructor
 interpretations. Assigned `Session`, `Client`, and `AsyncClient` attributes retain
 constructor markers, with constructor objects distinguished from instances so
-unbound methods skip their receiver argument. Conditional constructors and
-context managers preserve markers. Mixed `request`/`get` calls select the actual
-URL argument, resolving method constants including `TRACE` and `CONNECT` without
-treating an HTTP verb as a download URL.
+unbound methods skip their receiver argument. Conditional receivers,
+constructors, and context managers preserve markers, and unaliased dotted imports
+bind their top-level module. Mixed `request`/`get` calls select the actual URL
+argument, resolving method constants and unions including `TRACE` and `CONNECT`
+without treating an HTTP verb as a download URL.
 Comprehension targets stay comprehension-local, loop-else bodies retain lexical
 parents, and methods and class-body lambdas skip every class namespace.
 `httpx.AsyncClient` is recognized in direct, aliased, constructor-bound, and

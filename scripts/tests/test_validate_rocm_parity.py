@@ -10925,6 +10925,11 @@ def test_docker_syntax_preserves_token_and_stage_identity():
     assert docker_external_image_references(literal_unquoted) == ["busybox"]
     parameter_word = "FROM busybox\nRUN echo ${X:-<<RUN }\nCOPY --from=debian:12 /etc/os-release /os-release\nRUN\n"
     assert docker_external_image_references(parameter_word) == ["busybox", "debian:12"]
+    bare_brace = "FROM scratch\nRUN echo ${X:-{} <<BODY}\nFROM scratch AS busybox\nBODY}\nCOPY --from=busybox /bin/sh /sh\n"
+    assert docker_external_image_references(bare_brace) == ["busybox"]
+    declaration_time = "ARG B=debian:12\nARG A=$$$B\nARG B=scratch\nFROM $A\n"
+    assert docker_stages(declaration_time, require_resolved=True)[0]["image"] == "debian:12"
+    assert docker_external_image_references(declaration_time) == ["debian:12"]
     assert docker_stages("FROM $$busybox\n", require_resolved=True)[0]["image"] == "busybox"
     assert docker_external_image_references("FROM scratch\nCOPY --from=$$busybox /a /b\n") == ["busybox"]
     nested = "ARG OTHER=debian:12\nARG BASE=\nFROM ${BASE:-$OTHER}\n"
@@ -13327,6 +13332,48 @@ def test_http_unbound_and_conditional_client_forms():
     _, downloads = _python_dynamic_inventory("filtered_methods.py", filtered)
     assert len(downloads) == 3
     assert all(download["url"] is None and download["expression"] == "PAYLOAD_URL" for download in downloads)
+
+
+def test_http_conditional_receivers_submodules_and_method_unions():
+    conditional = (
+        "import requests as r\n"
+        "import requests.sessions as rs\n"
+        "s = (r if flag else rs).Session()\n"
+        "s.get('https://example.invalid/conditional.bin')\n"
+    )
+    _, downloads = _python_dynamic_inventory("conditional_receiver.py", conditional)
+    assert [download["url"] for download in downloads] == ["https://example.invalid/conditional.bin"]
+    submodule = (
+        "import requests.sessions\n"
+        "S = requests.sessions.Session\n"
+        "s = S()\n"
+        "s.get('https://example.invalid/submodule.bin')\n"
+        "request = requests.sessions.Session.request\n"
+        "request(s, 'GET', PAYLOAD_URL)\n"
+    )
+    _, downloads = _python_dynamic_inventory("submodule.py", submodule)
+    assert [(download["url"], download["expression"]) for download in downloads] == [
+        ("https://example.invalid/submodule.bin", "'https://example.invalid/submodule.bin'"),
+        (None, "PAYLOAD_URL"),
+    ]
+    unbound = (
+        "import httpx\n"
+        "client = httpx.Client()\n"
+        "(httpx.Client.get if flag else httpx.Client.post)(client, 'https://example.invalid/real.bin')\n"
+    )
+    _, downloads = _python_dynamic_inventory("conditional_unbound.py", unbound)
+    assert [download["url"] for download in downloads] == ["https://example.invalid/real.bin"]
+    methods = (
+        "import requests\n"
+        "if flag:\n"
+        "    M = 'TRACE'\n"
+        "else:\n"
+        "    M = 'CONNECT'\n"
+        "fetch = requests.request if other else requests.get\n"
+        "fetch(M, PAYLOAD_URL)\n"
+    )
+    _, downloads = _python_dynamic_inventory("method_union.py", methods)
+    assert [(download["url"], download["expression"]) for download in downloads] == [(None, "PAYLOAD_URL")]
 
 
 def test_http_aliases_reanalyze_module_and_converge_competing_writers():

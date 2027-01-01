@@ -446,9 +446,11 @@ def _docker_heredocs(declaration: str) -> list[tuple[str, bool]]:
             index += 2
             continue
         if parameter_braces:
-            if character == "{":
+            if declaration.startswith("${", index):
                 parameter_braces += 1
-            elif character == "}":
+                index += 2
+                continue
+            if character == "}":
                 parameter_braces -= 1
             index += 1
             continue
@@ -547,6 +549,8 @@ def _docker_argument(declaration: str, current: dict[str, str | None], inherited
         value = current[name]
     else:
         value = inherited.get(name)
+    if value is not None and (separator or name in build_args):
+        value = _docker_expand(value, {**inherited, **current, **build_args}, True, "ARG")
     return name, value
 
 
