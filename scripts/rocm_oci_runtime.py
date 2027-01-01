@@ -534,7 +534,7 @@ def _docker_logical_instruction_spans(text: str) -> list[tuple[int, str, str, in
         declaration = declaration + fragment if continuing else declaration
         pending = None
         instructions.append((start, instruction, declaration, offset))
-        if instruction in {"COPY", "RUN"}:
+        if instruction in {"ADD", "COPY", "RUN"}:
             heredocs.extend(_docker_heredocs(declaration))
     if pending is not None or heredocs:
         raise ValueError("unterminated Docker continuation or heredoc")
@@ -783,7 +783,10 @@ def docker_external_image_references(text: str, build_args: Mapping[str, str] | 
             name, value = _docker_argument(declaration, target, inherited, build_args)
             target[name] = value
             continue
-        if instruction not in {"COPY", "RUN"}:
+        if instruction not in {"ADD", "COPY", "RUN"}:
+            continue
+        if instruction == "ADD":
+            _docker_validate_add_sources(declaration, arguments, offset)
             continue
         if instruction == "RUN" and not declaration.lstrip().startswith("--"):
             continue
@@ -860,6 +863,35 @@ def _docker_declaration_tokens(declaration: str) -> list[tuple[int, int, str]]:
             start = index
     append(len(declaration))
     return spans
+
+
+def _docker_validate_add_sources(declaration: str, arguments: Mapping[str, str | None], offset: int) -> None:
+    tokens = _docker_declaration_tokens(declaration)
+    index = 0
+    value_options = {"--keep-git-dir", "--checksum", "--chmod", "--chown", "--link", "--unpack", "--exclude"}
+    while index < len(tokens) and tokens[index][2].startswith("--"):
+        flag, separator, _ = tokens[index][2].partition("=")
+        index += 2 if flag in value_options and not separator else 1
+    if index >= len(tokens):
+        raise ValueError(f"ADD has no sources at offset {offset}")
+    if tokens[index][2].startswith("["):
+        try:
+            values = json.loads(declaration[tokens[index][0]:])
+        except json.JSONDecodeError as error:
+            raise ValueError(f"invalid JSON ADD declaration at offset {offset}") from error
+        if not isinstance(values, list) or len(values) < 2 or any(not isinstance(value, str) for value in values):
+            raise ValueError(f"invalid JSON ADD declaration at offset {offset}")
+        sources = values[:-1]
+    else:
+        if len(tokens) - index < 2:
+            raise ValueError(f"ADD requires at least one source and a destination at offset {offset}")
+        sources = [value for _, _, value in tokens[index:-1]]
+    for source in sources:
+        if source.startswith("<<"):
+            continue
+        resolved = _docker_expand(source, arguments, True, "ADD source")
+        if re.match(r"(?i)(?:[a-z][a-z0-9+.-]*://|git@|//)", resolved):
+            raise ValueError(f"nonlocal ADD source is not permitted at offset {offset}: {resolved}")
 
 
 def _docker_syntax_and_build_args(text: str, build_args: Mapping[str, str], pinned: Mapping[str, str]) -> tuple[str, dict[str, str]]:
@@ -1163,6 +1195,46 @@ def _prove_local_base_layouts(
     return records, executions
 
 
+def _inspect_local_base_alias(
+    *,
+    entry: Mapping[str, Any],
+    index: int,
+    phase: str,
+    docker: str,
+    cwd: Path,
+    evidence_root: Path,
+    execution_id: str,
+    acceptance_run_id: str,
+    parent_execution_id: str | None,
+    environment: dict[str, str],
+    runtime_identity: dict[str, Any],
+    source_commit: str | None,
+    source_tree_digest: str | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    execution, evidence, output, _ = _invoke(
+        [docker, "image", "inspect", "--format", "{{json .}}", entry["build_reference"]],
+        cwd=cwd,
+        evidence_root=evidence_root,
+        execution_id=f"{execution_id}-base-{index}-{phase}-pin-inspect",
+        acceptance_run_id=acceptance_run_id,
+        parent_execution_id=parent_execution_id,
+        environment=environment,
+        source_commit=source_commit,
+        source_tree_digest=source_tree_digest,
+        runtime_identity=runtime_identity,
+        require_success=True,
+    )
+    local = _json_output(output, f"{phase} local base alias {entry['build_reference']}")
+    if not isinstance(local, dict) or local.get("Id") != entry["image_config_digest"] or local.get("RootFS", {}).get("Layers") != entry["diff_ids"]:
+        raise ValueError(f"{phase} local base alias identity mismatch for {entry['build_reference']}")
+    return {
+        "execution": execution,
+        "stdout_path": evidence["terminal"]["stdout_path"],
+        "stdout_digest": evidence["terminal"]["stdout_digest"],
+        "local_inspection": local,
+    }, execution
+
+
 def _verify_local_builder(
     *,
     docker: str,
@@ -1293,6 +1365,15 @@ def build_image(
     sealed_definition = sealed_root / "definition.Dockerfile"
     sealed_definition.write_bytes(sealed_definition_text.encode())
     sealed_definition_digest = file_digest(sealed_definition)
+    for index, entry in enumerate(local_base_inputs):
+        proof, execution = _inspect_local_base_alias(
+            entry=entry, index=index, phase="pre", docker=docker, cwd=cwd,
+            evidence_root=evidence_root, execution_id=execution_id, acceptance_run_id=acceptance_run_id,
+            parent_execution_id=parent_execution_id, environment=environment_map, runtime_identity=runtime_identity,
+            source_commit=source_commit, source_tree_digest=source_tree_digest,
+        )
+        entry["pre_build_inspection"] = proof
+        runtime_executions[f"base_pin_pre_{index}"] = execution
     argv = [
         docker, "buildx", "build", "--network=none", "--pull=false",
         "--output", f"type=oci,dest={archive}", "--tag", image_reference,
@@ -1327,6 +1408,15 @@ def build_image(
             f"OCI build {execution_id} failed with exit {build_execution['exit_code']}; "
             f"stderr is bound by {build_execution['terminal_path']}: {build_stderr.decode('utf-8', errors='replace')[-4000:]}"
         )
+    for index, entry in enumerate(local_base_inputs):
+        proof, execution = _inspect_local_base_alias(
+            entry=entry, index=index, phase="post", docker=docker, cwd=cwd,
+            evidence_root=evidence_root, execution_id=execution_id, acceptance_run_id=acceptance_run_id,
+            parent_execution_id=execution_id, environment=environment_map, runtime_identity=runtime_identity,
+            source_commit=source_commit, source_tree_digest=source_tree_digest,
+        )
+        entry["post_build_inspection"] = proof
+        runtime_executions[f"base_pin_post_{index}"] = execution
     if _tree_identity(context)[0] != context_digest or file_digest(definition) != definition_digest:
         raise ValueError("OCI build context or definition changed during the build")
     if _tree_identity(sealed_context)[0] != sealed_context_digest or file_digest(sealed_definition) != sealed_definition_digest:
@@ -1421,17 +1511,23 @@ def _seal_directory_mounts(mounts: Iterable[Mapping[str, Any]], evidence_root: P
     snapshot_root = evidence_root / ".sealed-mounts"
     for mount in mounts or []:
         source = Path(str(mount["source"])).resolve(strict=True)
-        if not source.is_dir() or mount.get("read_only", True) is False:
+        source_is_directory = source.is_dir()
+        if mount.get("read_only", True) is False or not (source_is_directory or source.is_file()):
             result.append(mount)
             continue
-        if snapshot_root.is_relative_to(source):
+        if source_is_directory and snapshot_root.is_relative_to(source):
             raise ValueError(f"sealed mount destination is inside the source directory: {source}")
-        original_digest = _tree_identity(source)[0]
-        snapshot = snapshot_root / original_digest.removeprefix("sha256:")
-        identity_path = snapshot_root / f"{original_digest.removeprefix('sha256:')}.json"
+        if source_is_directory:
+            original_digest = _tree_identity(source)[0]
+            snapshot = snapshot_root / original_digest.removeprefix("sha256:")
+            identity_path = snapshot_root / f"{original_digest.removeprefix('sha256:')}.json"
+        else:
+            original_digest = file_digest(source)
+            snapshot = snapshot_root / f"{original_digest.removeprefix('sha256:')}.file"
+            identity_path = snapshot_root / f"{original_digest.removeprefix('sha256:')}.file.json"
         if snapshot.exists() or identity_path.exists():
             identity = json.loads(identity_path.read_text())
-            sealed_digest = _tree_identity(snapshot)[0]
+            sealed_digest = _tree_identity(snapshot)[0] if source_is_directory else file_digest(snapshot)
             if identity != {
                 "original_source": str(source),
                 "original_source_digest": original_digest,
@@ -1441,8 +1537,12 @@ def _seal_directory_mounts(mounts: Iterable[Mapping[str, Any]], evidence_root: P
         else:
             snapshot_root.mkdir(parents=True, exist_ok=True)
             staging = snapshot_root / f".{uuid.uuid4().hex}.tmp"
-            shutil.copytree(source, staging, symlinks=True)
-            sealed_digest = _tree_identity(staging)[0]
+            if source_is_directory:
+                shutil.copytree(source, staging, symlinks=True)
+                sealed_digest = _tree_identity(staging)[0]
+            else:
+                shutil.copy2(source, staging)
+                sealed_digest = file_digest(staging)
             staging.rename(snapshot)
             identity_path.write_text(json.dumps({
                 "original_source": str(source),
@@ -1509,6 +1609,9 @@ def _assert_mounts_unchanged(mounts: Iterable[Mapping[str, Any]]) -> None:
         current = file_digest(source) if mount["source_type"] == "file" else _tree_identity(source)[0]
         if current != mount["source_digest"]:
             raise ValueError(f"bind mount source changed during container execution: {source}")
+        original = mount.get("original_source")
+        if mount["source_type"] == "file" and original is not None and file_digest(Path(original)) != mount["original_source_digest"]:
+            raise ValueError(f"original bind mount file changed during container execution: {original}")
 
 
 def _device_evidence(name: str, backend: str) -> dict[str, Any]:
@@ -1849,7 +1952,7 @@ def _read_docker_archive_entry(source: tarfile.TarFile, image: str) -> dict[str,
     }
 
 
-def _discard_docker_legacy_blobs(layout: Path, docker_layers: list[str]) -> list[dict[str, Any]]:
+def _discard_docker_legacy_blobs(layout: Path, docker_layers: list[str], selected_config: Mapping[str, Any]) -> list[dict[str, Any]]:
     blobs = layout / "blobs" / "sha256"
     index_bytes = (layout / "index.json").read_bytes()
     if len(index_bytes) > 16 * 1024 * 1024:
@@ -1937,12 +2040,8 @@ def _discard_docker_legacy_blobs(layout: Path, docker_layers: list[str]) -> list
                 and isinstance(document.get("config"), dict)
                 and document.get("architecture") == "amd64"
             )
-            scratch_config = (
-                common_legacy_config
-                and "config" not in document
-                and "architecture" not in document
-                and "parent" not in document
-            )
+            empty_config = common_legacy_config and "config" not in document and "architecture" not in document
+            scratch_config = empty_config and "parent" not in document
             legacy_manifest = (
                 isinstance(document, dict)
                 and document.get("schemaVersion") == 2
@@ -1952,16 +2051,17 @@ def _discard_docker_legacy_blobs(layout: Path, docker_layers: list[str]) -> list
                 and isinstance(document.get("layers"), list)
                 and all(isinstance(layer, dict) and layer.get("digest") in referenced for layer in document["layers"])
             )
-            if legacy_config or scratch_config:
+            if legacy_config or empty_config:
                 identity = document["id"]
                 if identity in legacy_configs:
                     raise ValueError(f"duplicate legacy Docker config identity: {identity}")
                 legacy_configs[identity] = {
                     "digest": digest,
                     "parent": document.get("parent"),
-                    "scratch": scratch_config,
+                    "scratch": empty_config,
+                    "document": document,
                 }
-                kind = "legacy-docker-scratch-config" if scratch_config else "legacy-docker-config"
+                kind = "legacy-docker-scratch-config" if scratch_config else "legacy-docker-empty-config" if empty_config else "legacy-docker-config"
             elif legacy_manifest:
                 kind = "legacy-docker-manifest"
             else:
@@ -1980,6 +2080,29 @@ def _discard_docker_legacy_blobs(layout: Path, docker_layers: list[str]) -> list
             if parent not in legacy_configs:
                 raise ValueError(f"missing legacy Docker parent config {parent} for {current}")
             current = parent
+    if legacy_configs:
+        selected_created = selected_config.get("created")
+        selected_runtime = selected_config.get("config")
+        selected = []
+        for identity, record in legacy_configs.items():
+            document = record["document"]
+            if record["scratch"] or document["created"] != selected_created or not isinstance(selected_runtime, dict):
+                continue
+            runtime = document["config"]
+            if all(runtime.get(key) == value for key, value in selected_runtime.items()):
+                selected.append(identity)
+        if len(selected) != 1:
+            raise ValueError("selected legacy Docker compatibility config is missing or ambiguous")
+        selected_chain = set()
+        current = selected[0]
+        while True:
+            selected_chain.add(current)
+            parent = legacy_configs[current]["parent"]
+            if parent is None:
+                break
+            current = parent
+        if selected_chain != set(legacy_configs):
+            raise ValueError("unrelated legacy Docker config ancestry in hybrid archive")
     for record in discarded:
         record.pop("path").unlink()
     return discarded
@@ -2045,7 +2168,7 @@ def _prepare_oci_archive_layout(archive: Path, image: str, layout: Path, *, sele
         (layout / "manifest.json").unlink()
         if (layout / "repositories").exists():
             (layout / "repositories").unlink()
-        docker["legacy_blobs"] = _discard_docker_legacy_blobs(layout, docker["layer_digests"])
+        docker["legacy_blobs"] = _discard_docker_legacy_blobs(layout, docker["layer_digests"], json.loads(docker["config_bytes"]))
         index_path = layout / "index.json"
         docker["source_index_digest"] = file_digest(index_path)
         index = json.loads(index_path.read_bytes())
@@ -3071,6 +3194,15 @@ def build_image_classic(
     sealed_definition = sealed_root / "definition.Dockerfile"
     sealed_definition.write_bytes(sealed_definition_text.encode())
     sealed_definition_digest = file_digest(sealed_definition)
+    for index, entry in enumerate(local_base_inputs):
+        proof, execution = _inspect_local_base_alias(
+            entry=entry, index=index, phase="pre", docker=docker, cwd=cwd,
+            evidence_root=evidence_root, execution_id=execution_id, acceptance_run_id=acceptance_run_id,
+            parent_execution_id=parent_execution_id, environment=environment_map, runtime_identity=runtime_identity,
+            source_commit=source_commit, source_tree_digest=source_tree_digest,
+        )
+        entry["pre_build_inspection"] = proof
+        runtime_executions[f"base_pin_pre_{index}"] = execution
     iid_path = _require_new_output(evidence_root / f"{hashlib.sha256(execution_id.encode()).hexdigest()[:24]}.iid", "classic image ID")
     argv = [docker, "build", "--network=none", "--pull=false", "--file", str(sealed_definition), "--tag", image_reference, "--iidfile", str(iid_path)]
     for key, value in sorted(sealed_build_args.items()):
@@ -3095,6 +3227,15 @@ def build_image_classic(
     )
     if build_execution["exit_code"] != 0:
         raise RuntimeError(f"classic Docker build failed: {build_stderr.decode('utf-8', errors='replace')[-4000:]}")
+    for index, entry in enumerate(local_base_inputs):
+        proof, execution = _inspect_local_base_alias(
+            entry=entry, index=index, phase="post", docker=docker, cwd=cwd,
+            evidence_root=evidence_root, execution_id=execution_id, acceptance_run_id=acceptance_run_id,
+            parent_execution_id=execution_id, environment=environment_map, runtime_identity=runtime_identity,
+            source_commit=source_commit, source_tree_digest=source_tree_digest,
+        )
+        entry["post_build_inspection"] = proof
+        runtime_executions[f"base_pin_post_{index}"] = execution
     if _tree_identity(context)[0] != context_digest or file_digest(definition) != definition_digest:
         raise ValueError("OCI build context or definition changed during the build")
     if _tree_identity(sealed_context)[0] != sealed_context_digest or file_digest(sealed_definition) != sealed_definition_digest:

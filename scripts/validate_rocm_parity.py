@@ -25,7 +25,7 @@ import zipfile
 from email.parser import Parser
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -854,6 +854,23 @@ def _activity_process_id(value: Any, label: str) -> int:
     return value
 
 
+def _activity_ordinal(value: Any, label: str, *, positive: bool = False) -> int:
+    if isinstance(value, int) and not isinstance(value, bool):
+        ordinal = value
+    elif isinstance(value, str) and re.fullmatch(r"(?:0|[1-9][0-9]*)", value):
+        ordinal = int(value)
+    else:
+        raise ParityError(f"invalid {label}")
+    _fail(ordinal >= 0 and (not positive or ordinal > 0), f"invalid {label}")
+    return ordinal
+
+
+def _activity_correlation_id(record: dict[str, Any], label: str) -> int:
+    correlation = record.get("correlation_id")
+    _fail(isinstance(correlation, dict), f"invalid {label} correlation ID")
+    return _activity_ordinal(correlation.get("internal"), f"{label} correlation ID", positive=True)
+
+
 def _agent_handle(value: Any) -> Any:
     return value.get("handle") if isinstance(value, dict) else value
 
@@ -884,11 +901,35 @@ def _parse_rocprof_activity(document: dict[str, Any], device: dict[str, Any], ho
     _fail(agent["name"] == device["architecture"] and agent["product_name"] == device["marketing_name"], "rocprofiler GPU architecture mismatch")
     selected_handle = _agent_handle(agent["id"])
     operation_names = next((entry["operations"] for entry in tool["strings"]["buffer_records"] if entry["kind"] == "HIP_RUNTIME_API"), [])
+    copy_operations = {"hipMemcpy", "hipMemset", "hipMemcpyAsync", "hipMemsetAsync"}
+    api_records = list(tool["buffer_records"]["hip_api"])
+    sort_correlations = {}
+    api_correlations = {}
+    for candidate in api_records:
+        correlation = candidate.get("correlation_id")
+        _fail(isinstance(correlation, dict), "invalid rocprofiler HIP API correlation ID")
+        normalized = _activity_ordinal(correlation.get("internal"), "rocprofiler HIP API correlation ID")
+        sort_correlations[id(candidate)] = normalized
+        operation_index = candidate["operation"]
+        if not isinstance(operation_index, int) or not 0 <= operation_index < len(operation_names):
+            continue
+        operation = operation_names[operation_index]
+        if operation not in copy_operations:
+            continue
+        arguments = {argument.get("name"): argument.get("value") for argument in candidate.get("args", [])}
+        copy_kind = "Device" if operation in {"hipMemset", "hipMemsetAsync"} else str(arguments.get("kind", ""))
+        if copy_kind not in {"HostToHost", "hipMemcpyHostToHost", "0"}:
+            _fail(normalized > 0, "invalid rocprofiler HIP API correlation ID")
+            api_correlations[id(candidate)] = normalized
+    activity_correlations = {
+        id(activity): _activity_correlation_id(activity, f"rocprofiler {kind}")
+        for kind in ("memory_copy", "kernel_dispatch")
+        for activity in tool["buffer_records"].get(kind, [])
+    }
     records = []
     thread_devices: dict[int, int] = {}
-    completion_correlations = set()
-    copy_operations = {"hipMemcpy", "hipMemset", "hipMemcpyAsync", "hipMemsetAsync"}
-    for record in sorted(tool["buffer_records"]["hip_api"], key=lambda item: (item["start_timestamp"], item["correlation_id"]["internal"])):
+    api_correlation_claims = set()
+    for record in sorted(api_records, key=lambda item: (item["start_timestamp"], sort_correlations[id(item)])):
         operation_index = record["operation"]
         _fail(isinstance(operation_index, int) and 0 <= operation_index < len(operation_names), "invalid rocprofiler HIP operation")
         operation = operation_names[operation_index]
@@ -901,11 +942,7 @@ def _parse_rocprof_activity(document: dict[str, Any], device: dict[str, Any], ho
         if operation == "hipSetDevice":
             device_ordinal = arguments.get("deviceId", arguments.get("device"))
             _fail(device_ordinal is not None, "rocprofiler hipSetDevice ordinal missing")
-            try:
-                ordinal = int(device_ordinal)
-            except (TypeError, ValueError) as error:
-                raise ParityError("invalid rocprofiler hipSetDevice ordinal") from error
-            _fail(ordinal >= 0, "invalid rocprofiler hipSetDevice ordinal")
+            ordinal = _activity_ordinal(device_ordinal, "rocprofiler hipSetDevice ordinal")
             thread_devices[thread_id] = ordinal
             continue
         if operation not in copy_operations:
@@ -933,23 +970,20 @@ def _parse_rocprof_activity(document: dict[str, Any], device: dict[str, Any], ho
             for raw_ordinal in raw_ordinals:
                 if raw_ordinal is None:
                     continue
-                try:
-                    copy_ordinal = int(raw_ordinal)
-                except (TypeError, ValueError) as error:
-                    raise ParityError("invalid rocprofiler D2D device ordinal") from error
+                copy_ordinal = _activity_ordinal(raw_ordinal, "rocprofiler D2D device ordinal")
                 copy_agents = [candidate for candidate in gpu_agents.values() if candidate.get("gpu_index", candidate.get("logical_node_id")) == copy_ordinal]
                 _fail(len(copy_agents) == 1 and _agent_handle(copy_agents[0]["id"]) == selected_handle, "rocprofiler D2D source/destination device mismatch")
         ended = record["end_timestamp"]
+        correlation = api_correlations[id(record)]
+        _fail(correlation not in api_correlation_claims, f"rocprofiler duplicate HIP API correlation: {operation}:{correlation}")
+        api_correlation_claims.add(correlation)
         requires_completion = operation in {"hipMemcpyAsync", "hipMemsetAsync"} or operation == "hipMemcpy" and device_to_device
         if requires_completion:
-            correlation = record["correlation_id"]["internal"]
-            _fail(correlation not in completion_correlations, f"rocprofiler duplicate HIP API correlation: {operation}:{correlation}")
-            completion_correlations.add(correlation)
             activities = [
                 (kind, activity)
                 for kind in ("memory_copy", "kernel_dispatch")
                 for activity in tool["buffer_records"].get(kind, [])
-                if activity.get("correlation_id", {}).get("internal") == correlation
+                if activity_correlations[id(activity)] == correlation
             ]
             _fail(bool(activities), f"rocprofiler async activity completion missing for {operation}:{correlation}")
             _fail(len(activities) == 1, f"rocprofiler async activity completion ambiguous for {operation}:{correlation}")
@@ -992,7 +1026,7 @@ def _parse_rocprof_activity(document: dict[str, Any], device: dict[str, Any], ho
             "copy_kind": copy_kind,
             "process_id": process_id,
             "thread_id": thread_id,
-            "correlation_id": record["correlation_id"]["internal"],
+            "correlation_id": correlation,
             "started_monotonic_ns": record["start_timestamp"],
             "ended_monotonic_ns": ended,
             "device_uuid": device["uuid"],
@@ -1007,7 +1041,7 @@ def _parse_rocprof_activity(document: dict[str, Any], device: dict[str, Any], ho
             "operation": kernel_names.get(kernel_id, f"kernel:{kernel_id}"),
             "process_id": process_id,
             "thread_id": thread_id,
-            "correlation_id": record["correlation_id"]["internal"],
+            "correlation_id": activity_correlations[id(record)],
             "started_monotonic_ns": record["start_timestamp"],
             "ended_monotonic_ns": record["end_timestamp"],
             "device_uuid": device["uuid"],
@@ -5040,9 +5074,58 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
     except SyntaxError as error:
         raise ParityError(f"invalid Python source for {path}: {error}") from error
     class_definitions = {}
+    queue_module_names = {"queue"}
+    queue_class_names = {"Queue"}
     for candidate in python_ast.walk(tree):
         if isinstance(candidate, python_ast.ClassDef):
             class_definitions.setdefault(candidate.name, []).append(candidate)
+        elif isinstance(candidate, python_ast.Import):
+            for alias in candidate.names:
+                if alias.name == "queue":
+                    queue_module_names.add(alias.asname or "queue")
+        elif isinstance(candidate, python_ast.ImportFrom) and candidate.module == "queue":
+            for alias in candidate.names:
+                if alias.name == "Queue":
+                    queue_class_names.add(alias.asname or "Queue")
+
+    class_attribute_values = {}
+    for class_name, definitions in class_definitions.items():
+        for definition in definitions:
+            for statement in definition.body:
+                if not isinstance(statement, (python_ast.Assign, python_ast.AnnAssign)) or statement.value is None:
+                    continue
+                targets = statement.targets if isinstance(statement, python_ast.Assign) else [statement.target]
+                try:
+                    value = python_ast.literal_eval(statement.value)
+                except (ValueError, TypeError, SyntaxError):
+                    continue
+                if not isinstance(value, str):
+                    continue
+                for target in targets:
+                    if isinstance(target, python_ast.Name):
+                        class_attribute_values.setdefault(target.id, set()).add((class_name, value))
+
+    def queue_type_syntax(node):
+        if isinstance(node, python_ast.Name):
+            return node.id in queue_class_names
+        return (
+            isinstance(node, python_ast.Attribute) and node.attr == "Queue"
+            and isinstance(node.value, python_ast.Name) and node.value.id in queue_module_names
+        )
+
+    non_http_instance_attributes = {}
+    for definitions in class_definitions.values():
+        for definition in definitions:
+            attributes = set()
+            for candidate in python_ast.walk(definition):
+                if isinstance(candidate, python_ast.AnnAssign) and isinstance(candidate.target, python_ast.Attribute) and queue_type_syntax(candidate.annotation):
+                    attributes.add(candidate.target.attr)
+                if not isinstance(candidate, (python_ast.Assign, python_ast.AnnAssign)) or candidate.value is None:
+                    continue
+                targets = candidate.targets if isinstance(candidate, python_ast.Assign) else [candidate.target]
+                if isinstance(candidate.value, python_ast.Call) and queue_type_syntax(candidate.value.func):
+                    attributes.update(target.attr for target in targets if isinstance(target, python_ast.Attribute))
+            non_http_instance_attributes[definition] = attributes
     load_results = {}
     download_results = {}
     deferred = {}
@@ -5802,10 +5885,17 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
 
     def reaching_http_markers(value):
         candidates = value.values if isinstance(value, ReachingValues) else (value,)
-        kinds = {"http-alias", "http-constructor", "http-request-constructor", "http-unbound-method"}
+        kinds = {"http-alias", "http-constructor", "http-request-constructor", "http-unbound-method", "non-http-alias", "non-http-constructor"}
         return {candidate for candidate in candidates if isinstance(candidate, tuple) and len(candidate) == 3 and candidate[0] in kinds}
 
-    huggingface_apis = {"hf_hub_download", "snapshot_download", "from_pretrained"}
+    huggingface_apis = {"hf_hub_download", "snapshot_download", "from_pretrained", "load_dataset", "create_model_from_pretrained"}
+    huggingface_namespaces = {"huggingface_hub", "huggingface_hub.file_download", "datasets", "open_clip"}
+    huggingface_star_exports = {
+        "huggingface_hub": {"hf_hub_download", "snapshot_download"},
+        "huggingface_hub.file_download": {"hf_hub_download", "snapshot_download"},
+        "datasets": {"load_dataset"},
+        "open_clip": {"create_model_from_pretrained"},
+    }
 
     def huggingface_value_markers(value):
         candidates = value.values if isinstance(value, ReachingValues) else (value,)
@@ -5815,6 +5905,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         }
 
     def huggingface_expression_markers(node: python_ast.AST, constants: ScopeState) -> set[tuple[str, str, str]]:
+        if isinstance(node, EvaluatedExpression):
+            return huggingface_value_markers(node.value)
         if isinstance(node, python_ast.Name):
             return huggingface_value_markers(name_value(node, constants))
         if isinstance(node, python_ast.Attribute):
@@ -5824,6 +5916,9 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             for marker in huggingface_expression_markers(node.value, constants):
                 if marker[0] == "hf-namespace" and node.attr in huggingface_apis:
                     markers.add(("hf-callable", marker[1], node.attr))
+                canonical = f"{marker[1]}.{node.attr}"
+                if marker[0] == "hf-namespace" and canonical in huggingface_namespaces:
+                    markers.add(("hf-namespace", canonical, ""))
             return markers
         if isinstance(node, (python_ast.IfExp, python_ast.BoolOp)):
             alternatives = (node.body, node.orelse) if isinstance(node, python_ast.IfExp) else node.values
@@ -5849,6 +5944,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 markers.add(("http-constructor", canonical, ""))
             elif marker[0] != "http-request-constructor" and attribute and canonical in request_constructors:
                 markers.add(("http-request-constructor", canonical, ""))
+            elif marker[0] != "http-constructor" and attribute and canonical in opener_factories:
+                markers.add(("http-constructor", opener_factories[canonical], ""))
             else:
                 markers.add(marker)
         return markers
@@ -5882,6 +5979,10 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         return False
 
     def known_non_http_expression(node: python_ast.AST, constants: ScopeState) -> bool:
+        if isinstance(node, python_ast.Attribute) and isinstance(node.value, python_ast.Name) and node.value.id == "self":
+            for definition, attributes in non_http_instance_attributes.items():
+                if node.attr in attributes and definition.lineno <= node.lineno <= (definition.end_lineno or definition.lineno):
+                    return True
         values = possible_expression_values(node, constants)
         return bool(values) and all(known_non_http_value(value) for value in values)
 
@@ -6056,13 +6157,19 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 interpretations.add((syntactic_api, offset))
         return interpretations
 
-    http_methods = {"get", "post", "put", "patch", "delete", "head", "options", "request", "download", "send", "stream", "urlretrieve", "urlopen"}
+    http_methods = {"get", "open", "post", "put", "patch", "delete", "head", "options", "request", "download", "send", "stream", "urlretrieve", "urlopen"}
     method_first_apis = {"request", "stream"}
     url_first_stream_api = "stream-url-first"
     http_namespaces = {"requests", "requests.api", "requests.sessions", "httpx", "httpx._api", "urllib", "urllib.request"}
-    http_value_namespaces = {*http_namespaces, "functools.partial", "importlib.import_module"}
-    supported_constructors = {"requests.Session", "requests.sessions.Session", "httpx.Client", "httpx.AsyncClient", "urllib.request.Session"}
+    http_value_namespaces = {
+        *http_namespaces, "functools.partial", "importlib.import_module",
+        "urllib.request.build_opener", "requests.Session.prepare_request", "requests.sessions.Session.prepare_request",
+        "httpx.Client.build_request", "httpx.AsyncClient.build_request",
+    }
+    supported_constructors = {"requests.Session", "requests.sessions.Session", "httpx.Client", "httpx.AsyncClient", "urllib.request.Session", "urllib.request.OpenerDirector"}
     request_constructors = {"urllib.request.Request": 0, "httpx.Request": 1, "requests.Request": 1}
+    opener_factories = {"urllib.request.build_opener": "urllib.request.OpenerDirector"}
+    non_http_constructors = {"queue.Queue"}
     http_star_exports = {
         "requests": {"Request", "delete", "get", "head", "options", "patch", "post", "put", "request", "Session"},
         "requests.api": {"delete", "get", "head", "options", "patch", "post", "put", "request"},
@@ -6070,7 +6177,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         "httpx": {"AsyncClient", "Client", "Request", "delete", "get", "head", "options", "patch", "post", "put", "request", "stream"},
         "httpx._api": {"Client", "delete", "get", "head", "options", "patch", "post", "put", "request", "stream"},
         "urllib": {"request"},
-        "urllib.request": {"Request", "urlopen", "urlretrieve"},
+        "urllib.request": {"OpenerDirector", "Request", "build_opener", "urlopen", "urlretrieve"},
         "functools": {"partial"},
         "importlib": {"import_module"},
     }
@@ -6094,15 +6201,22 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if name in request_constructors:
             receiver = node.func.value if isinstance(node.func, python_ast.Attribute) else node.func
             return set() if known_non_http_expression(receiver, constants) else request_values(name, node, constants)
+        if name in opener_factories:
+            receiver = node.func.value if isinstance(node.func, python_ast.Attribute) else node.func
+            return set() if known_non_http_expression(receiver, constants) else {("http-alias", opener_factories[name], "")}
         if name in supported_constructors:
             receiver = node.func.value if isinstance(node.func, python_ast.Attribute) else node.func
             return set() if known_non_http_expression(receiver, constants) else {("http-alias", name, "")}
+        if name in non_http_constructors:
+            return {non_http_value}
         instances = set()
         for marker in http_constructor_references(node.func, constants):
             if marker[0] == "http-constructor":
                 instances.add(("http-alias", marker[1], ""))
             elif marker[0] == "http-request-constructor":
                 instances.update(request_values(marker[1], node, constants))
+            elif marker[0] == "non-http-constructor":
+                instances.add(non_http_value)
             elif marker[0] == "python-class":
                 instances.add(("python-instance", marker[1], ""))
         return instances
@@ -6134,6 +6248,10 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     constructors.add(("http-constructor", canonical, ""))
                 elif canonical in request_constructors:
                     constructors.add(("http-request-constructor", canonical, ""))
+                elif canonical in opener_factories:
+                    constructors.add(("http-constructor", opener_factories[canonical], ""))
+                elif canonical in non_http_constructors:
+                    constructors.add(("non-http-constructor", canonical, ""))
             if constructors:
                 return constructors
             if node.attr not in http_methods:
@@ -6160,6 +6278,10 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 constructors.add(("http-constructor", canonical, ""))
             elif canonical in request_constructors:
                 constructors.add(("http-request-constructor", canonical, ""))
+            elif canonical in opener_factories:
+                constructors.add(("http-constructor", opener_factories[canonical], ""))
+            elif canonical in non_http_constructors:
+                constructors.add(("non-http-constructor", canonical, ""))
         return constructors
 
     def http_constructor_references(node: python_ast.AST, constants: ScopeState) -> set[tuple[str, str, str]]:
@@ -6200,6 +6322,15 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             }
             and not potentially_shadowed_builtin(node.func.id, constants)
         )
+
+    def known_non_http_annotation(node, constants):
+        if isinstance(node, python_ast.Attribute):
+            if python_ast.unparse(node) in non_http_constructors:
+                return True
+            return any(marker[0] == "non-http-constructor" for marker in http_constructor_attribute(node, constants))
+        if isinstance(node, python_ast.Name):
+            return any(marker[0] == "non-http-constructor" for marker in http_named_markers(node, constants))
+        return False
 
     unknown_key = object()
 
@@ -6407,6 +6538,30 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         ]
         return True, reaching_values(*prepared, *unknown)
 
+    def request_builder_value(node: python_ast.AST, constants: ScopeState):
+        if not isinstance(node, python_ast.Call):
+            return False, None
+        constructors = []
+        for marker in http_attribute(node.func, constants):
+            api = marker[2].rsplit(".", 1)[-1] if marker[2] else ""
+            receiver_offset = 1 if marker[0] == "http-unbound-method" else 0
+            if api == "prepare_request" and marker[1] in {"requests.Session", "requests.sessions.Session"}:
+                constructors.append(("requests.Request", receiver_offset, {"request"}, True))
+            elif api == "build_request" and marker[1] in {"httpx.Client", "httpx.AsyncClient"}:
+                constructors.append(("httpx.Request", receiver_offset + 1, {"url"}, False))
+        if not constructors:
+            return False, None
+        built_requests = []
+        for constructor, index, keyword_names, request_objects in constructors:
+            arguments, unknown_arguments = expanded_keyword_arguments(node, constants, keyword_names, request_objects)
+            if not arguments:
+                if index < len(node.args):
+                    arguments = expression_arguments(node.args[index], constants, request_objects)
+                else:
+                    arguments = unknown_arguments
+            built_requests.extend(("http-request", constructor, value) for value, _ in arguments)
+        return True, reaching_values(*built_requests) if built_requests else non_http_value
+
     def import_value(node: python_ast.AST, constants: ScopeState):
         if not (
             isinstance(node, python_ast.Call) and isinstance(node.func, python_ast.Name)
@@ -6454,6 +6609,43 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return True, None
         return True, ("http-alias", module, "")
 
+    def huggingface_import_value(node: python_ast.AST, constants: ScopeState) -> set[tuple[str, str, str]]:
+        if not isinstance(node, python_ast.Call) or not node.args:
+            return set()
+        if isinstance(node.func, python_ast.Name) and node.func.id == "__import__" and not potentially_shadowed_builtin("__import__", constants):
+            if len(node.args) > 5 or any(isinstance(argument, python_ast.Starred) for argument in node.args):
+                return set()
+            dynamic_import = True
+        elif 1 <= len(node.args) <= 2 and not any(isinstance(argument, python_ast.Starred) for argument in node.args):
+            dynamic_import = False
+            markers = http_attribute(node.func, constants)
+            if not any(marker[0] == "http-alias" and marker[1] == "importlib" and marker[2] == "import_module" for marker in markers):
+                return set()
+        else:
+            return set()
+        module, _ = _python_expression(node.args[0], constants)
+        if module not in huggingface_namespaces:
+            return set()
+        root = module.split(".", 1)[0]
+        if not dynamic_import:
+            return {("hf-namespace", module, "")}
+        keywords = {keyword.arg: keyword.value for keyword in node.keywords if keyword.arg is not None}
+        level_node = node.args[4] if len(node.args) > 4 else keywords.get("level")
+        if level_node is not None:
+            try:
+                if python_ast.literal_eval(level_node) != 0:
+                    return set()
+            except (ValueError, TypeError, SyntaxError):
+                return set()
+        fromlist_node = node.args[3] if len(node.args) > 3 else keywords.get("fromlist")
+        if fromlist_node is None:
+            return {("hf-namespace", root, "")}
+        try:
+            fromlist = python_ast.literal_eval(fromlist_node)
+        except (ValueError, TypeError, SyntaxError):
+            return {("hf-namespace", root, ""), ("hf-namespace", module, "")}
+        return {("hf-namespace", module if fromlist else root, "")}
+
     def partial_value(node: python_ast.AST, constants: ScopeState):
         if not isinstance(node, python_ast.Call) or not node.args:
             return False, None
@@ -6500,6 +6692,10 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return reaching_values(*(http_value(alternative, constants) for alternative in alternatives))
         if isinstance(node, python_ast.Lambda):
             return "python-callable", node, ""
+        if isinstance(node, python_ast.Call):
+            huggingface_imports = huggingface_import_value(node, constants)
+            if huggingface_imports:
+                return reaching_values(*huggingface_imports)
         if isinstance(node, python_ast.Call) and isinstance(node.func, python_ast.Attribute) and python_ast.unparse(node.func) in {*supported_constructors, *request_constructors} and known_non_http_expression(node.func.value, constants):
             return non_http_value
         constructors = http_constructor(node, constants)
@@ -6541,7 +6737,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return dictionary_value(node, constants)
         elif isinstance(node, (python_ast.List, python_ast.Tuple, python_ast.Set)):
             return sequence_value(node, constants)
-        for handler in (sequence_conversion_value, getattr_value, request_prepare_value, import_value, import_module_value, partial_value):
+        for handler in (sequence_conversion_value, getattr_value, request_prepare_value, request_builder_value, import_value, import_module_value, partial_value):
             handled, value = handler(node, constants)
             if handled:
                 return value
@@ -6697,7 +6893,9 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             if len(partials) == len(value_possibilities(function_value)):
                 return
         if not (node.args or node.keywords):
-            return
+            syntactic_api = expression_text(node.func).rsplit(".", 1)[-1]
+            if syntactic_api not in huggingface_apis and not huggingface_callable_markers(node.func, constants):
+                return
         name = expression_text(node.func)
         if name.endswith("CDLL") and node.args:
             load_results[target] = ((target.lineno, target.col_offset), expression_text(node.args[0]))
@@ -6754,7 +6952,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 continue
             index = (1 if http_api in method_first_apis else 0) + receiver_offset
             request_objects = http_api == "send"
-            keyword_names = {"request"} if request_objects else {"url", "uri"}
+            keyword_names = {"request"} if request_objects else {"url", "uri", "fullurl"} if http_api == "open" else {"url", "uri"}
             arguments, unknown_arguments = expanded_keyword_arguments(node, constants, keyword_names, request_objects)
             if not arguments:
                 if 0 <= index < len(node.args):
@@ -6772,8 +6970,6 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     "url": value, "expression": expression, "offset": (target.lineno, target.col_offset),
                     "resolution_key": resolution_key,
                 }
-        if result_node is not None:
-            return
         syntactic_api = name.rsplit(".", 1)[-1]
         hf_apis = {marker[2] for marker in huggingface_callable_markers(node.func, constants)}
         if syntactic_api in huggingface_apis:
@@ -6789,22 +6985,36 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 return node.args[index]
             return None
 
-        def alternative_argument(names, index):
+        def alternative_argument(names, index, class_attributes=False):
             explicit = explicit_argument(names, index)
             if explicit is not None:
-                return expression_arguments(explicit, constants)
-            arguments, unknown = expanded_keyword_arguments(node, constants, names)
-            if arguments:
-                return arguments
-            if unknown:
-                return unknown
-            return [(None, "")]
+                arguments = expression_arguments(explicit, constants)
+            else:
+                arguments, unknown = expanded_keyword_arguments(node, constants, names)
+                if arguments:
+                    pass
+                elif unknown:
+                    arguments = unknown
+                else:
+                    arguments = [(None, "")]
+            if class_attributes and isinstance(explicit, python_ast.Attribute) and all(value is None for value, _ in arguments):
+                class_name = explicit.value.id if isinstance(explicit.value, python_ast.Name) and explicit.value.id not in {"self", "cls"} else None
+                values = sorted({
+                    value for owner, value in class_attribute_values.get(explicit.attr, set())
+                    if class_name is None or owner == class_name
+                })
+                if values:
+                    return [(value, expression_text(explicit)) for value in values]
+            return arguments
 
         def scalar_argument(names, index, label):
             explicit = explicit_argument(names, index)
-            if explicit is not None:
+            if explicit is not None and not isinstance(explicit, EvaluatedExpression):
                 return _python_expression(explicit, constants)
-            arguments, unknown = expanded_keyword_arguments(node, constants, names)
+            if explicit is not None:
+                arguments, unknown = expression_arguments(explicit, constants), []
+            else:
+                arguments, unknown = expanded_keyword_arguments(node, constants, names)
             if arguments:
                 values = list(dict.fromkeys(value for value, _ in arguments if value is not None))
                 unresolved = [expression for value, expression in arguments if value is None]
@@ -6820,39 +7030,53 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return None, ""
 
         for api in sorted(hf_apis):
-            repositories = alternative_argument({"repo_id", "model_id", "pretrained_model_name_or_path"}, 0)
+            repository_names = {
+                "load_dataset": {"path", "repo_id"},
+                "create_model_from_pretrained": {"model_name"},
+            }.get(api, {"repo_id", "model_id", "pretrained_model_name_or_path"})
+            repositories = alternative_argument(repository_names, 0, class_attributes=True)
             if all(repository and repository.startswith((".", "/")) for repository, _ in repositories):
                 continue
             filenames = alternative_argument({"filename", "path"}, 1) if api == "hf_hub_download" else [(None, "")]
             subfolders = alternative_argument({"subfolder"}, -1) if api == "hf_hub_download" else [("", "")]
             subfolders = [(subfolder, expression) if expression else ("", expression) for subfolder, expression in subfolders]
+            endpoints = alternative_argument({"endpoint"}, -1)
+            endpoints = [(endpoint, expression) if expression else ("https://huggingface.co", expression) for endpoint, expression in endpoints]
             revision, revision_expression = scalar_argument({"revision", "commit_hash", "commit"}, -1, "revision")
             repo_type, repo_type_expression = scalar_argument({"repo_type"}, len(node.args), "repository type")
             _fail(repo_type is not None or not repo_type_expression, f"unresolved Hugging Face repository type for {path}:{repo_type_expression}")
-            repo_type = repo_type or "model"
+            repo_type = repo_type or ("dataset" if api == "load_dataset" else "model")
             prefixes = {"model": "", "dataset": "datasets/", "space": "spaces/"}
             _fail(repo_type in prefixes, f"unsupported Hugging Face repository type for {path}:{repo_type}")
             for repository, expression in repositories:
                 if repository and repository.startswith((".", "/")):
                     continue
-                resolution_key = f"{path}:{api}:{node.lineno}:{node.col_offset}:{expression}:{revision_expression}"
+                repository_identity = repository
+                if api == "create_model_from_pretrained" and repository:
+                    if not repository.startswith("hf-hub:"):
+                        continue
+                    repository_identity = repository.removeprefix("hf-hub:")
+                resolution_key = f"{path}:{api}:{target.lineno}:{target.col_offset}:{expression}:{revision_expression}"
                 resolved_revision = revision or (resolved_revisions or {}).get(resolution_key)
                 for filename, filename_expression in filenames:
                     for subfolder, subfolder_expression in subfolders:
-                        url = None
-                        if repository and resolved_revision:
-                            if api == "hf_hub_download":
-                                if filename and subfolder is not None:
-                                    relative_path = posixpath.join(subfolder, filename) if subfolder else filename
-                                    url = f"https://huggingface.co/{prefixes[repo_type]}{repository}/resolve/{resolved_revision}/{relative_path}"
-                            else:
-                                url = f"https://huggingface.co/{prefixes[repo_type]}{repository}/tree/{resolved_revision}"
-                        url = url or (resolved_urls or {}).get(resolution_key)
-                        download_results[(node, "huggingface", api, expression, filename_expression, subfolder_expression, resolved_revision, url)] = {
-                            "url": url, "expression": expression, "offset": (node.lineno, node.col_offset),
-                            "revision": resolved_revision, "revision_expression": revision_expression,
-                            "resolution_key": resolution_key, "kind": "file" if api == "hf_hub_download" else "snapshot",
-                        }
+                        for endpoint, endpoint_expression in endpoints:
+                            url = None
+                            if repository_identity and resolved_revision and endpoint is not None:
+                                encoded_revision = quote(resolved_revision, safe="")
+                                if api == "hf_hub_download":
+                                    if filename and subfolder is not None:
+                                        relative_path = f"{subfolder}/{filename}" if subfolder else filename
+                                        url = f"{endpoint}/{prefixes[repo_type]}{repository_identity}/resolve/{encoded_revision}/{quote(relative_path)}"
+                                else:
+                                    url = f"{endpoint}/{prefixes[repo_type]}{repository_identity}/tree/{encoded_revision}"
+                            url = url or (resolved_urls or {}).get(resolution_key)
+                            download_results[(target, "huggingface", api, expression, filename_expression, subfolder_expression, endpoint_expression, resolved_revision, url)] = {
+                                "url": url, "expression": expression, "offset": (target.lineno, target.col_offset),
+                                "revision": resolved_revision, "revision_expression": revision_expression,
+                                "resolution_key": resolution_key, "kind": "file" if api == "hf_hub_download" else "snapshot",
+                                "api": api,
+                            }
 
     def visit_expression(node: python_ast.AST, constants: ScopeState) -> None:
         if isinstance(node, python_ast.Call):
@@ -7135,6 +7359,10 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 for alias in node.names:
                     if alias.name == "*":
                         module = node.module or ""
+                        if module in huggingface_star_exports:
+                            for export in huggingface_star_exports[module]:
+                                constants[export] = ("hf-callable", module, export)
+                            continue
                         exports = http_star_exports.get(module)
                         if exports is None:
                             constants[unknown_star_binding] = True
@@ -7152,11 +7380,17 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                         target_name = alias.asname or alias.name
                         module = node.module or ""
                         attribute = alias.name
-                    if module.split(".", 1)[0] in {"requests", "httpx", "urllib", "functools", "importlib"}:
+                    if isinstance(node, python_ast.Import) and module == "queue":
+                        marker = ("non-http-alias", module, attribute)
+                    elif isinstance(node, python_ast.ImportFrom) and module == "queue" and f"queue.{attribute}" in non_http_constructors:
+                        marker = ("non-http-constructor", f"queue.{attribute}", "")
+                    elif module.split(".", 1)[0] in {"requests", "httpx", "urllib", "functools", "importlib"}:
                         marker = ("http-alias", module, attribute)
-                    elif isinstance(node, python_ast.Import) and module.split(".", 1)[0] == "huggingface_hub":
+                    elif isinstance(node, python_ast.Import) and module in huggingface_namespaces:
                         marker = ("hf-namespace", module, "")
-                    elif isinstance(node, python_ast.ImportFrom) and module == "huggingface_hub" and attribute in huggingface_apis:
+                    elif isinstance(node, python_ast.ImportFrom) and module == "huggingface_hub" and attribute == "file_download":
+                        marker = ("hf-namespace", "huggingface_hub.file_download", "")
+                    elif isinstance(node, python_ast.ImportFrom) and module in huggingface_namespaces and attribute in huggingface_apis:
                         marker = ("hf-callable", module, attribute)
                     else:
                         marker = None
@@ -7172,13 +7406,16 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     visit_target(target, constants)
                     assign(target, value, constants, source=node.value)
             elif isinstance(node, python_ast.AnnAssign):
+                non_http_annotation = known_non_http_annotation(node.annotation, constants)
                 if node.value is not None:
                     visit_expression(node.value, constants)
                     value = http_value(node.value, constants)
+                    if non_http_annotation and not reaching_http_markers(value) and not http_request_markers(value):
+                        value = non_http_value
                 else:
-                    value = None
+                    value = non_http_value if non_http_annotation else None
                 visit_target(node.target, constants)
-                if node.value is not None:
+                if node.value is not None or non_http_annotation:
                     assign(node.target, value, constants, source=node.value)
                 if not postponed_annotations and constants.scope.kind in {"module", "class"}:
                     visit_expression(node.annotation, constants)
@@ -8590,6 +8827,28 @@ def _check_container_base_inputs(build: dict[str, Any], build_execution: dict[st
         _fail(pin_invocation["executable_path"] == identity["docker_cli_path"] and pin_invocation["executable_digest"] == identity["docker_cli_digest"], f"local base pin executable mismatch for {entry['reference']}")
         _fail(pin_invocation["environment"] == build_execution["invocation"]["environment"] and pin_invocation["cwd"] == build_execution["invocation"]["cwd"], f"local base pin execution context mismatch for {entry['reference']}")
         _fail(execution["terminal"]["ended_monotonic_ns"] <= pin_invocation["started_monotonic_ns"] and pin_evidence["terminal"]["ended_monotonic_ns"] <= build_execution["invocation"]["started_monotonic_ns"], f"local base pin is not between inspection and build for {entry['reference']}")
+        for phase in ("pre", "post"):
+            proof = entry.get(f"{phase}_build_inspection")
+            _fail(isinstance(proof, dict), f"missing {phase}-build local base alias proof for {entry['reference']}")
+            alias_record = proof.get("execution")
+            _fail(isinstance(alias_record, dict) and build["runtime_executions"].get(f"base_pin_{phase}_{index}") == alias_record, f"{phase}-build local base alias census mismatch for {entry['reference']}")
+            expected_parent = build["parent_execution_id"] if phase == "pre" else build["execution"]["execution_id"]
+            alias_evidence = _check_execution(
+                {"execution": alias_record}, expected_parent,
+                acceptance_run_id=build["acceptance_run_id"], check_command=False,
+            )
+            alias_invocation = alias_evidence["invocation"]
+            _fail(alias_invocation["argv"][1:] == ["image", "inspect", "--format", "{{json .}}", expected_build_reference], f"{phase}-build local base alias argv mismatch for {entry['reference']}")
+            _fail(alias_invocation["executable_path"] == identity["docker_cli_path"] and alias_invocation["executable_digest"] == identity["docker_cli_digest"], f"{phase}-build local base alias executable mismatch for {entry['reference']}")
+            _fail(alias_invocation["environment"] == build_execution["invocation"]["environment"] and alias_invocation["cwd"] == build_execution["invocation"]["cwd"], f"{phase}-build local base alias context mismatch for {entry['reference']}")
+            alias_output = Path(proof["stdout_path"])
+            _fail(alias_output == Path(alias_evidence["terminal"]["stdout_path"]) and _file_digest(alias_output) == proof["stdout_digest"] == alias_evidence["terminal"]["stdout_digest"], f"{phase}-build local base alias output mismatch for {entry['reference']}")
+            alias_local = json.loads(alias_output.read_text())
+            _fail(alias_local == proof["local_inspection"] and alias_local.get("Id") == entry["image_config_digest"] and alias_local.get("RootFS", {}).get("Layers") == entry["diff_ids"], f"{phase}-build local base alias identity mismatch for {entry['reference']}")
+            if phase == "pre":
+                _fail(pin_evidence["terminal"]["ended_monotonic_ns"] <= alias_invocation["started_monotonic_ns"] and alias_evidence["terminal"]["ended_monotonic_ns"] <= build_execution["invocation"]["started_monotonic_ns"], f"pre-build local base alias proof is not between pin and build for {entry['reference']}")
+            else:
+                _fail(build_execution["terminal"]["ended_monotonic_ns"] <= alias_invocation["started_monotonic_ns"], f"post-build local base alias proof predates build completion for {entry['reference']}")
         if cache_execution is not None:
             invocation = cache_execution["invocation"]
             terminal = cache_execution["terminal"]

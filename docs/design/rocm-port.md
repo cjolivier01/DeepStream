@@ -421,9 +421,15 @@ explicit ordinal pairs, when present, must be complete and select the same
 manifested agent. Host-to-host-only activity, missing endpoints, and cross-device
 copies fail. Every accepted HIP API record must carry a
 successful return status. Async copies and memsets, and synchronous D2D memcpy,
-require exactly one matching correlation completion on the selected agent. API
-correlation claims are injective: duplicate correlation IDs and reuse of one
-completion by multiple API calls fail. `memory_copy` requires
+require exactly one matching correlation completion on the selected agent. Every
+accepted copy/memset API correlation claim is injective, including synchronous
+forms that need no completion: async/sync sharing, duplicate synchronous calls,
+and reuse of one completion by multiple API calls fail, while device records
+intentionally belonging to one API correlation are retained. Copy/memset API
+and completion correlation IDs must be positive integers; ordinals must be nonnegative integers. Canonical
+decimal strings are accepted only as `0` or nonzero digits without leading zeroes
+and normalize to integers, while booleans, floats, containers, signs, whitespace,
+and other spellings fail. `memory_copy` requires
 both endpoint IDs: H2D/D2H bind the selected GPU endpoint and require a manifested
 host agent at the other, D2D requires both endpoints to select that GPU, and
 memset requires its destination on that GPU. `Device` is memset-only; memcpy and
@@ -2196,10 +2202,14 @@ counted through a stub.
   serialization. Omit only verified legacy Docker config/manifest or declared
   uncompressed-layer compatibility blobs from the normalized layout, recording
   their identities and rejecting other unreferenced content. Legacy Docker
-  `id`/`parent` links must resolve without cycles. The empty scratch compatibility
-  config has no runtime `config` or `architecture`; accept it only as a referenced
-  parent of a validated legacy child, record it as `legacy-docker-scratch-config`,
-  and preserve the selected OCI manifest/config/diff IDs and payload during sealed
+  `id`/`parent` links must resolve without cycles and form exactly one ancestry
+  chain for the selected compatibility image, whose creation time and runtime
+  configuration must match the selected OCI config. Parentless non-scratch and
+  unrelated chains fail. Empty intermediate configs use
+  `legacy-docker-empty-config`; the parentless empty scratch config has no runtime
+  `config` or `architecture`, is accepted only as a referenced parent of a
+  validated legacy child, and is recorded as `legacy-docker-scratch-config`.
+  Preserve the selected OCI manifest/config/diff IDs and payload during sealed
   external `COPY --from` and `RUN --mount from=` builds. For a single-image
   hybrid archive whose OCI descriptor omits `platform`, infer linux/amd64 from
   the already matched Docker config and retain the original index digest and
@@ -2467,6 +2477,13 @@ explicitly, and inherited standard I/O descriptors have recorded evidence paths.
 close-on-exec behavior, while descriptor xattr and other mutations resolve
 through the same table. `futimens` and `futimes` timestamp mutations are captured
 through their emitted `utimensat` entries and resolved through that table.
+`futimesat` follows the final symlink and records pathname timestamp mutations.
+`access`/`faccessat`/`faccessat2` record metadata dependencies on followed targets
+unless `AT_SYMLINK_NOFOLLOW` is present, while `readlink`/`readlinkat` preserve the
+final link and use their supplied dirfd. Executable `readlink`/`readlinkat` calls
+on `/proc/self/exe` or `/proc/<pid>/exe` instead bind the returned executable target
+from the trace. Unknown successful pathname operations fail closed; `getcwd` only
+reports the already tracked process cwd.
 Successful closes related to an unfinished open are
 applied when that open resumes, even for previously unknown descriptors, so a
 closed result cannot be revived for `fchdir` or descriptor mutations and later
@@ -2636,12 +2653,19 @@ or misordered argument fails, including `--secret`, `--ssh`, `--cache-from`,
 `RUN --mount` permits only an explicit or default `bind` mount whose `from` is a
 proved external image, local stage, or the sealed build context. Persistent
 `cache`, `secret`, `ssh`, `tmpfs`, and other mount channels fail before either
-Docker build driver executes and during independent validation. Every external
+Docker build driver executes and during independent validation. `ADD` accepts
+only local context sources, including shell, JSON, ARG-expanded, and heredoc
+forms; HTTP(S), loopback URLs, Git-style, and every other nonlocal source fail
+before either driver executes and during independent validation. Every external
 image operand in `FROM`, `COPY --from`, `RUN --mount from=`, and the active
 frontend directive is rewritten in a separately sealed definition to a local
 alias derived from its proved manifest. An authenticated `docker tag
 <config-id> <manifest-alias>` execution creates each alias between inspection
-and build, so retagging the source name cannot change the selected image. The
+and build. Authenticated pre-build and post-build `docker image inspect`
+executions then prove that every generated alias still selects the proved
+config and ordered diff IDs, with post-build evidence parented to the build;
+missing, mistimed, or substituted proofs fail instead of accepting substituted
+output. The
 original definition/context paths and identities remain bound to source
 inventory, while sealed definition/context paths, entries, and digests bind the
 actual argv. Independent validation regenerates the sealed definition and
@@ -2701,7 +2725,10 @@ Captured `docker info` stdout must match the recorded daemon
 identity before remapping claims are trusted, and the runtime and detached
 inspection contain identical complete namespace snapshots.
 Directory mounts are recomputed with `_tree_identity` and applied with Docker
-directory-shadowing semantics before closure resolution. Every mounted ELF,
+directory-shadowing semantics before closure resolution. Read-only regular-file
+mounts are also sealed before launch, recording the original path and digest
+alongside the snapshot path and digest; post-run checks cover both identities,
+so a replace-and-restore writer cannot expose transient content. Every mounted ELF,
 including disconnected and cross-mount cycles, is inspected at its target-relative path; native inputs must be read-only and stale, shadowed, mutated, or unrecorded providers fail.
 Every `run.oci_runtime.execution` equals `run.execution`, and the confined
 driver execution equals `driver_confinement.driver.execution`. OCI launches join
@@ -2778,8 +2805,17 @@ repository, filename, repository type, subfolder, and revision arguments just
 like explicit arguments. Open mappings retain unresolved possibilities;
 conflicting static/unresolved repository types or revisions fail instead of
 being replaced by defaults or resolver entries, and resolvers cannot override
-statically known values. The tree API URL strips model/dataset/Space web
-prefixes correctly.
+statically known values. `datasets.load_dataset` requires an immutable revision
+and dataset snapshot evidence. OpenCLIP `create_model_from_pretrained` parses
+`hf-hub:` repository forms as model snapshots with the same revision proof,
+including the tracked eval-set, PCB conversion, and text-embedder call sites.
+File URLs follow `hf_hub_url` identity: filename/subfolder paths and revisions
+are percent-encoded, explicit endpoint mirrors are preserved, and unencoded
+assets cannot satisfy encoded URLs. `functools.partial` retains the underlying
+API and evidence kind even when invoked with zero arguments. Importlib,
+`__import__`, supported star exports, and `huggingface_hub.file_download`
+imports preserve callable identity. The tree API URL strips model/dataset/Space
+web prefixes correctly.
 
 Generic HTTP discovery handles `url=`/`uri=` keywords, request-method
 positional URLs, common session/client forms, and imported requests/httpx/
@@ -2822,6 +2858,15 @@ request object's expression; known non-request `send` arguments remain excluded.
 A literal request URL is pinned: an equal callsite resolver entry is redundant but
 accepted, while a contradictory entry fails. Dynamic request URLs retain the
 outer call expression in their callsite-specific resolver keys.
+`requests.Session.prepare_request` and synchronous/asynchronous
+`httpx.Client.build_request` return the same typed request values, including
+through bound and unbound method aliases. `urllib.request.build_opener` produces
+an `OpenerDirector` marker; direct, chained, aliased, and unbound `open` calls
+accept literal, dynamic, or `Request` inputs and the `fullurl=` keyword.
+Constructor-identified and annotated `queue.Queue` values are non-HTTP across
+method scopes, including tracked `_input_queue` attributes and `.put`/`.get`/
+`.send`; annotated genuine `self.session` and `self.client` receivers retain
+their HTTP coverage.
 Mixed bound/unbound `request`/`get`/`stream` calls use receiver compatibility rather
 than arity, preserving optional arguments. Method-first handling applies to
 `request` and proven HTTPX `stream` receivers, while URL-first wrappers retain
