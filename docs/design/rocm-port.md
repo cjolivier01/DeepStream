@@ -419,10 +419,14 @@ association cannot default to GPU 0. Named and numeric device-to-device forms
 are accepted only with both source and destination ordinals, and both must
 select the same manifested agent; host-to-host-only activity, missing endpoints,
 and cross-device copies fail. Every accepted HIP API record must carry a
-successful return status. Async copies and memsets additionally require one
-matching correlation record on the selected agent with a successful status and
-completed device-side timestamps; failed API calls and missing or incomplete
-async activity fail.
+successful return status. Async copies and memsets additionally require exactly
+one matching correlation completion on the selected agent: `memory_copy` uses
+direction-appropriate `src_agent_id`/`dst_agent_id` validation, while
+`kernel_dispatch` covers kernel-backed operations. Both forms bind the HIP call's
+worker thread and require completed device-side timestamps no earlier than the
+call. Present completion statuses accept only supported integer/string success
+values; booleans, floats, and other objects fail, as do duplicate, ambiguous,
+failed, missing, or incomplete completions.
 The CUPTI document contains `format`, `metadata`
 (`hostname`, `machine_id`, `pid`, `init_time`, `fini_time`), `devices` (`uuid`,
 `architecture`, `marketing_name`, `pci_bdf`), and `records` (`kind`,
@@ -2417,9 +2421,10 @@ intermediate symlink before applying `..`, and same-inode symlink hard-link
 renames preserve both names. Process creation carries cwd
 ancestry across `fork`/`vfork`/`clone`/`clone3`; `CLONE_FS` shares subsequent
 cwd changes, other children receive a copy, and unknown relative ancestry fails
-closed. Pending process creation captures clone-time inheritance, with immutable
+closed. Unambiguous pending process creation captures inheritance, with immutable
 snapshots for non-sharing children that are rebased across directory renames.
-Exec and close-range unshare separate tables at syscall entry and restore the
+An interleaved mutation of a descriptor table that a pending non-sharing process
+creation may copy fails closed. Exec and close-range unshare separate tables at syscall entry and restore the
 pre-attempt state on failure without erasing earlier separation. Descriptor-only syscalls are traced
 explicitly, and inherited standard I/O descriptors have recorded evidence paths.
 `fchdir` updates the shared

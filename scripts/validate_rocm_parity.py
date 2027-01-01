@@ -934,17 +934,43 @@ def _parse_rocprof_activity(document: dict[str, Any], device: dict[str, Any], ho
         if operation in {"hipMemcpyAsync", "hipMemsetAsync"}:
             correlation = record["correlation_id"]["internal"]
             activities = [
-                activity
-                for key in ("memcpy", "memset")
-                for activity in tool["buffer_records"].get(key, [])
+                (kind, activity)
+                for kind in ("memory_copy", "kernel_dispatch")
+                for activity in tool["buffer_records"].get(kind, [])
                 if activity.get("correlation_id", {}).get("internal") == correlation
             ]
-            _fail(len(activities) == 1, f"rocprofiler async activity completion missing for {operation}:{correlation}")
-            activity = activities[0]
-            _fail(activity.get("agent_id") == agent["id"], f"rocprofiler async activity agent mismatch for {operation}:{correlation}")
-            _fail(activity.get("status", activity.get("retval", 0)) in {0, "0", "hipSuccess", "SUCCESS", "COMPLETE", "completed"}, f"rocprofiler async activity failed for {operation}:{correlation}")
-            _fail(isinstance(activity.get("start_timestamp"), int) and isinstance(activity.get("end_timestamp"), int) and activity["start_timestamp"] <= activity["end_timestamp"], f"rocprofiler async activity incomplete for {operation}:{correlation}")
-            ended = activity["end_timestamp"]
+            _fail(bool(activities), f"rocprofiler async activity completion missing for {operation}:{correlation}")
+            _fail(len(activities) == 1, f"rocprofiler async activity completion ambiguous for {operation}:{correlation}")
+            activity_kind, activity = activities[0]
+            activity_thread = _activity_process_id(activity.get("thread_id"), "rocprofiler async activity")
+            _fail(activity_thread == thread_id, f"rocprofiler async activity thread mismatch for {operation}:{correlation}")
+            if activity_kind == "memory_copy":
+                source = _agent_handle(activity.get("src_agent_id"))
+                destination = _agent_handle(activity.get("dst_agent_id"))
+                if copy_kind in {"HostToDevice", "hipMemcpyHostToDevice", "1", "Device"}:
+                    agent_matches = destination == selected_handle
+                elif copy_kind in {"DeviceToHost", "hipMemcpyDeviceToHost", "2"}:
+                    agent_matches = source == selected_handle
+                else:
+                    agent_matches = source == selected_handle and destination == selected_handle
+                _fail(agent_matches, f"rocprofiler async activity agent mismatch for {operation}:{correlation}")
+            else:
+                dispatch_info = activity.get("dispatch_info")
+                _fail(isinstance(dispatch_info, dict) and dispatch_info.get("agent_id") == agent["id"], f"rocprofiler async activity agent mismatch for {operation}:{correlation}")
+            for status_key in ("status", "retval"):
+                if status_key not in activity:
+                    continue
+                status = activity[status_key]
+                _fail(isinstance(status, (int, str)) and not isinstance(status, bool) and status in {0, "0", "hipSuccess", "SUCCESS", "COMPLETE", "completed"}, f"rocprofiler async activity failed for {operation}:{correlation}")
+            started = activity.get("start_timestamp")
+            activity_ended = activity.get("end_timestamp")
+            _fail(
+                isinstance(started, int) and not isinstance(started, bool)
+                and isinstance(activity_ended, int) and not isinstance(activity_ended, bool)
+                and record["start_timestamp"] <= started <= activity_ended,
+                f"rocprofiler async activity incomplete for {operation}:{correlation}",
+            )
+            ended = activity_ended
         records.append({
             "kind": "copy",
             "operation": operation,
@@ -4884,6 +4910,16 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return next(iter(possibilities))
         return ReachingValues(possibilities)
 
+    non_http_value = ("non-http", "", "")
+    fallback_http_namespace = "<fallback>"
+
+    def has_non_http_marker(value):
+        candidates = value.values if isinstance(value, ReachingValues) else (value,)
+        return any(candidate == non_http_value for candidate in candidates)
+
+    def known_non_http_value(value):
+        return isinstance(value, str) or value == non_http_value
+
     def scope_bindings(body):
         bindings = set()
         globals_ = set()
@@ -4903,6 +4939,26 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             def visit_NamedExpr(self, node):
                 bindings.add(node.target.id)
                 self.visit(node.value)
+
+            def visit_ExceptHandler(self, node):
+                if node.name:
+                    bindings.add(node.name)
+                self.generic_visit(node)
+
+            def visit_MatchAs(self, node):
+                if node.name:
+                    bindings.add(node.name)
+                self.generic_visit(node)
+
+            def visit_MatchStar(self, node):
+                if node.name:
+                    bindings.add(node.name)
+                self.generic_visit(node)
+
+            def visit_MatchMapping(self, node):
+                if node.rest:
+                    bindings.add(node.rest)
+                self.generic_visit(node)
 
             def visit_Import(self, node):
                 for alias in node.names:
@@ -5124,7 +5180,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         name = node.id if isinstance(node, python_ast.Name) else node.attr if isinstance(node, python_ast.Attribute) else ""
         return name.lower() in {"client_config", "session_config"} or name.lower().endswith("_config")
 
-    def http_receiver_fallback(node: python_ast.AST) -> bool:
+    def http_receiver_syntax(node: python_ast.AST) -> bool:
         if isinstance(node, python_ast.Name):
             return http_receiver_name(node.id)
         if isinstance(node, python_ast.Attribute):
@@ -5133,10 +5189,22 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 return True
             return http_receiver_name(node.attr)
         if isinstance(node, python_ast.Subscript):
-            return http_receiver_fallback(node.value)
+            return http_receiver_syntax(node.value)
         if isinstance(node, python_ast.Call):
-            return http_receiver_fallback(node.func)
+            return http_receiver_syntax(node.func)
         return False
+
+    def http_receiver_fallback(node: python_ast.AST, constants: ScopeState) -> bool:
+        if isinstance(node, python_ast.Name):
+            values = possible_expression_values(node, constants)
+            if values and all(known_non_http_value(value) for value in values):
+                return False
+        return http_receiver_syntax(node)
+
+    def http_fallback_receiver(node: python_ast.AST, constants: ScopeState, api: str) -> bool:
+        return http_receiver_fallback(node, constants) or (
+            api == "stream" and isinstance(node, python_ast.Call) and not http_config_name(node)
+        )
 
     def httpx_stream_marker(marker) -> bool:
         return marker[1] in {"httpx", "httpx._api", "httpx.Client", "httpx.AsyncClient"} or marker[1].startswith("httpx._api.")
@@ -5204,6 +5272,11 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             offset = 1 if marker[0] == "http-unbound-method" else 0
             proven_httpx = api == "stream" and proven_httpx_stream_receiver(stream_receiver, constants)
             if api in methods:
+                if api == "stream" and marker[1] == fallback_http_namespace:
+                    interpretations.add((url_first_stream_api, offset))
+                    if ambiguous_stream_method_first(node, offset, constants):
+                        interpretations.add((api, offset))
+                    continue
                 if api == "stream" and not httpx_stream_marker(marker):
                     api = url_first_stream_api
                 elif api == "stream" and not proven_httpx:
@@ -5215,8 +5288,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return interpretations
         if not interpretations and syntactic_api in {"urlretrieve", "urlopen"}:
             interpretations.add((syntactic_api, 0))
-        factory_stream = isinstance(node.func, python_ast.Attribute) and syntactic_api == "stream" and isinstance(node.func.value, python_ast.Call) and not http_config_name(node.func.value)
-        if isinstance(node.func, python_ast.Attribute) and not interpretations and (http_receiver_fallback(node.func.value) or factory_stream):
+        if isinstance(node.func, python_ast.Attribute) and not interpretations and http_fallback_receiver(node.func.value, constants, syntactic_api):
             receiver = python_ast.unparse(node.func.value)
             offset = 1 if receiver in supported_constructors else 0
             if syntactic_api == "stream" and not syntactic_proven_httpx:
@@ -5297,6 +5369,15 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return http_constructor_references(node.body, constants) | http_constructor_references(node.orelse, constants)
         return set()
 
+    def definite_non_http_expression(node: python_ast.AST) -> bool:
+        if isinstance(node, python_ast.Constant):
+            return not isinstance(node.value, str)
+        if isinstance(node, (python_ast.List, python_ast.Tuple, python_ast.Dict, python_ast.Set)):
+            return True
+        return isinstance(node, python_ast.Call) and isinstance(node.func, python_ast.Name) and node.func.id in {
+            "bool", "bytearray", "bytes", "complex", "dict", "float", "frozenset", "int", "list", "set", "str", "tuple",
+        }
+
     def http_value(node: python_ast.AST, constants: ScopeState) -> Any:
         if isinstance(node, python_ast.IfExp):
             return reaching_values(http_value(node.body, constants), http_value(node.orelse, constants))
@@ -5304,20 +5385,25 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if constructors:
             return reaching_values(*constructors)
         if isinstance(node, python_ast.Name):
+            value = constants.get(node.id)
             markers = http_named_markers(node, constants)
             if markers:
                 return reaching_values(*markers)
+            if has_non_http_marker(value):
+                return value
         elif isinstance(node, python_ast.Attribute):
             constructors = http_constructor_attribute(node, constants)
             if constructors:
                 return reaching_values(*constructors)
             markers = http_attribute(node, constants)
-            if not markers and isinstance(node.value, python_ast.Call) and node.attr in http_methods and http_receiver_fallback(node.value):
-                return "http-alias", "httpx.Client", node.attr
+            if not markers and node.attr in http_methods and http_fallback_receiver(node.value, constants, node.attr):
+                return "http-alias", fallback_http_namespace, node.attr
             if markers:
                 if node.attr == "stream" and isinstance(node.value, (python_ast.Name, python_ast.IfExp)) and any(value is None for value in possible_expression_values(node.value, constants)):
                     return reaching_values(None, *markers)
                 return reaching_values(*markers)
+        if definite_non_http_expression(node):
+            return non_http_value
         return _python_expression(node, constants)[0]
 
     def possible_expression_values(node: python_ast.AST, constants: ScopeState) -> set[Any]:
@@ -5337,7 +5423,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         values = possible_expression_values(node, constants)
         if values and all(isinstance(value, tuple) and len(value) == 3 and value[0] == "http-alias" and value[1] in supported_constructors and not value[2] for value in values):
             return True
-        if values and all(isinstance(value, str) for value in values):
+        if values and all(known_non_http_value(value) for value in values):
             return False
         if not isinstance(node, (python_ast.Name, python_ast.IfExp)):
             markers = http_attribute(node, constants)
@@ -5362,8 +5448,9 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         for http_api, receiver_offset in http_apis:
             if http_api not in method_first_apis or len(node.args) <= receiver_offset + 1:
                 continue
-            method_values = possible_expression_values(node.args[receiver_offset], constants)
-            if method_values and (all(valid_http_method(method) for method in method_values) or any(value is None for value in method_values)):
+            method = node.args[receiver_offset]
+            method_values = possible_expression_values(method, constants)
+            if http_method_name(method) or (method_values and all(valid_http_method(value) for value in method_values)):
                 positional_methods.add(receiver_offset)
         clear_receivers = set()
         incompatible_receivers = set()
@@ -5376,10 +5463,6 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             elif compatibility is False:
                 incompatible_receivers.add(receiver_offset)
         for http_api, receiver_offset in sorted(http_apis):
-            if http_api == url_first_stream_api and any(api == "stream" for api, _ in http_apis):
-                values = possible_expression_values(node.args[receiver_offset], constants)
-                if not any(isinstance(value, str) for value in values):
-                    continue
             if clear_receivers and receiver_offset not in clear_receivers:
                 continue
             if receiver_offset in incompatible_receivers:
@@ -5487,6 +5570,29 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             scopes.append(scope)
         merge(scopes, constants)
 
+    def process_loop(node, constants: ScopeState) -> None:
+        incoming = copy_scope(constants)
+        head = copy_scope(constants)
+        prebind_loop(head, [*node.body, *node.orelse])
+        limit = max(16, 2 * len(list(python_ast.walk(node))))
+        for _ in range(limit):
+            before = copy_scope(head)
+            body_scope = copy_scope(head)
+            if isinstance(node, (python_ast.For, python_ast.AsyncFor)):
+                assign(node.target, None, body_scope)
+            process(node.body, body_scope)
+            next_head = copy_scope(body_scope)
+            merge([before, body_scope], next_head)
+            if next_head.values == before.values:
+                head = next_head
+                break
+            head = next_head
+        else:
+            _fail(False, f"Python loop analysis did not converge for {path}:{node.lineno}")
+        alternate = copy_scope(head)
+        process(node.orelse, alternate)
+        merge([incoming, head, alternate], constants)
+
     def process(body: list[python_ast.stmt], constants: ScopeState) -> None:
         for node in body:
             if isinstance(node, (python_ast.FunctionDef, python_ast.AsyncFunctionDef)):
@@ -5533,10 +5639,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             elif isinstance(node, python_ast.AnnAssign):
                 if node.value is not None:
                     visit_expression(node.value, constants)
-                    value = http_value(node.value, constants)
-                else:
-                    value = None
-                assign(node.target, value, constants)
+                    assign(node.target, http_value(node.value, constants), constants)
             elif isinstance(node, python_ast.AugAssign):
                 visit_expression(node.value, constants)
                 assign(node.target, None, constants)
@@ -5545,25 +5648,10 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 branch([node.body, node.orelse] if node.orelse else [node.body], constants, not node.orelse)
             elif isinstance(node, (python_ast.For, python_ast.AsyncFor)):
                 visit_expression(node.iter, constants)
-                incoming = copy_scope(constants)
-                scope = copy_scope(constants)
-                prebind_loop(scope, [*node.body, *node.orelse])
-                assign(node.target, None, scope)
-                process(node.body, scope)
-                alternate = copy_scope(scope)
-                merge([incoming, scope], alternate)
-                process(node.orelse, alternate)
-                merge([incoming, scope, alternate], constants)
+                process_loop(node, constants)
             elif isinstance(node, python_ast.While):
                 visit_expression(node.test, constants)
-                incoming = copy_scope(constants)
-                scope = copy_scope(constants)
-                prebind_loop(scope, [*node.body, *node.orelse])
-                process(node.body, scope)
-                alternate = copy_scope(scope)
-                merge([incoming, scope], alternate)
-                process(node.orelse, alternate)
-                merge([incoming, scope, alternate], constants)
+                process_loop(node, constants)
             elif isinstance(node, (python_ast.Try, getattr(python_ast, "TryStar", python_ast.Try))):
                 scopes = []
                 body_scope = copy_scope(constants)
@@ -6862,6 +6950,8 @@ def _check_container_base_inputs(build: dict[str, Any], build_execution: dict[st
         _fail(build["runtime_executions"].get(f"base_inspect_{index}") == entry["inspection_execution"], f"local base inspection census binding mismatch for {entry['reference']}")
         _fail(execution["invocation"]["argv"][1:] == ["image", "inspect", "--format", "{{json .}}", entry["reference"]], f"local base inspection argv mismatch for {entry['reference']}")
         _fail(execution["invocation"]["executable_path"] == identity["docker_cli_path"] and execution["invocation"]["executable_digest"] == identity["docker_cli_digest"], f"local base inspection executable mismatch for {entry['reference']}")
+        _fail(execution["invocation"]["environment"] == build_execution["invocation"]["environment"], f"local base inspection environment mismatch for {entry['reference']}")
+        _fail(execution["invocation"]["cwd"] == build_execution["invocation"]["cwd"], f"local base inspection cwd mismatch for {entry['reference']}")
         _fail(execution["terminal"]["ended_monotonic_ns"] <= build_execution["invocation"]["started_monotonic_ns"], f"local base proof is not pre-build for {entry['reference']}")
         output_path = Path(entry["inspection_stdout_path"])
         _fail(output_path == Path(execution["terminal"]["stdout_path"]) and _file_digest(output_path) == entry["inspection_stdout_digest"] == execution["terminal"]["stdout_digest"], f"local base inspection output binding mismatch for {entry['reference']}")

@@ -3522,6 +3522,8 @@ def _refresh_toolchains(data):
             and Path(version_execution["terminal_path"]).is_file()
             and json.loads(Path(version_execution["invocation_path"]).read_text()).get("source_commit") == data["evaluation_commit"]
             and json.loads(Path(version_execution["invocation_path"]).read_text()).get("source_tree_digest") == data["baseline_catalog"]["source_tree_digest"]
+            and Path(json.loads(Path(version_execution["invocation_path"]).read_text()).get("runner_path", "")).is_file()
+            and json.loads(Path(version_execution["invocation_path"]).read_text()).get("runner_digest") == "sha256:" + hashlib.sha256(Path(json.loads(Path(version_execution["invocation_path"]).read_text())["runner_path"]).read_bytes()).hexdigest()
             and toolchain.get("version_output") == version_output_path.read_text()
         )
         if reusable:
@@ -4213,8 +4215,8 @@ def test_redistribution_denied_asset_cannot_be_packaged():
         {"path": "restricted.bin", "digest": DIGEST},
         *({"path": entry["path"], "digest": entry["digest"]} for entry in package_metadata_entries()),
     ]
-    refresh_acceptance(data)
-    with pytest.raises(ParityError, match="redistribution denied"):
+    with pytest.raises(ParityError, match="redistribution.*denied"):
+        refresh_acceptance(data)
         validate_ledger(data)
 
 
@@ -5407,23 +5409,41 @@ def test_implicit_unshare_separates_cwd(tmp_path, flags):
     assert result["outputs"] == [str(outside / "escaped")]
 
 
-def test_nonsharing_delayed_clone_uses_clone_time_snapshot(tmp_path):
+def test_nonsharing_delayed_clone_descriptor_interleaving_fails_closed(tmp_path):
     method = tmp_path / "method"
     outside = tmp_path / "outside"
     method.mkdir()
     outside.mkdir()
     trace = tmp_path / "nonsharing-clone.strace"
     trace.write_text(
-        f'100 openat(AT_FDCWD, "{outside}", O_RDONLY|O_DIRECTORY) = 4\n'
-        f'100 openat(AT_FDCWD, "{method}", O_RDONLY|O_DIRECTORY) = 5\n'
+        f'100 openat(AT_FDCWD, "{method}", O_RDONLY|O_DIRECTORY) = 4\n'
+        f'100 openat(AT_FDCWD, "{outside}", O_RDONLY|O_DIRECTORY) = 5\n'
         '100 clone(child_stack=NULL, flags=CLONE_FILES|SIGCHLD) = 101\n'
         '100 clone(child_stack=NULL, flags=SIGCHLD <unfinished ...>\n'
         '101 dup2(5, 4) = 4\n'
         '102 openat(4, "escaped", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 6\n'
         '100 <... clone resumed>) = 102\n'
     )
-    result = read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
-    assert result["outputs"] == [str(outside / "escaped")]
+    with pytest.raises(ValueError, match="interleaved unfinished descriptor mutation"):
+        read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
+
+
+def test_unfinished_descriptor_mutation_before_clone_fails_closed(tmp_path):
+    method = tmp_path / "method"
+    outside = tmp_path / "outside"
+    method.mkdir()
+    outside.mkdir()
+    trace = tmp_path / "unfinished-before-clone.strace"
+    trace.write_text(
+        f'100 openat(AT_FDCWD, "{outside}", O_RDONLY|O_DIRECTORY) = 4\n'
+        f'100 openat(AT_FDCWD, "{method}", O_RDONLY|O_DIRECTORY) = 5\n'
+        '100 dup2(5, 4 <unfinished ...>\n'
+        '100 clone(child_stack=NULL, flags=SIGCHLD) = 101\n'
+        '100 <... dup2 resumed>) = 4\n'
+        '101 openat(4, "escaped", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 6\n'
+    )
+    with pytest.raises(ValueError, match="interleaved unfinished descriptor mutation"):
+        read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
 
 
 @pytest.mark.parametrize("kind", ["exec", "close_range"])
@@ -6354,6 +6374,11 @@ def _materialize_installs(data):
                 path.chmod(0o666)
             digest = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
             artifact["digest"] = digest
+            if artifact["file_type"] == "elf":
+                inspection = inspect_elf_bytes(path.read_bytes(), artifact["path"])
+                artifact["rpath"] = inspection["rpath"]
+                artifact["runpath"] = inspection["runpath"]
+                artifact["elf_needed"] = inspection["needed"]
             for record in data["build_records"]:
                 if record["backend"] == backend and artifact["path"] in record["artifact_digests"]:
                     record["artifact_digests"][artifact["path"]] = digest
@@ -11244,6 +11269,9 @@ def test_docker_syntax_preserves_token_and_stage_identity():
     continued = "FROM scr\\\natch\nCOPY --from=busy\\\nbox /etc/passwd /passwd\n"
     assert docker_external_image_references(continued) == ["busybox"]
     assert docker_stages(continued)[0]["image"] == "scratch"
+    assert docker_external_image_references("\ufeffFROM debian:12\n") == ["debian:12"]
+    continued_reference = "FROM scratch\nCOPY --from=parity-actual\\\n /usr/local/bin/deepstream-app /deepstream-app\n"
+    assert docker_external_image_references(continued_reference) == ["parity-actual"]
     spaced = "FROM scratch\nCOPY --from=busybox \\\n/etc/passwd /passwd\n"
     assert docker_external_image_references(spaced) == ["busybox"]
     mixed_case = "FROM scratch AS Base\nFROM base AS final\nCOPY --from=BASE /a /b\n"
@@ -11430,6 +11458,17 @@ def test_non_scratch_classic_build_requires_local_base_proof(tmp_path):
     )
     assert docker_external_image_references(mount_definition) == [base_reference, second_reference]
     child_reference = f"parity-local-child:{hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16]}"
+    inspection_variants = {}
+    for label, environment, cwd in (
+        ("environment", {"PATH": "/usr/bin:/bin", "DOCKER_CONTEXT": "default"}, child_context),
+        ("cwd", {"PATH": "/usr/bin:/bin"}, tmp_path),
+    ):
+        inspection_variants[label] = execute(
+            [base["runtime_identity"]["docker_cli_path"], "image", "inspect", "--format", "{{json .}}", base_reference],
+            cwd=cwd, evidence_root=tmp_path, execution_id=f"local-child-{label}-inspection",
+            acceptance_run_id="acceptance", parent_execution_id="driver", environment=environment,
+            source_commit=COMMIT, source_tree_digest=DIGEST,
+        )
     child = build_image_classic(
         context_path=child_context,
         definition_path=child_context / "Dockerfile",
@@ -11450,6 +11489,23 @@ def test_non_scratch_classic_build_requires_local_base_proof(tmp_path):
     assert len(child["local_base_inputs"]) == 1
     execution = validate_execution_record(child["execution"], acceptance_run_id="acceptance", parent_execution_id="driver")
     _check_container_base_inputs(child, execution)
+
+    def substitute_inspection(record):
+        candidate = copy.deepcopy(child)
+        inspection = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+        output = Path(inspection["terminal"]["stdout_path"])
+        entry = candidate["local_base_inputs"][0]
+        entry["inspection_execution"] = record
+        entry["inspection_stdout_path"] = str(output)
+        entry["inspection_stdout_digest"] = "sha256:" + hashlib.sha256(output.read_bytes()).hexdigest()
+        entry["local_inspection"] = json.loads(output.read_text())
+        candidate["runtime_executions"]["base_inspect_0"] = record
+        return candidate
+
+    with pytest.raises(ParityError, match="local base inspection environment mismatch"):
+        _check_container_base_inputs(substitute_inspection(inspection_variants["environment"]), execution)
+    with pytest.raises(ParityError, match="local base inspection cwd mismatch"):
+        _check_container_base_inputs(substitute_inspection(inspection_variants["cwd"]), execution)
     mismatched = copy.deepcopy(child)
     mismatched["local_base_inputs"][0]["local_inspection"]["Id"] = DIGEST
     with pytest.raises(ParityError, match="local base daemon identity mismatch"):
@@ -12092,7 +12148,7 @@ def test_rocprofiler_accepts_same_device_d2d_and_rejects_cross_device(copy_kind)
                     {"operation": 0, "thread_id": 101, "args": [{"name": "deviceId", "value": "0"}], "retval": 0, "correlation_id": {"internal": 0}, "start_timestamp": 1, "end_timestamp": 2},
                     {"operation": 1, "thread_id": 101, "args": [{"name": "kind", "value": copy_kind}, {"name": "srcDevice", "value": "0"}, {"name": "dstDevice", "value": "0"}], "retval": {"uint64_t_retval": 0}, "correlation_id": {"internal": 1}, "start_timestamp": 3, "end_timestamp": 4},
                 ],
-                "memcpy": [{"agent_id": {"handle": 1}, "correlation_id": {"internal": 1}, "start_timestamp": 4, "end_timestamp": 5, "status": "COMPLETE"}],
+                "memory_copy": [{"src_agent_id": {"handle": 1}, "dst_agent_id": {"handle": 1}, "thread_id": 101, "correlation_id": {"internal": 1}, "start_timestamp": 4, "end_timestamp": 5}],
                 "kernel_dispatch": [],
             },
             "kernel_symbols": [],
@@ -12120,10 +12176,179 @@ def test_rocprofiler_accepts_same_device_d2d_and_rejects_cross_device(copy_kind)
             failed["rocprofiler-sdk-tool"][0]["buffer_records"]["hip_api"][index]["retval"] = retval
             with pytest.raises(ParityError, match="rocprofiler HIP operation failed"):
                 _parse_rocprof_activity(failed, device, "test-host", "test-machine")
+    wrong_activity_agent = copy.deepcopy(document)
+    wrong_activity_agent["rocprofiler-sdk-tool"][0]["buffer_records"]["memory_copy"][0]["dst_agent_id"] = {"handle": 2}
+    with pytest.raises(ParityError, match="async activity agent mismatch"):
+        _parse_rocprof_activity(wrong_activity_agent, device, "test-host", "test-machine")
     incomplete = copy.deepcopy(document)
-    incomplete["rocprofiler-sdk-tool"][0]["buffer_records"]["memcpy"] = []
+    incomplete["rocprofiler-sdk-tool"][0]["buffer_records"]["memory_copy"] = []
     with pytest.raises(ParityError, match="async activity completion missing"):
         _parse_rocprof_activity(incomplete, device, "test-host", "test-machine")
+
+
+def _rocprof_async_fixture(copy_kind="HostToDevice", completion="memory_copy"):
+    def agent(handle, ordinal, uuid_value):
+        values = uuid_value.to_bytes(16, "little")
+        return {
+            "type": 2, "id": {"handle": handle}, "gpu_index": ordinal,
+            "uuid": {"bytes": {f"value{index}": value for index, value in enumerate(values)}},
+            "name": "gfx90a", "product_name": "AMD Test GPU",
+        }
+
+    device = {"uuid": "AMD-0x1234", "architecture": "gfx90a", "marketing_name": "AMD Test GPU"}
+    operation = "hipMemsetAsync" if copy_kind == "Device" else "hipMemcpyAsync"
+    arguments = [] if operation == "hipMemsetAsync" else [{"name": "kind", "value": copy_kind}]
+    if copy_kind in {"DeviceToDevice", "hipMemcpyDeviceToDevice", "3"}:
+        arguments.extend([{"name": "srcDevice", "value": "0"}, {"name": "dstDevice", "value": "0"}])
+    memory_copy = []
+    kernel_dispatch = []
+    if completion == "memory_copy":
+        source, destination = {
+            "HostToDevice": (99, 1),
+            "hipMemcpyHostToDevice": (99, 1),
+            "1": (99, 1),
+            "DeviceToHost": (1, 99),
+            "hipMemcpyDeviceToHost": (1, 99),
+            "2": (1, 99),
+            "Device": (0, 1),
+            "DeviceToDevice": (1, 1),
+            "hipMemcpyDeviceToDevice": (1, 1),
+            "3": (1, 1),
+        }[copy_kind]
+        memory_copy = [{
+            "size": 96, "kind": 10, "operation": 2, "bytes": 16,
+            "src_agent_id": {"handle": source}, "dst_agent_id": {"handle": destination},
+            "thread_id": 101, "correlation_id": {"internal": 1, "external": 0},
+            "start_timestamp": 4, "end_timestamp": 5, "stream_id": {"handle": 1},
+        }]
+    else:
+        kernel_dispatch = [{
+            "size": 192, "kind": 11, "operation": 2, "thread_id": 101,
+            "correlation_id": {"internal": 1, "external": 0}, "start_timestamp": 4, "end_timestamp": 5,
+            "dispatch_info": {"agent_id": {"handle": 1}, "kernel_id": 7, "dispatch_id": 1},
+            "stream_id": {"handle": 1},
+        }]
+    document = {
+        "rocprofiler-sdk-tool": [{
+            "metadata": {"node": {"hostname": "test-host", "machine_id": "test-machine"}, "pid": 100, "init_time": 0, "fini_time": 1000},
+            "agents": [agent(1, 0, 0x1234), agent(2, 1, 0x5678)],
+            "strings": {"buffer_records": [{"kind": "HIP_RUNTIME_API", "operations": ["hipSetDevice", operation]}]},
+            "buffer_records": {
+                "hip_api": [
+                    {"operation": 0, "thread_id": 101, "args": [{"name": "deviceId", "value": "0"}], "retval": {"uint64_t_retval": 0}, "correlation_id": {"internal": 0}, "start_timestamp": 1, "end_timestamp": 2},
+                    {"operation": 1, "thread_id": 101, "args": arguments, "retval": {"uint64_t_retval": 0}, "correlation_id": {"internal": 1}, "start_timestamp": 3, "end_timestamp": 4},
+                ],
+                "memory_copy": memory_copy,
+                "kernel_dispatch": kernel_dispatch,
+            },
+            "kernel_symbols": [{"kernel_id": 7, "kernel_name": "async_completion_kernel"}],
+        }],
+    }
+    return device, document
+
+
+@pytest.mark.parametrize("copy_kind,selected_field", [
+    ("HostToDevice", "dst_agent_id"),
+    ("1", "dst_agent_id"),
+    ("DeviceToHost", "src_agent_id"),
+    ("2", "src_agent_id"),
+    ("Device", "dst_agent_id"),
+])
+def test_rocprofiler_accepts_real_memory_copy_completion(copy_kind, selected_field):
+    device, document = _rocprof_async_fixture(copy_kind)
+    _, records = _parse_rocprof_activity(document, device, "test-host", "test-machine")
+    assert len(records) == 1 and records[0]["ended_monotonic_ns"] == 5
+    wrong_agent = copy.deepcopy(document)
+    activity = wrong_agent["rocprofiler-sdk-tool"][0]["buffer_records"]["memory_copy"][0]
+    activity[selected_field] = {"handle": 2}
+    with pytest.raises(ParityError, match="async activity agent mismatch"):
+        _parse_rocprof_activity(wrong_agent, device, "test-host", "test-machine")
+    wrong_thread = copy.deepcopy(document)
+    wrong_thread["rocprofiler-sdk-tool"][0]["buffer_records"]["memory_copy"][0]["thread_id"] = 102
+    with pytest.raises(ParityError, match="async activity thread mismatch"):
+        _parse_rocprof_activity(wrong_thread, device, "test-host", "test-machine")
+
+
+def test_rocprofiler_accepts_kernel_backed_async_completion():
+    device, document = _rocprof_async_fixture(completion="kernel_dispatch")
+    _, records = _parse_rocprof_activity(document, device, "test-host", "test-machine")
+    assert [(record["kind"], record["ended_monotonic_ns"]) for record in records] == [("copy", 5), ("kernel", 5)]
+    assert records[1]["operation"] == "async_completion_kernel"
+    unrelated = copy.deepcopy(document)
+    unrelated["rocprofiler-sdk-tool"][0]["buffer_records"]["kernel_dispatch"][0]["correlation_id"]["internal"] = 2
+    with pytest.raises(ParityError, match="async activity completion missing"):
+        _parse_rocprof_activity(unrelated, device, "test-host", "test-machine")
+    wrong_agent = copy.deepcopy(document)
+    wrong_agent["rocprofiler-sdk-tool"][0]["buffer_records"]["kernel_dispatch"][0]["dispatch_info"]["agent_id"] = {"handle": 2}
+    with pytest.raises(ParityError, match="async activity agent mismatch"):
+        _parse_rocprof_activity(wrong_agent, device, "test-host", "test-machine")
+    wrong_thread = copy.deepcopy(document)
+    wrong_thread["rocprofiler-sdk-tool"][0]["buffer_records"]["kernel_dispatch"][0]["thread_id"] = 102
+    with pytest.raises(ParityError, match="async activity thread mismatch"):
+        _parse_rocprof_activity(wrong_thread, device, "test-host", "test-machine")
+
+
+def test_rocprofiler_async_completion_rejects_ambiguity_and_unverified_legacy():
+    device, document = _rocprof_async_fixture()
+    _, kernel_document = _rocprof_async_fixture(completion="kernel_dispatch")
+    document["rocprofiler-sdk-tool"][0]["buffer_records"]["kernel_dispatch"] = kernel_document["rocprofiler-sdk-tool"][0]["buffer_records"]["kernel_dispatch"]
+    with pytest.raises(ParityError, match="async activity completion ambiguous"):
+        _parse_rocprof_activity(document, device, "test-host", "test-machine")
+    duplicate = _rocprof_async_fixture()[1]
+    activities = duplicate["rocprofiler-sdk-tool"][0]["buffer_records"]["memory_copy"]
+    activities.append(copy.deepcopy(activities[0]))
+    with pytest.raises(ParityError, match="async activity completion ambiguous"):
+        _parse_rocprof_activity(duplicate, device, "test-host", "test-machine")
+    legacy = _rocprof_async_fixture()[1]
+    tool = legacy["rocprofiler-sdk-tool"][0]
+    activity = tool["buffer_records"].pop("memory_copy")[0]
+    activity["agent_id"] = {"handle": 1}
+    activity["status"] = "COMPLETE"
+    del activity["src_agent_id"], activity["dst_agent_id"]
+    tool["buffer_records"]["memcpy"] = [activity]
+    with pytest.raises(ParityError, match="async activity completion missing"):
+        _parse_rocprof_activity(legacy, device, "test-host", "test-machine")
+
+
+@pytest.mark.parametrize("field", ["status", "retval"])
+@pytest.mark.parametrize("value", [False, 0.0, True, 1, None, {}, [], {"uint64_t_retval": 0}, "FAILED"])
+def test_rocprofiler_async_status_requires_strict_success_types(field, value):
+    device, document = _rocprof_async_fixture()
+    document["rocprofiler-sdk-tool"][0]["buffer_records"]["memory_copy"][0][field] = value
+    with pytest.raises(ParityError, match="async activity failed"):
+        _parse_rocprof_activity(document, device, "test-host", "test-machine")
+
+
+@pytest.mark.parametrize("value", [0, "0", "hipSuccess", "SUCCESS", "COMPLETE", "completed"])
+def test_rocprofiler_async_status_accepts_supported_success_values(value):
+    device, document = _rocprof_async_fixture()
+    document["rocprofiler-sdk-tool"][0]["buffer_records"]["memory_copy"][0]["status"] = value
+    _parse_rocprof_activity(document, device, "test-host", "test-machine")
+
+
+def test_rocprofiler_async_status_checks_status_and_retval():
+    device, document = _rocprof_async_fixture()
+    activity = document["rocprofiler-sdk-tool"][0]["buffer_records"]["memory_copy"][0]
+    activity.update({"status": "COMPLETE", "retval": 0.0})
+    with pytest.raises(ParityError, match="async activity failed"):
+        _parse_rocprof_activity(document, device, "test-host", "test-machine")
+
+
+@pytest.mark.parametrize("field,value", [
+    ("start_timestamp", True),
+    ("end_timestamp", False),
+    ("start_timestamp", 4.0),
+    ("end_timestamp", 5.0),
+    ("start_timestamp", None),
+    ("end_timestamp", None),
+    ("start_timestamp", 6),
+    ("start_timestamp", 2),
+])
+def test_rocprofiler_async_completion_requires_complete_ordered_timestamps(field, value):
+    device, document = _rocprof_async_fixture()
+    document["rocprofiler-sdk-tool"][0]["buffer_records"]["memory_copy"][0][field] = value
+    with pytest.raises(ParityError, match="async activity incomplete"):
+        _parse_rocprof_activity(document, device, "test-host", "test-machine")
 
 
 def test_attach_workload_observation_authenticates_real_ancestry_and_lifetime(tmp_path):
@@ -14048,11 +14273,42 @@ def test_http_ambiguous_receivers_preserve_custom_stream_method():
     )
     _, downloads = _python_dynamic_inventory("ambiguous_stream_methods.py", source)
     assert [(download["url"], download["expression"]) for download in downloads] == [
+        (None, "M"),
         (None, "MODEL_URL"),
         (None, "U"),
+        (None, "M"),
         (None, "MODEL_URL"),
+        (None, "M"),
         (None, "MODEL_URL"),
     ]
+
+
+def test_http_deferred_ambiguous_streams_preserve_optional_url_first_evidence():
+    source = (
+        "import httpx\n"
+        "class Wrapper:\n"
+        "    pass\n"
+        "c = httpx.Client()\n"
+        "def cleanup():\n"
+        "    global c\n"
+        "    c = Wrapper()\n"
+        "cleanup()\n"
+        "c.stream(U, 'https://reviewed.example/global-optional')\n"
+        "def outer():\n"
+        "    c = httpx.Client()\n"
+        "    def cleanup_inner():\n"
+        "        nonlocal c\n"
+        "        c = Wrapper()\n"
+        "    cleanup_inner()\n"
+        "    c.stream(V, 'https://reviewed.example/nonlocal-optional')\n"
+    )
+    _, downloads = _python_dynamic_inventory("deferred_optional_urls.py", source)
+    assert {(download["url"], download["expression"]) for download in downloads} == {
+        (None, "U"),
+        ("https://reviewed.example/global-optional", "'https://reviewed.example/global-optional'"),
+        (None, "V"),
+        ("https://reviewed.example/nonlocal-optional", "'https://reviewed.example/nonlocal-optional'"),
+    }
 
 
 def test_http_factory_stream_preserves_url_first_expression():
@@ -14097,6 +14353,193 @@ def test_http_request_method_expression_does_not_become_url():
         (None, "MODEL_URL"),
         ("not a method", "'not a method'"),
     }
+
+
+def test_http_bound_fallback_methods_retain_url_first_semantics():
+    source = (
+        "class Wrapper:\n"
+        "    pass\n"
+        "client = Wrapper()\n"
+        "bound = client.stream\n"
+        "bound(PAYLOAD_URL, timeout)\n"
+        "def http_client_factory():\n"
+        "    return Wrapper()\n"
+        "factory_bound = http_client_factory().stream\n"
+        "factory_bound(FACTORY_URL, timeout)\n"
+        "def resolve():\n"
+        "    return Wrapper()\n"
+        "resolved_bound = resolve().stream\n"
+        "resolved_bound(RESOLVED_URL, timeout)\n"
+        "dotted = self.session.stream\n"
+        "dotted(DOTTED_URL, timeout)\n"
+        "clients = [Wrapper()]\n"
+        "subscript = clients[0].stream\n"
+        "subscript(SUBSCRIPT_URL, timeout)\n"
+        "factory_method = http_client_factory().stream\n"
+        "factory_method(get_method(), FACTORY_METHOD_URL)\n"
+    )
+    _, downloads = _python_dynamic_inventory("bound_fallback_methods.py", source)
+    assert [(download["url"], download["expression"]) for download in downloads] == [
+        (None, "PAYLOAD_URL"),
+        (None, "FACTORY_URL"),
+        (None, "RESOLVED_URL"),
+        (None, "DOTTED_URL"),
+        (None, "SUBSCRIPT_URL"),
+        (None, "FACTORY_METHOD_URL"),
+    ]
+
+
+def test_http_ambiguous_unions_preserve_optional_url_first_evidence():
+    source = (
+        "import httpx\n"
+        "import requests\n"
+        "class Wrapper:\n"
+        "    pass\n"
+        "client = httpx.Client() if flag else Wrapper()\n"
+        "client.stream(U, 'https://reviewed.example/optional')\n"
+        "client.stream('GET', STREAM_METHOD_URL)\n"
+        "fetch = requests.request if flag else requests.get\n"
+        "fetch(PAYLOAD_URL, timeout)\n"
+        "fetch(get_method(), METHOD_URL)\n"
+        "fetch('GET', LITERAL_METHOD_URL)\n"
+    )
+    _, downloads = _python_dynamic_inventory("ambiguous_optional_urls.py", source)
+    assert {(download["url"], download["expression"]) for download in downloads} == {
+        (None, "U"),
+        ("https://reviewed.example/optional", "'https://reviewed.example/optional'"),
+        (None, "STREAM_METHOD_URL"),
+        (None, "PAYLOAD_URL"),
+        (None, "timeout"),
+        (None, "METHOD_URL"),
+        (None, "LITERAL_METHOD_URL"),
+    }
+
+
+def test_http_loop_reaching_definitions_converge():
+    source = (
+        "import httpx\n"
+        "c = None\n"
+        "for item in [0, 1]:\n"
+        "    if item:\n"
+        "        c.get(FOR_URL)\n"
+        "    c = httpx.Client()\n"
+        "d = None\n"
+        "while condition:\n"
+        "    if ready:\n"
+        "        d.get(WHILE_URL)\n"
+        "    d = httpx.Client()\n"
+    )
+    _, downloads = _python_dynamic_inventory("loop_fixed_point.py", source)
+    assert [(download["url"], download["expression"]) for download in downloads] == [
+        (None, "FOR_URL"),
+        (None, "WHILE_URL"),
+    ]
+
+
+def test_http_bare_annotations_preserve_existing_clients():
+    source = (
+        "import httpx\n"
+        "c = httpx.Client()\n"
+        "c: object\n"
+        "c.get(MODULE_URL)\n"
+        "def fetch():\n"
+        "    c = httpx.Client()\n"
+        "    c: object\n"
+        "    c.get(FUNCTION_URL)\n"
+    )
+    _, downloads = _python_dynamic_inventory("bare_annotations.py", source)
+    assert [(download["url"], download["expression"]) for download in downloads] == [
+        (None, "MODULE_URL"),
+        (None, "FUNCTION_URL"),
+    ]
+
+
+@pytest.mark.parametrize("receiver", ["session", "client"])
+@pytest.mark.parametrize("value", ["{}", "dict()", "[]", "'text'", "None"])
+def test_http_known_non_http_values_do_not_invent_downloads(receiver, value):
+    source = f"{receiver} = {value}\n{receiver}.get(PAYLOAD_URL)\n"
+    _, downloads = _python_dynamic_inventory("known_non_http.py", source)
+    assert downloads == []
+
+
+def test_http_possible_clients_survive_non_http_unions_and_subscripts():
+    source = (
+        "import httpx\n"
+        "class Wrapper:\n"
+        "    pass\n"
+        "session = {} if flag else Wrapper()\n"
+        "session.stream(CUSTOM_URL, timeout)\n"
+        "client = {} if flag else httpx.Client()\n"
+        "client.get(HTTP_URL)\n"
+        "clients = [httpx.Client()]\n"
+        "bound = clients[0].get\n"
+        "bound(SUBSCRIPT_URL)\n"
+    )
+    _, downloads = _python_dynamic_inventory("possible_http_receivers.py", source)
+    assert [(download["url"], download["expression"]) for download in downloads] == [
+        (None, "CUSTOM_URL"),
+        (None, "HTTP_URL"),
+        (None, "SUBSCRIPT_URL"),
+    ]
+
+
+def test_http_exception_target_prebinds_function_scope():
+    source = (
+        "import requests\n"
+        "c = requests.Session()\n"
+        "def fetch():\n"
+        "    try:\n"
+        "        c.get(PAYLOAD_URL)\n"
+        "    except Exception as c:\n"
+        "        pass\n"
+    )
+    _, downloads = _python_dynamic_inventory("exception_binding.py", source)
+    assert downloads == []
+
+
+@pytest.mark.parametrize("pattern", ["c", "[*c]", "{**c}"])
+def test_http_match_capture_prebinds_function_scope(pattern):
+    source = (
+        "import requests\n"
+        "c = requests.Session()\n"
+        "def fetch(value):\n"
+        "    c.get(PAYLOAD_URL)\n"
+        "    match value:\n"
+        f"        case {pattern}:\n"
+        "            pass\n"
+    )
+    _, downloads = _python_dynamic_inventory("match_binding.py", source)
+    assert downloads == []
+
+
+def test_dynamic_fallback_inventory_requires_resolution_without_mapping_provenance(tmp_path):
+    source = (
+        "class Wrapper:\n"
+        "    pass\n"
+        "client = Wrapper()\n"
+        "bound = client.stream\n"
+        "bound(PAYLOAD_URL, timeout)\n"
+        "session = {}\n"
+        "session.get(MAPPING_URL)\n"
+    )
+    _test_git(tmp_path, "init", "-q")
+    _test_git(tmp_path, "config", "user.name", "Parity Test")
+    _test_git(tmp_path, "config", "user.email", "parity@example.invalid")
+    (tmp_path / "fetch.py").write_text(source)
+    _test_git(tmp_path, "add", "fetch.py")
+    _test_git(tmp_path, "commit", "-q", "-m", "dynamic fallback")
+    commit = _test_git(tmp_path, "rev-parse", "HEAD")
+    arguments = dict(
+        repository=tmp_path, commit=commit, gitlink_roots={},
+        owner_rules=[{"prefix": "", "component_id": "probe", "behavior_id": "probe/artifact"}],
+        frontend={"path": shutil.which("clang") or "/usr/bin/clang", "arguments": []},
+        dependency_locks={}, resolved_urls={}, runtime_inventory={}, offline_assets={},
+    )
+    with pytest.raises(ParityError, match="unresolved Python download URL for fetch.py:PAYLOAD_URL"):
+        _source_inventory(**arguments)
+    arguments["resolved_urls"] = {"fetch.py:PAYLOAD_URL": "https://example.invalid/payload.bin"}
+    with pytest.raises(ParityError, match="missing offline input asset for https://example.invalid/payload.bin"):
+        _source_inventory(**arguments)
 
 
 def test_http_aliases_reanalyze_module_and_converge_competing_writers():

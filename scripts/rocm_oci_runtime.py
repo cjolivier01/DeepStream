@@ -478,6 +478,7 @@ def _docker_heredocs(declaration: str) -> list[tuple[str, bool]]:
 
 
 def docker_logical_instructions(text: str) -> list[tuple[int, str, str]]:
+    text = text.removeprefix("\ufeff")
     instructions = []
     pending = None
     heredocs = []
@@ -514,14 +515,14 @@ def docker_logical_instructions(text: str) -> list[tuple[int, str, str]]:
             start, instruction, declaration = pending
             if not stripped or stripped.startswith("#"):
                 continue
-        trailing = len(stripped) - len(stripped.rstrip(escape))
+        fragment = content.rstrip() if continuing else declaration
+        trailing = len(fragment) - len(fragment.rstrip(escape))
         if trailing % 2:
-            fragment = stripped if continuing else declaration
             fragment = fragment[:-1]
             declaration = declaration + fragment if continuing else fragment
             pending = start, instruction, declaration
             continue
-        declaration = declaration + stripped if pending is not None else declaration
+        declaration = declaration + fragment if continuing else declaration
         pending = None
         instructions.append((start, instruction, declaration))
         if instruction in {"COPY", "RUN"}:
