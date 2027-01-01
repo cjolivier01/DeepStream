@@ -2696,9 +2696,10 @@ bound/unbound `request`/`get`/`stream` calls use receiver compatibility rather
 than arity, preserving optional arguments. Method-first handling applies to
 `request` and proven HTTPX `stream` receivers, while URL-first wrappers retain
 their first URL expression without inventing URLs from methods or optional
-values. Arbitrary valid HTTP method tokens, including custom methods and aliases,
-are supported. Method constants and unions including `TRACE` and `CONNECT`
-resolve without treating an HTTP verb as a download URL.
+values. Arbitrary valid HTTP method tokens, including unresolved or factory
+methods and aliases, are supported consistently for `request` and `stream`.
+Method constants and unions including `TRACE` and `CONNECT` resolve without
+treating an HTTP verb as a download URL.
 Docker info proof must finish no later than the launch it authenticates.
 Comprehension targets stay comprehension-local, loop-else bodies retain lexical
 parents, and methods and class-body lambdas skip every class namespace.

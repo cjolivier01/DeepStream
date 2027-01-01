@@ -13910,6 +13910,21 @@ def test_http_dynamic_urls_and_custom_stream_methods():
     )
     _, downloads = _python_dynamic_inventory("custom_stream_method.py", custom)
     assert [(download["url"], download["expression"]) for download in downloads] == [(None, "MODEL_URL")]
+    aliased = (
+        "from httpx import stream as fetch\n"
+        "from config import M\n"
+        "fetch(M, MODEL_URL)\n"
+        "fetch(get_method(), MODEL_URL)\n"
+    )
+    _, downloads = _python_dynamic_inventory("aliased_stream_method.py", aliased)
+    assert [(download["url"], download["expression"]) for download in downloads] == [(None, "MODEL_URL"), (None, "MODEL_URL")]
+    custom_request = (
+        "import requests\n"
+        "fetch = requests.request if flag else requests.get\n"
+        "fetch('PROPFIND', MODEL_URL)\n"
+    )
+    _, downloads = _python_dynamic_inventory("custom_request_method.py", custom_request)
+    assert [(download["url"], download["expression"]) for download in downloads] == [(None, "MODEL_URL")]
 
 
 def test_http_aliases_reanalyze_module_and_converge_competing_writers():
