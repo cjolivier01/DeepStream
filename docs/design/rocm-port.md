@@ -2417,8 +2417,10 @@ intermediate symlink before applying `..`, and same-inode symlink hard-link
 renames preserve both names. Process creation carries cwd
 ancestry across `fork`/`vfork`/`clone`/`clone3`; `CLONE_FS` shares subsequent
 cwd changes, other children receive a copy, and unknown relative ancestry fails
-closed. Descriptor-only syscalls are traced explicitly, and inherited standard
-I/O descriptors have recorded evidence paths. `fchdir` updates the shared
+closed. Delayed process completion preserves child cwd and descriptor state
+established before a parent `vfork` resume. Descriptor-only syscalls are traced
+explicitly, and inherited standard I/O descriptors have recorded evidence paths.
+`fchdir` updates the shared
 `CLONE_FS` cwd and establishes directory state; generic `unshare`, including
 `CLONE_NEWNS` and `CLONE_NEWUSER`, separates cwd and descriptor state.
 `close_range` applies range closing, unshare, and
@@ -2529,7 +2531,8 @@ annotations fail. Every non-scratch external stage base requires a sealed local
 OCI layout and a pre-build `docker image inspect` proving that the daemon's
 local config ID and ordered diff IDs equal that layout. `--pull=false` alone is
 not local-base or registry-confinement proof. The same proof covers external
-images named by `COPY --from` and `RUN --mount from=`. Dockerfile instructions
+images named by `COPY --from`, `RUN --mount from=`, and BuildKit `# syntax`
+frontend directives. Dockerfile instructions
 are parsed case-insensitively as logical lines with token-preserving
 continuations and quote/arithmetic/parameter/command-substitution-aware heredoc
 boundaries. Only nested `${` starts increase parameter-brace depth. Delimiters
@@ -2682,10 +2685,13 @@ and unaliased dotted imports bind their top-level module. General attributes
 propagate only through module/namespace receivers, so instance data lookups are
 not HTTP downloads. Dotted attributes, subscripts, and exact named factory
 receivers retain session/client calls without reinterpreting adapter, `__dict__`,
-or `client_config` data; real `httpx._api` functions remain in scope. Mixed
-bound/unbound `request`/`get` calls use receiver compatibility rather than arity,
-preserving optional arguments while resolving method constants and unions
-including `TRACE` and `CONNECT` without treating an HTTP verb as a download URL.
+or `client_config` data; real `httpx._api` functions remain in scope, and
+`http_client_factory`/`http_session_factory` forms are recognized. Conditional
+receivers containing constructors retain compatible instances. Mixed
+bound/unbound `request`/`get`/`stream` calls use receiver compatibility rather
+than arity, preserving optional arguments and method-first URLs while resolving
+method constants and unions including `TRACE` and `CONNECT` without treating an
+HTTP verb as a download URL.
 Docker info proof must finish no later than the launch it authenticates.
 Comprehension targets stay comprehension-local, loop-else bodies retain lexical
 parents, and methods and class-body lambdas skip every class namespace.

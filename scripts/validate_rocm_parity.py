@@ -5113,7 +5113,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         name = value.lower()
         if name in {"client", "clients", "session", "sessions", "http", "httpx", "requests", "urllib", "http_client", "http_session"}:
             return True
-        return re.fullmatch(r"(?:get|make|create|new|build)_(?:http_)?(?:client|session)(?:_factory)?|(?:client|session)_factory", name) is not None
+        return re.fullmatch(r"(?:get|make|create|new|build)_(?:http_)?(?:client|session)(?:_factory)?|(?:http_)?(?:client|session)_factory", name) is not None
 
     def http_receiver_fallback(node: python_ast.AST) -> bool:
         if isinstance(node, python_ast.Name):
@@ -5149,6 +5149,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         return interpretations
 
     http_methods = {"get", "post", "put", "patch", "delete", "head", "options", "request", "download", "stream", "urlretrieve", "urlopen"}
+    method_first_apis = {"request", "stream"}
     http_namespaces = {"requests", "requests.api", "requests.sessions", "httpx", "httpx._api", "urllib", "urllib.request"}
     supported_constructors = {"requests.Session", "requests.sessions.Session", "httpx.Client", "httpx.AsyncClient", "urllib.request.Session"}
 
@@ -5245,6 +5246,10 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         return {value}
 
     def receiver_compatibility(node: python_ast.AST, constants: ScopeState) -> bool | None:
+        if isinstance(node, python_ast.IfExp):
+            body = receiver_compatibility(node.body, constants)
+            alternate = receiver_compatibility(node.orelse, constants)
+            return body if body == alternate else None
         values = possible_expression_values(node, constants)
         if values and all(isinstance(value, tuple) and len(value) == 3 and value[0] == "http-alias" and value[1] in supported_constructors and not value[2] for value in values):
             return True
@@ -5270,17 +5275,17 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             load_results[node] = ((node.lineno, node.col_offset), python_ast.unparse(node.args[0]))
         http_apis = http_call(node, constants)
         methods = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"}
-        positional_requests = set()
+        positional_methods = set()
         for http_api, receiver_offset in http_apis:
-            if http_api != "request" or len(node.args) <= receiver_offset + 1:
+            if http_api not in method_first_apis or len(node.args) <= receiver_offset + 1:
                 continue
             method_values = possible_expression_values(node.args[receiver_offset], constants)
             if method_values and all(isinstance(method, str) and method.upper() in methods for method in method_values):
-                positional_requests.add(receiver_offset)
+                positional_methods.add(receiver_offset)
         clear_receivers = set()
         incompatible_receivers = set()
         for http_api, receiver_offset in http_apis:
-            if not receiver_offset or len(node.args) <= receiver_offset + (1 if http_api == "request" else 0):
+            if not receiver_offset or len(node.args) <= receiver_offset + (1 if http_api in method_first_apis else 0):
                 continue
             compatibility = receiver_compatibility(node.args[0], constants)
             if compatibility is True:
@@ -5292,13 +5297,13 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 continue
             if receiver_offset in incompatible_receivers:
                 continue
-            if http_api == "request" and positional_requests and receiver_offset not in positional_requests:
+            if http_api in method_first_apis and positional_methods and receiver_offset not in positional_methods:
                 continue
-            if http_api != "request" and receiver_offset in positional_requests:
+            if http_api not in method_first_apis and receiver_offset in positional_methods:
                 continue
             argument_node = next((keyword.value for keyword in node.keywords if keyword.arg in {"url", "uri"}), None)
             if argument_node is None:
-                index = (1 if http_api == "request" else 0) + receiver_offset
+                index = (1 if http_api in method_first_apis else 0) + receiver_offset
                 if 0 <= index < len(node.args):
                     argument_node = node.args[index]
             if argument_node is not None:

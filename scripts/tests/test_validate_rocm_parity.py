@@ -5407,6 +5407,25 @@ def test_implicit_unshare_separates_cwd(tmp_path, flags):
     assert result["outputs"] == [str(outside / "escaped")]
 
 
+def test_delayed_vfork_preserves_child_state(tmp_path):
+    method = tmp_path / "method"
+    outside = tmp_path / "outside"
+    method.mkdir()
+    outside.mkdir()
+    trace = tmp_path / "delayed-vfork.strace"
+    trace.write_text(
+        '100 vfork( <unfinished ...>\n'
+        f'101 openat(AT_FDCWD, "{outside}", O_RDONLY|O_DIRECTORY) = 3\n'
+        '101 fchdir(3) = 0\n'
+        '101 execve("/worker", ["worker"], NULL <unfinished ...>\n'
+        '100 <... vfork resumed>) = 101\n'
+        '101 <... execve resumed>) = 0\n'
+        '101 openat(AT_FDCWD, "escaped", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 4\n'
+    )
+    result = read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
+    assert result["outputs"] == [str(outside / "escaped")]
+
+
 def test_unfinished_descriptor_xattr_fails_closed(tmp_path):
     method = tmp_path / "method"
     outside = tmp_path / "outside"
@@ -11050,6 +11069,7 @@ def test_external_image_arguments_follow_stage_scope_and_heredocs():
 
 
 def test_docker_syntax_preserves_token_and_stage_identity():
+    assert docker_external_image_references("# syntax=debian:12\nFROM scratch\n") == ["debian:12"]
     quoted = 'FROM scratch\nRUN echo "<<EOF"\nCOPY --from=busybox /etc/passwd /passwd\nRUN echo done \\\nEOF\n'
     assert docker_external_image_references(quoted) == ["busybox"]
     continued = "FROM scr\\\natch\nCOPY --from=busy\\\nbox /etc/passwd /passwd\n"
@@ -13673,6 +13693,32 @@ def test_http_optional_arguments_and_receiver_namespaces():
     )
     _, downloads = _python_dynamic_inventory("mapping_receivers.py", mappings)
     assert downloads == []
+
+
+def test_http_factories_stream_and_conditional_receivers():
+    source = (
+        "import requests\n"
+        "import httpx\n"
+        "def http_client_factory():\n"
+        "    return requests.Session()\n"
+        "http_client_factory().get('https://example.invalid/client-factory.bin')\n"
+        "def http_session_factory():\n"
+        "    return requests.Session()\n"
+        "http_session_factory().get('https://example.invalid/session-factory.bin')\n"
+        "httpx._api.stream('GET', 'https://example.invalid/stream.bin')\n"
+        "s = requests.Session()\n"
+        "z_url = 'https://example.invalid/conditional-receiver.bin'\n"
+        "f = s.get if flag else requests.Session.get\n"
+        "f(s if other else requests.Session(), z_url)\n"
+    )
+    _, downloads = _python_dynamic_inventory("factory_and_stream.py", source)
+    assert {download["url"] for download in downloads} == {
+        "https://example.invalid/client-factory.bin",
+        "https://example.invalid/session-factory.bin",
+        "https://example.invalid/stream.bin",
+        "https://example.invalid/conditional-receiver.bin",
+    }
+    assert len(downloads) == 4
 
 
 def test_http_aliases_reanalyze_module_and_converge_competing_writers():

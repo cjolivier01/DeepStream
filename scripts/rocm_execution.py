@@ -866,9 +866,14 @@ def read_activity_trace(
             child = result.split()[0]
             if not child.isdigit() or int(child) <= 0:
                 raise ValueError(f"invalid child PID in activity trace: {line}")
+            if child in working_directories:
+                continue
             parent_context = working_directories[pid]
             working_directories[child] = parent_context if "CLONE_FS" in arguments else {"cwd": parent_context["cwd"]}
-            descriptor_tables[child] = descriptor_tables[pid] if "CLONE_FILES" in arguments else dict(descriptor_tables[pid])
+            if "CLONE_FILES" in arguments:
+                descriptor_tables[child] = descriptor_tables.get(child, descriptor_tables[pid])
+            else:
+                descriptor_tables.setdefault(child, dict(descriptor_tables[pid]))
             continue
         if syscall in {"execve", "execveat"} and strings:
             dirfd = _trace_arguments(arguments)[0].strip() if syscall == "execveat" else "AT_FDCWD"

@@ -681,6 +681,16 @@ def docker_external_image_references(text: str, build_args: Mapping[str, str] | 
     stages = docker_stages(text, build_args, require_resolved=True)
     stages_by_offset = {stage["offset"]: stage for stage in stages}
     references = [stage["image"] for stage in stages if stage["base"] is None and stage["image"] != "scratch"]
+    syntax_references = []
+    for match in re.finditer(r"(?im)^\s*#\s*syntax\s*=\s*(\S+)\s*$", text):
+        try:
+            tokens = shlex.split(match.group(1), posix=True)
+        except ValueError as error:
+            raise ValueError("invalid # syntax frontend reference") from error
+        if len(tokens) != 1:
+            raise ValueError("invalid # syntax frontend reference")
+        syntax_references.append(tokens[0])
+    references = [*syntax_references, *references]
     global_arguments: dict[str, str | None] = {}
     arguments: dict[str, str | None] = {}
     operands = []
