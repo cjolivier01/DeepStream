@@ -2418,8 +2418,9 @@ renames preserve both names. Process creation carries cwd
 ancestry across `fork`/`vfork`/`clone`/`clone3`; `CLONE_FS` shares subsequent
 cwd changes, other children receive a copy, and unknown relative ancestry fails
 closed. Pending process creation captures clone-time inheritance, with immutable
-snapshots for non-sharing children. Exec and close-range unshare separate tables
-at syscall entry and restore shared state on failure. Descriptor-only syscalls are traced
+snapshots for non-sharing children that are rebased across directory renames.
+Exec and close-range unshare separate tables at syscall entry and restore the
+pre-attempt state on failure without erasing earlier separation. Descriptor-only syscalls are traced
 explicitly, and inherited standard I/O descriptors have recorded evidence paths.
 `fchdir` updates the shared
 `CLONE_FS` cwd and establishes directory state; generic `unshare`, including
@@ -2533,10 +2534,9 @@ OCI layout and a pre-build `docker image inspect` proving that the daemon's
 local config ID and ordered diff IDs equal that layout. `--pull=false` alone is
 not local-base or registry-confinement proof. The same proof covers external
 images named by `COPY --from`, `RUN --mount from=`, and active BuildKit `# syntax`
-or `// syntax` directives in the initial directive region, including shebang,
-BOM, trailing-comment, and `// escape`/`// check` forms and `BUILDKIT_SYNTAX`
-overrides. The built-in `dockerfile.v0` sentinel requires no external frontend
-image. Dockerfile instructions
+or `// syntax` directives in the initial directive region, including an initial
+shebang, BOM, trailing-comment, and `// escape`/`// check` forms and
+`BUILDKIT_SYNTAX` overrides such as `dockerfile.v0`. Dockerfile instructions
 are parsed case-insensitively as logical lines with token-preserving
 continuations and quote/arithmetic/parameter/command-substitution-aware heredoc
 boundaries. Only nested `${` starts increase parameter-brace depth. Delimiters
@@ -2695,9 +2695,10 @@ receivers containing constructors retain compatible instances. Mixed
 bound/unbound `request`/`get`/`stream` calls use receiver compatibility rather
 than arity, preserving optional arguments. Method-first handling applies to
 `request` and proven HTTPX `stream` receivers, while URL-first wrappers retain
-their first URL argument without inventing URLs from methods or optional values.
-Method constants and unions including `TRACE` and `CONNECT` resolve without
-treating an HTTP verb as a download URL.
+their first URL expression without inventing URLs from methods or optional
+values. Arbitrary valid HTTP method tokens, including custom methods and aliases,
+are supported. Method constants and unions including `TRACE` and `CONNECT`
+resolve without treating an HTTP verb as a download URL.
 Docker info proof must finish no later than the launch it authenticates.
 Comprehension targets stay comprehension-local, loop-else bodies retain lexical
 parents, and methods and class-body lambdas skip every class namespace.

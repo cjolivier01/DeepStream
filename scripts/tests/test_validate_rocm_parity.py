@@ -5461,6 +5461,48 @@ def test_delayed_clone_unshare_is_not_relinked(tmp_path, kind):
     assert result["outputs"] == [str(outside / "escaped")]
 
 
+def test_pending_clone_snapshot_rebases_rename(tmp_path):
+    method = tmp_path / "method"
+    outside = tmp_path / "outside"
+    tree = method / "tree"
+    moved = outside / "tree"
+    tree.mkdir(parents=True)
+    outside.mkdir()
+    trace = tmp_path / "pending-clone-rename.strace"
+    trace.write_text(
+        f'100 openat(AT_FDCWD, "{tree}", O_RDONLY|O_DIRECTORY) = 20\n'
+        '100 clone(child_stack=NULL, flags=CLONE_FILES|SIGCHLD) = 101\n'
+        '100 clone(child_stack=NULL, flags=SIGCHLD <unfinished ...>\n'
+        f'101 rename("{tree}", "{moved}") = 0\n'
+        '102 openat(20, "escaped", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 6\n'
+        '100 <... clone resumed>) = 102\n'
+    )
+    result = read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
+    assert result["outputs"] == [str(moved / "escaped")]
+
+
+@pytest.mark.parametrize("flags", ["0", "CLOSE_RANGE_UNSHARE"])
+def test_failed_close_range_preserves_prior_unshare(tmp_path, flags):
+    method = tmp_path / "method"
+    outside = tmp_path / "outside"
+    method.mkdir()
+    outside.mkdir()
+    trace = tmp_path / f"failed-close-range-{flags}.strace"
+    trace.write_text(
+        f'100 openat(AT_FDCWD, "{method}", O_RDONLY|O_DIRECTORY) = 4\n'
+        '100 clone(child_stack=NULL, flags=CLONE_FILES|SIGCHLD <unfinished ...>\n'
+        '101 close_range(5, 5, CLOSE_RANGE_UNSHARE) = 0\n'
+        f'101 close_range(99, 98, {flags}) = -1 EINVAL\n'
+        f'101 openat(AT_FDCWD, "{outside}", O_RDONLY|O_DIRECTORY) = 5\n'
+        '100 <... clone resumed>) = 101\n'
+        '100 dup2(4, 5) = 5\n'
+        '101 fchdir(5) = 0\n'
+        '101 openat(AT_FDCWD, "escaped", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 6\n'
+    )
+    result = read_activity_trace(trace, method, initial_symlinks={}, initial_symlink_inodes={})
+    assert result["outputs"] == [str(outside / "escaped")]
+
+
 def test_delayed_vfork_preserves_child_state(tmp_path):
     method = tmp_path / "method"
     outside = tmp_path / "outside"
@@ -11158,7 +11200,8 @@ def test_docker_syntax_preserves_token_and_stage_identity():
     assert docker_external_image_references("// syntax=debian:12\nFROM scratch\n") == ["debian:12"]
     assert docker_external_image_references("#!/usr/bin/env dockerfile\n# syntax=debian:12\nFROM scratch\n") == ["debian:12"]
     assert docker_external_image_references("// escape=\\\n// syntax=debian:12\nFROM scratch\n") == ["debian:12"]
-    assert docker_external_image_references("# syntax=alpine:3.20\nFROM scratch\n", {"BUILDKIT_SYNTAX": "dockerfile.v0"}) == []
+    assert docker_external_image_references("# syntax=alpine:3.20\nFROM scratch\n", {"BUILDKIT_SYNTAX": "dockerfile.v0"}) == ["dockerfile.v0"]
+    assert docker_external_image_references("# escape=\\\n#!/not-a-shebang\n# syntax=evil.invalid/frontend:1\nFROM scratch\n") == []
     assert docker_external_image_references("FROM scratch\nRUN <<EOF\n# syntax=evil.invalid/frontend:1\nEOF\n") == []
     assert docker_external_image_references("# ordinary comment\n# syntax=evil.invalid/frontend:1\nFROM scratch\n") == []
     assert docker_external_image_references("FROM scratch\n", {"BUILDKIT_SYNTAX": "debian:12"}) == ["debian:12"]
@@ -13848,6 +13891,25 @@ def test_http_ambiguous_stream_receivers():
         "https://example.invalid/payload.bin",
     }
     assert len(downloads) == 4
+
+
+def test_http_dynamic_urls_and_custom_stream_methods():
+    dynamic = (
+        "class Wrapper:\n"
+        "    pass\n"
+        "client = Wrapper()\n"
+        "client.stream(PAYLOAD_URL, timeout)\n"
+    )
+    _, downloads = _python_dynamic_inventory("dynamic_stream_url.py", dynamic)
+    assert [(download["url"], download["expression"]) for download in downloads] == [(None, "PAYLOAD_URL")]
+    custom = (
+        "import httpx\n"
+        "client = httpx.Client()\n"
+        "fetch = client.stream\n"
+        "fetch('PROPFIND', MODEL_URL)\n"
+    )
+    _, downloads = _python_dynamic_inventory("custom_stream_method.py", custom)
+    assert [(download["url"], download["expression"]) for download in downloads] == [(None, "MODEL_URL")]
 
 
 def test_http_aliases_reanalyze_module_and_converge_competing_writers():

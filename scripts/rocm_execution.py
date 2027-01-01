@@ -549,6 +549,7 @@ def read_activity_trace(
     exec_unshared = set()
     cwd_unshared = set()
     unshared_tables = {}
+    unshared_previous = {}
 
     def note_pid(pid: str) -> None:
         if not working_directories:
@@ -781,11 +782,13 @@ def read_activity_trace(
                 return source + value[len(destination):] if exchange else None
             return value
 
-        for context in {id(context): context for context in working_directories.values()}.values():
+        contexts = [*working_directories.values(), *(value[0] for value in pending_inheritance.values())]
+        for context in {id(context): context for context in contexts}.values():
             if context["cwd"] is not None:
                 context["cwd"] = Path(rebased) if (rebased := rebase(str(context["cwd"]))) is not None else None
+        tables = [*descriptor_tables.values(), *(value[1] for value in pending_inheritance.values())]
         rebased_entries = set()
-        for table in {id(table): table for table in descriptor_tables.values()}.values():
+        for table in {id(table): table for table in tables}.values():
             for entry in table.values():
                 if id(entry) in rebased_entries:
                     continue
@@ -850,6 +853,7 @@ def read_activity_trace(
                         arguments,
                     )
                 if syscall in {"execve", "execveat"} or (syscall == "close_range" and "CLOSE_RANGE_UNSHARE" in arguments):
+                    unshared_previous[pid] = pid in exec_unshared
                     unshared_tables[pid] = descriptor_tables[pid]
                     exec_unshared.add(pid)
                     descriptor_tables[pid] = dict(unshared_tables[pid])
@@ -870,10 +874,10 @@ def read_activity_trace(
             pid, syscall, arguments, result = complete.groups()
             note_pid(pid)
         if result.startswith("-") or not result[:1].isdigit():
-            if syscall in {"execve", "execveat", "close_range"}:
-                if pid in unshared_tables:
-                    descriptor_tables[pid] = unshared_tables.pop(pid)
-                exec_unshared.discard(pid)
+            if syscall in {"execve", "execveat", "close_range"} and pid in unshared_tables:
+                descriptor_tables[pid] = unshared_tables.pop(pid)
+                if not unshared_previous.pop(pid, False):
+                    exec_unshared.discard(pid)
             continue
         strings = re.findall(r'"((?:\\.|[^"\\])*)"', arguments)
         if syscall == "unshare":
@@ -909,6 +913,7 @@ def read_activity_trace(
             dirfd = _trace_arguments(arguments)[0].strip() if syscall == "execveat" else "AT_FDCWD"
             executable = resolve(pid, _trace_string(strings[0]), dirfd)
             exec_unshared.add(pid)
+            unshared_previous.pop(pid, None)
             unshared_tables.pop(pid, None)
             descriptor_tables[pid] = dict(descriptor_tables[pid])
             for number, entry in list(descriptor_tables[pid].items()):

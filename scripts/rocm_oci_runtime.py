@@ -704,12 +704,17 @@ def docker_stages(text: str, build_args: Mapping[str, str] | None = None, requir
 
 def docker_syntax_references(text: str) -> list[str]:
     references = []
+    first_line = True
     for line in text.lstrip("\ufeff").splitlines():
         stripped = line.strip()
         if not stripped:
             break
         if stripped.startswith("#!"):
-            continue
+            if first_line:
+                first_line = False
+                continue
+            break
+        first_line = False
         match = re.fullmatch(r"(?i)(?:#|//)\s*syntax\s*=\s*(.+)", stripped)
         if match is not None:
             try:
@@ -731,9 +736,7 @@ def docker_external_image_references(text: str, build_args: Mapping[str, str] | 
     stages = docker_stages(text, build_args, require_resolved=True)
     stages_by_offset = {stage["offset"]: stage for stage in stages}
     references = [stage["image"] for stage in stages if stage["base"] is None and stage["image"] != "scratch"]
-    if build_args.get("BUILDKIT_SYNTAX") == "dockerfile.v0":
-        syntax_references = []
-    elif "BUILDKIT_SYNTAX" in build_args:
+    if "BUILDKIT_SYNTAX" in build_args:
         syntax_references = [build_args["BUILDKIT_SYNTAX"]]
     else:
         syntax_references = docker_syntax_references(text)
