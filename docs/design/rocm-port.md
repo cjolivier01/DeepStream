@@ -420,9 +420,11 @@ are accepted only with both source and destination ordinals, and both must
 select the same manifested agent; host-to-host-only activity, missing endpoints,
 and cross-device copies fail. Every accepted HIP API record must carry a
 successful return status. Async copies and memsets additionally require exactly
-one matching correlation completion on the selected agent: `memory_copy` uses
-direction-appropriate `src_agent_id`/`dst_agent_id` validation, while
-`kernel_dispatch` covers kernel-backed operations. Both forms bind the HIP call's
+one matching correlation completion on the selected agent. `memory_copy` requires
+both endpoint IDs: H2D/D2H bind the selected GPU endpoint and require a manifested
+host agent at the other, D2D requires both endpoints to select that GPU, and
+memset requires its destination on that GPU. `kernel_dispatch` covers
+kernel-backed operations. Both forms bind the HIP call's
 worker thread and require completed device-side timestamps no earlier than the
 call. Present completion statuses accept only supported integer/string success
 values; booleans, floats, and other objects fail, as do duplicate, ambiguous,
@@ -2404,8 +2406,8 @@ mutation evidence is complete. An unfinished path-resolving syscall whose
 ordering conflicts with a filesystem mutation fails closed; this covers deferred
 open/exec/stat operations as well as unfinished mutations. Before spawning a
 traced method, the runner seals symlink targets and inode identities plus
-non-link directory paths for its working tree, executable/argument paths,
-target chains, and recursive tool/runtime search locations. Relative search
+non-link directory paths and fully scanned directory coverage for its working
+tree, executable/argument paths, target chains, and recursive tool/runtime search locations. Relative search
 entries anchor at the execution cwd, and symlinked directory targets are scanned
 with device/inode cycle protection without traversing virtual filesystems or
 unrelated root/home trees. Pathname metadata operations follow or preserve the
@@ -2414,17 +2416,22 @@ directory-link traversal even with `O_NOFOLLOW`. `linkat(AT_SYMLINK_FOLLOW)`
 charges the source target, and `openat2` honors `RESOLVE_IN_ROOT` and
 `RESOLVE_BENEATH`, rejects disabled symlink/magic-link traversal, and fails
 closed for `RESOLVE_NO_XDEV` without mount evidence. Replay across confined mount
-layouts uses that sealed state rather than the replay host's links. Replay never
-infers historical targets from final filesystem links; unknown live links fail
-closed. Components resolve in kernel order, following an
+layouts uses that sealed state rather than the replay host's links. Fully scanned
+directories preserve regular-file state even when the replay host exposes a
+symlink at that path, while traced link mutations still take effect. Replay never
+infers historical targets from final filesystem links; unknown live links outside
+sealed coverage fail closed. Components resolve in kernel order, following an
 intermediate symlink before applying `..`, and same-inode symlink hard-link
 renames preserve both names. Process creation carries cwd
 ancestry across `fork`/`vfork`/`clone`/`clone3`; `CLONE_FS` shares subsequent
 cwd changes, other children receive a copy, and unknown relative ancestry fails
 closed. Unambiguous pending process creation captures inheritance, with immutable
 snapshots for non-sharing children that are rebased across directory renames.
-An interleaved mutation of a descriptor table that a pending non-sharing process
-creation may copy fails closed. Exec and close-range unshare separate tables at syscall entry and restore the
+An interleaved mutation of a cwd or descriptor table that a pending non-sharing
+process creation may copy fails closed when the mutating process shares that
+source state. Relationship-aware guards include pending exec's pre-unshare table
+while allowing unrelated private state, including a `vfork` parent closing its
+own descriptors during the child's exec. Exec and close-range unshare separate tables at syscall entry and restore the
 pre-attempt state on failure without erasing earlier separation. Descriptor-only syscalls are traced
 explicitly, and inherited standard I/O descriptors have recorded evidence paths.
 `fchdir` updates the shared
@@ -2546,7 +2553,9 @@ shebang, BOM, trailing-comment, JSON `{"syntax": "..."}`, and
 `dockerfile.v0`. Dockerfile instructions
 are parsed case-insensitively as logical lines with token-preserving
 continuations and quote/arithmetic/parameter/command-substitution-aware heredoc
-boundaries. Only nested `${` starts increase parameter-brace depth. Delimiters
+boundaries. Continuations match BuildKit exactly: one unescaped terminal escape
+may be followed only by spaces/tabs; repeated escapes and other trailing
+whitespace do not absorb the next instruction. Only nested `${` starts increase parameter-brace depth. Delimiters
 support escapes, punctuation, parentheses, mixed quoting, literal dollars that
 start no expansion, and shell double-quote backslash rules that preserve ordinary
 escaped characters. Docker `$$` image-reference expansion resolves to the

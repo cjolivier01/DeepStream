@@ -515,10 +515,11 @@ def docker_logical_instructions(text: str) -> list[tuple[int, str, str]]:
             start, instruction, declaration = pending
             if not stripped or stripped.startswith("#"):
                 continue
-        fragment = content.rstrip() if continuing else declaration
-        trailing = len(fragment) - len(fragment.rstrip(escape))
-        if trailing % 2:
-            fragment = fragment[:-1]
+        fragment = content if continuing else declaration
+        continuation_source = content if continuing else content.lstrip()
+        continuation = re.search(rf"(?<!{re.escape(escape)}){re.escape(escape)}[ \t]*$", continuation_source)
+        if continuation is not None:
+            fragment = fragment[:continuation.start()] if continuing else fragment[:-1]
             declaration = declaration + fragment if continuing else fragment
             pending = start, instruction, declaration
             continue
@@ -762,6 +763,8 @@ def docker_external_image_references(text: str, build_args: Mapping[str, str] | 
             target[name] = value
             continue
         if instruction not in {"COPY", "RUN"}:
+            continue
+        if instruction == "RUN" and not declaration.lstrip().startswith("--"):
             continue
         try:
             tokens = shlex.split(declaration, posix=True)

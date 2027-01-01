@@ -868,6 +868,7 @@ def _parse_rocprof_activity(document: dict[str, Any], device: dict[str, Any], ho
     process_id = _activity_process_id(metadata.get("pid"), "rocprofiler workload")
     matching_agents = []
     gpu_agents = {}
+    host_agents = {_agent_handle(candidate["id"]) for candidate in tool["agents"] if candidate.get("type") == 1}
     for agent in tool["agents"]:
         if agent.get("type") != 2:
             continue
@@ -947,10 +948,13 @@ def _parse_rocprof_activity(document: dict[str, Any], device: dict[str, Any], ho
             if activity_kind == "memory_copy":
                 source = _agent_handle(activity.get("src_agent_id"))
                 destination = _agent_handle(activity.get("dst_agent_id"))
-                if copy_kind in {"HostToDevice", "hipMemcpyHostToDevice", "1", "Device"}:
-                    agent_matches = destination == selected_handle
+                _fail(source is not None and destination is not None, f"rocprofiler async activity agent mismatch for {operation}:{correlation}")
+                if copy_kind in {"HostToDevice", "hipMemcpyHostToDevice", "1"}:
+                    agent_matches = destination == selected_handle and source in host_agents
                 elif copy_kind in {"DeviceToHost", "hipMemcpyDeviceToHost", "2"}:
-                    agent_matches = source == selected_handle
+                    agent_matches = source == selected_handle and destination in host_agents
+                elif copy_kind == "Device":
+                    agent_matches = destination == selected_handle
                 else:
                     agent_matches = source == selected_handle and destination == selected_handle
                 _fail(agent_matches, f"rocprofiler async activity agent mismatch for {operation}:{correlation}")
@@ -4863,6 +4867,10 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         tree = python_ast.parse(text, filename=path)
     except SyntaxError as error:
         raise ParityError(f"invalid Python source for {path}: {error}") from error
+    class_definitions = {}
+    for candidate in python_ast.walk(tree):
+        if isinstance(candidate, python_ast.ClassDef):
+            class_definitions.setdefault(candidate.name, []).append(candidate)
     load_results = {}
     download_results = {}
     deferred = {}
@@ -4899,6 +4907,34 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         def __repr__(self):
             return f"ReachingValues({sorted(self.values, key=repr)!r})"
 
+    class MappingValue:
+        def __init__(self, entries, open=False):
+            self.entries = tuple(sorted(entries, key=lambda entry: repr(entry[0])))
+            self.open = open
+
+        def __eq__(self, other):
+            return isinstance(other, MappingValue) and self.entries == other.entries and self.open == other.open
+
+        def __hash__(self):
+            return hash((self.entries, self.open))
+
+        def __repr__(self):
+            return f"MappingValue({self.entries!r}, open={self.open!r})"
+
+    class SequenceValue:
+        def __init__(self, elements, open=False):
+            self.elements = tuple(elements)
+            self.open = open
+
+        def __eq__(self, other):
+            return isinstance(other, SequenceValue) and self.elements == other.elements and self.open == other.open
+
+        def __hash__(self):
+            return hash((self.elements, self.open))
+
+        def __repr__(self):
+            return f"SequenceValue({self.elements!r}, open={self.open!r})"
+
     def reaching_values(*values):
         possibilities = set()
         for value in values:
@@ -4912,13 +4948,49 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
 
     non_http_value = ("non-http", "", "")
     fallback_http_namespace = "<fallback>"
+    url_first_http_namespace = "<url-first-fallback>"
+    factory_http_namespace = "<factory-fallback>"
+    postponed_annotations = any(
+        isinstance(statement, python_ast.ImportFrom) and statement.module == "__future__"
+        and any(alias.name == "annotations" for alias in statement.names)
+        for statement in tree.body
+    )
+
+    def value_possibilities(value):
+        return set(value.values) if isinstance(value, ReachingValues) else {value}
+
+    def python_value_marker(value, kind):
+        return isinstance(value, tuple) and len(value) == 3 and value[0] == kind
+
+    def has_python_marker(value):
+        return any(
+            python_value_marker(candidate, "python-class") or python_value_marker(candidate, "python-instance")
+            for candidate in value_possibilities(value)
+        )
 
     def has_non_http_marker(value):
-        candidates = value.values if isinstance(value, ReachingValues) else (value,)
+        candidates = value_possibilities(value)
         return any(candidate == non_http_value for candidate in candidates)
 
+    def has_structured_marker(value):
+        return any(isinstance(candidate, (MappingValue, SequenceValue)) for candidate in value_possibilities(value))
+
     def known_non_http_value(value):
-        return isinstance(value, str) or value == non_http_value
+        return isinstance(value, (str, MappingValue, SequenceValue)) or value == non_http_value
+
+    def known_http_url(value):
+        if not isinstance(value, str):
+            return False
+        parsed = urlsplit(value)
+        return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+    def function_annotations(node):
+        arguments = node.args
+        parameters = [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs, arguments.vararg, arguments.kwarg]
+        return [
+            annotation for annotation in [*(parameter.annotation for parameter in parameters if parameter is not None), node.returns]
+            if annotation is not None
+        ]
 
     def scope_bindings(body):
         bindings = set()
@@ -4971,7 +5043,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
 
             def visit_FunctionDef(self, node):
                 bindings.add(node.name)
-                for expression in [*node.decorator_list, *node.args.defaults, *node.args.kw_defaults]:
+                for expression in [*node.decorator_list, *node.args.defaults, *node.args.kw_defaults, *function_annotations(node)]:
                     if expression is not None:
                         self.visit(expression)
 
@@ -5194,17 +5266,30 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return http_receiver_syntax(node.func)
         return False
 
+    def known_non_http_expression(node: python_ast.AST, constants: ScopeState) -> bool:
+        values = possible_expression_values(node, constants)
+        return bool(values) and all(known_non_http_value(value) for value in values)
+
     def http_receiver_fallback(node: python_ast.AST, constants: ScopeState) -> bool:
-        if isinstance(node, python_ast.Name):
-            values = possible_expression_values(node, constants)
-            if values and all(known_non_http_value(value) for value in values):
-                return False
-        return http_receiver_syntax(node)
+        return not known_non_http_expression(node, constants) and http_receiver_syntax(node)
+
+    def generic_stream_factory(node: python_ast.AST, constants: ScopeState) -> bool:
+        return (
+            isinstance(node, python_ast.Call) and not http_config_name(node)
+            and not known_non_http_expression(node, constants) and not http_receiver_fallback(node, constants)
+        )
+
+    def stream_fallback_namespace(node: python_ast.AST, constants: ScopeState) -> str:
+        if generic_stream_factory(node, constants):
+            return factory_http_namespace
+        if isinstance(node, python_ast.Call) and http_receiver_fallback(node, constants):
+            return url_first_http_namespace
+        return fallback_http_namespace
 
     def http_fallback_receiver(node: python_ast.AST, constants: ScopeState, api: str) -> bool:
-        return http_receiver_fallback(node, constants) or (
-            api == "stream" and isinstance(node, python_ast.Call) and not http_config_name(node)
-        )
+        if known_non_http_expression(node, constants):
+            return False
+        return http_receiver_fallback(node, constants) or (api == "stream" and generic_stream_factory(node, constants))
 
     def httpx_stream_marker(marker) -> bool:
         return marker[1] in {"httpx", "httpx._api", "httpx.Client", "httpx.AsyncClient"} or marker[1].startswith("httpx._api.")
@@ -5215,7 +5300,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return bool(values) and all(isinstance(value, tuple) and len(value) == 3 and httpx_stream_marker(value) for value in values)
         if isinstance(node, python_ast.IfExp):
             return proven_httpx_stream_receiver(node.body, constants) and proven_httpx_stream_receiver(node.orelse, constants)
-        if isinstance(node, (python_ast.Call, python_ast.Attribute)):
+        if isinstance(node, (python_ast.Call, python_ast.Attribute, python_ast.Subscript)):
             markers = http_attribute(node, constants)
             return bool(markers) and all(httpx_stream_marker(marker) for marker in markers)
         return False
@@ -5256,9 +5341,56 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return False
         method = node.args[receiver_offset]
         method_values = possible_expression_values(method, constants)
-        if http_method_name(method) or any(valid_http_method(value) for value in method_values):
+        if any(valid_http_method(value) for value in method_values):
+            return True
+        if any(known_http_url(value) for value in method_values):
+            return False
+        if not any(isinstance(value, str) for value in method_values) and http_method_name(method):
             return True
         return allow_unknown and not http_url_name(method) and not http_optional_name(node.args[receiver_offset + 1]) and not any(isinstance(value, str) for value in method_values)
+
+    def proven_url_only_stream_receiver(node, constants):
+        classes = set()
+        for candidate in possible_expression_values(node, constants):
+            if python_value_marker(candidate, "python-instance"):
+                classes.add(candidate[1])
+            elif isinstance(candidate, tuple) and len(candidate) == 3 and candidate[1] in {fallback_http_namespace, url_first_http_namespace, factory_http_namespace}:
+                continue
+            else:
+                return False
+        if not classes:
+            return False
+        for class_name in classes:
+            definitions = class_definitions.get(class_name, [])
+            if len(definitions) != 1:
+                return False
+            methods = [
+                statement for statement in definitions[0].body
+                if isinstance(statement, (python_ast.FunctionDef, python_ast.AsyncFunctionDef)) and statement.name == "stream"
+            ]
+            if not methods:
+                return False
+            method = methods[-1]
+            if method.decorator_list or method.args.vararg is not None:
+                return False
+            if len([*method.args.posonlyargs, *method.args.args]) != 2:
+                return False
+        return True
+
+    def add_fallback_stream_interpretations(interpretations, node, receiver_offset, constants, namespace):
+        receiver = node.func.value if isinstance(node.func, python_ast.Attribute) else node.func
+        if proven_url_only_stream_receiver(receiver, constants):
+            interpretations.add((url_first_stream_api, receiver_offset))
+            return
+        if namespace == factory_http_namespace and len(node.args) > receiver_offset + 1:
+            first_values = possible_expression_values(node.args[receiver_offset], constants)
+            second_values = possible_expression_values(node.args[receiver_offset + 1], constants)
+            if any(known_http_url(value) for value in second_values) and not any(known_http_url(value) for value in first_values):
+                interpretations.add(("stream", receiver_offset))
+                return
+        interpretations.add((url_first_stream_api, receiver_offset))
+        if ambiguous_stream_method_first(node, receiver_offset, constants, allow_unknown=namespace != url_first_http_namespace):
+            interpretations.add(("stream", receiver_offset))
 
     def http_call(node: python_ast.Call, constants: ScopeState) -> set[tuple[str, int]]:
         name = python_ast.unparse(node.func)
@@ -5272,10 +5404,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             offset = 1 if marker[0] == "http-unbound-method" else 0
             proven_httpx = api == "stream" and proven_httpx_stream_receiver(stream_receiver, constants)
             if api in methods:
-                if api == "stream" and marker[1] == fallback_http_namespace:
-                    interpretations.add((url_first_stream_api, offset))
-                    if ambiguous_stream_method_first(node, offset, constants):
-                        interpretations.add((api, offset))
+                if api == "stream" and marker[1] in {fallback_http_namespace, url_first_http_namespace, factory_http_namespace}:
+                    add_fallback_stream_interpretations(interpretations, node, offset, constants, marker[1])
                     continue
                 if api == "stream" and not httpx_stream_marker(marker):
                     api = url_first_stream_api
@@ -5292,9 +5422,9 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             receiver = python_ast.unparse(node.func.value)
             offset = 1 if receiver in supported_constructors else 0
             if syntactic_api == "stream" and not syntactic_proven_httpx:
-                interpretations.add((url_first_stream_api, offset))
-                if ambiguous_stream_method_first(node, offset, constants):
-                    interpretations.add((syntactic_api, offset))
+                add_fallback_stream_interpretations(
+                    interpretations, node, offset, constants, stream_fallback_namespace(node.func.value, constants),
+                )
             else:
                 interpretations.add((syntactic_api, offset))
         return interpretations
@@ -5326,6 +5456,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return http_named_markers(node, constants)
         if isinstance(node, python_ast.Call):
             return http_constructor(node, constants)
+        if isinstance(node, python_ast.Subscript):
+            return reaching_http_markers(http_value(node, constants))
         if isinstance(node, python_ast.Attribute):
             receiver_markers = http_attribute(node.value, constants)
             constructors = set()
@@ -5369,14 +5501,98 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return http_constructor_references(node.body, constants) | http_constructor_references(node.orelse, constants)
         return set()
 
-    def definite_non_http_expression(node: python_ast.AST) -> bool:
+    def definite_non_http_expression(node: python_ast.AST, constants: ScopeState) -> bool:
         if isinstance(node, python_ast.Constant):
             return not isinstance(node.value, str)
         if isinstance(node, (python_ast.List, python_ast.Tuple, python_ast.Dict, python_ast.Set)):
             return True
-        return isinstance(node, python_ast.Call) and isinstance(node.func, python_ast.Name) and node.func.id in {
-            "bool", "bytearray", "bytes", "complex", "dict", "float", "frozenset", "int", "list", "set", "str", "tuple",
-        }
+        return (
+            isinstance(node, python_ast.Call) and isinstance(node.func, python_ast.Name)
+            and node.func.id in {
+                "bool", "bytearray", "bytes", "complex", "dict", "float", "frozenset", "int", "list", "set", "str", "tuple",
+            }
+            and node.func.id not in constants
+        )
+
+    unknown_key = object()
+
+    def static_key(node, constants):
+        try:
+            return python_ast.literal_eval(node)
+        except (ValueError, TypeError, SyntaxError):
+            if isinstance(node, python_ast.Name):
+                value = constants.get(node.id)
+                if isinstance(value, (str, int, bytes, bool, float)):
+                    return value
+            return unknown_key
+
+    def dictionary_value(node: python_ast.Dict, constants: ScopeState) -> MappingValue:
+        entries = {}
+        open = False
+        for key_node, value_node in zip(node.keys, node.values):
+            if key_node is None:
+                expanded = http_value(value_node, constants)
+                for candidate in value_possibilities(expanded):
+                    if isinstance(candidate, MappingValue):
+                        entries.update({key: (value, expression) for key, value, expression in candidate.entries})
+                        open = open or candidate.open
+                    else:
+                        open = True
+                continue
+            key = static_key(key_node, constants)
+            if key is unknown_key:
+                open = True
+                continue
+            try:
+                hash(key)
+            except TypeError:
+                open = True
+                continue
+            entries[key] = (http_value(value_node, constants), python_ast.unparse(value_node))
+        return MappingValue([(key, *entry) for key, entry in entries.items()], open)
+
+    def sequence_value(node: python_ast.List | python_ast.Tuple | python_ast.Set, constants: ScopeState) -> SequenceValue:
+        elements = []
+        open = False
+        for element in node.elts:
+            if isinstance(element, python_ast.Starred):
+                expanded = http_value(element.value, constants)
+                for candidate in value_possibilities(expanded):
+                    if isinstance(candidate, SequenceValue):
+                        elements.extend(candidate.elements)
+                        open = open or candidate.open
+                    elif isinstance(candidate, MappingValue):
+                        elements.extend(key for key, _, _ in candidate.entries)
+                        open = open or candidate.open
+                    else:
+                        open = True
+            else:
+                elements.append(http_value(element, constants))
+        return SequenceValue(elements, open)
+
+    def subscript_value(node: python_ast.Subscript, constants: ScopeState) -> Any:
+        key = static_key(node.slice, constants)
+        base = http_value(node.value, constants)
+        values = []
+        for candidate in value_possibilities(base):
+            if isinstance(candidate, MappingValue):
+                entries = {entry_key: (value, expression) for entry_key, value, expression in candidate.entries}
+                if key is unknown_key:
+                    values.extend(value for value, _ in entries.values())
+                    if candidate.open:
+                        values.append(None)
+                elif key in entries:
+                    values.append(entries[key][0])
+                elif candidate.open:
+                    values.append(None)
+            elif isinstance(candidate, SequenceValue) and isinstance(key, int) and not candidate.open:
+                try:
+                    values.append(candidate.elements[key])
+                except IndexError:
+                    pass
+            else:
+                values.append(None)
+        return reaching_values(*values) if values else non_http_value
 
     def http_value(node: python_ast.AST, constants: ScopeState) -> Any:
         if isinstance(node, python_ast.IfExp):
@@ -5389,7 +5605,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             markers = http_named_markers(node, constants)
             if markers:
                 return reaching_values(*markers)
-            if has_non_http_marker(value):
+            if has_non_http_marker(value) or has_structured_marker(value) or has_python_marker(value):
                 return value
         elif isinstance(node, python_ast.Attribute):
             constructors = http_constructor_attribute(node, constants)
@@ -5397,12 +5613,31 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 return reaching_values(*constructors)
             markers = http_attribute(node, constants)
             if not markers and node.attr in http_methods and http_fallback_receiver(node.value, constants, node.attr):
-                return "http-alias", fallback_http_namespace, node.attr
+                instances = [
+                    candidate for candidate in possible_expression_values(node.value, constants)
+                    if python_value_marker(candidate, "python-instance")
+                ]
+                return reaching_values(("http-alias", stream_fallback_namespace(node.value, constants), node.attr), *instances)
             if markers:
                 if node.attr == "stream" and isinstance(node.value, (python_ast.Name, python_ast.IfExp)) and any(value is None for value in possible_expression_values(node.value, constants)):
                     return reaching_values(None, *markers)
                 return reaching_values(*markers)
-        if definite_non_http_expression(node):
+        elif isinstance(node, python_ast.Subscript):
+            return subscript_value(node, constants)
+        elif isinstance(node, python_ast.Dict):
+            return dictionary_value(node, constants)
+        elif isinstance(node, (python_ast.List, python_ast.Tuple, python_ast.Set)):
+            return sequence_value(node, constants)
+        if isinstance(node, python_ast.Call) and isinstance(node.func, python_ast.Name):
+            instances = []
+            for candidate in value_possibilities(constants.get(node.func.id)):
+                if python_value_marker(candidate, "python-class"):
+                    instances.append(("python-instance", candidate[1], ""))
+                else:
+                    instances.append(None)
+            if any(python_value_marker(candidate, "python-instance") for candidate in instances):
+                return reaching_values(*instances)
+        if definite_non_http_expression(node, constants):
             return non_http_value
         return _python_expression(node, constants)[0]
 
@@ -5410,8 +5645,9 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if isinstance(node, python_ast.IfExp):
             return possible_expression_values(node.body, constants) | possible_expression_values(node.orelse, constants)
         if isinstance(node, python_ast.Name):
-            value = constants.get(node.id)
-            return set(value.values) if isinstance(value, ReachingValues) else {value}
+            return value_possibilities(constants.get(node.id))
+        if isinstance(node, (python_ast.Call, python_ast.Dict, python_ast.List, python_ast.Tuple, python_ast.Set, python_ast.Subscript)):
+            return value_possibilities(http_value(node, constants))
         value, _ = _python_expression(node, constants)
         return {value}
 
@@ -5433,6 +5669,35 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return False
         return None
 
+    def expanded_keyword_arguments(node: python_ast.Call, constants: ScopeState, names: set[str]):
+        explicit = []
+        expanded = []
+        unknown = []
+        for keyword in node.keywords:
+            if keyword.arg is not None:
+                if keyword.arg in names:
+                    explicit.append(_python_expression(keyword.value, constants))
+                continue
+            expression = "**" + python_ast.unparse(keyword.value)
+            expansion = http_value(keyword.value, constants)
+            for candidate in value_possibilities(expansion):
+                if not isinstance(candidate, MappingValue):
+                    unknown.append((None, expression))
+                    continue
+                matches = [
+                    (value if isinstance(value, str) else None, value_expression)
+                    for key, value, value_expression in candidate.entries if key in names
+                ]
+                if matches:
+                    expanded.extend(matches)
+                elif candidate.open:
+                    unknown.append((None, expression))
+        if explicit:
+            return explicit[:1], []
+        if expanded:
+            return list(dict.fromkeys(expanded)), []
+        return [], list(dict.fromkeys(unknown))
+
     def emit_call(node: python_ast.Call, constants: ScopeState) -> None:
         load_results.pop(node, None)
         for key in list(download_results):
@@ -5445,13 +5710,31 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             load_results[node] = ((node.lineno, node.col_offset), python_ast.unparse(node.args[0]))
         http_apis = http_call(node, constants)
         positional_methods = set()
+        positional_urls = set()
         for http_api, receiver_offset in http_apis:
             if http_api not in method_first_apis or len(node.args) <= receiver_offset + 1:
                 continue
             method = node.args[receiver_offset]
             method_values = possible_expression_values(method, constants)
-            if http_method_name(method) or (method_values and all(valid_http_method(value) for value in method_values)):
+            has_url = any(known_http_url(value) for value in method_values)
+            has_method = any(valid_http_method(value) for value in method_values)
+            has_string = any(isinstance(value, str) for value in method_values)
+            if has_url and not has_method:
+                positional_urls.add(receiver_offset)
+            if not has_url and ((not has_string and http_method_name(method)) or (method_values and all(valid_http_method(value) for value in method_values))):
                 positional_methods.add(receiver_offset)
+        ambiguous_url_first = set()
+        for http_api, receiver_offset in http_apis:
+            if http_api != url_first_stream_api or len(node.args) <= receiver_offset + 1:
+                continue
+            first_values = possible_expression_values(node.args[receiver_offset], constants)
+            second_values = possible_expression_values(node.args[receiver_offset + 1], constants)
+            if (
+                not any(valid_http_method(value) for value in first_values)
+                and not any(known_http_url(value) for value in first_values)
+                and any(known_http_url(value) for value in second_values)
+            ):
+                ambiguous_url_first.add(receiver_offset)
         clear_receivers = set()
         incompatible_receivers = set()
         for http_api, receiver_offset in http_apis:
@@ -5467,17 +5750,23 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 continue
             if receiver_offset in incompatible_receivers:
                 continue
+            if http_api in method_first_apis and receiver_offset in positional_urls:
+                continue
             if http_api in method_first_apis and positional_methods and receiver_offset not in positional_methods:
                 continue
-            if http_api not in method_first_apis and receiver_offset in positional_methods:
+            if (
+                http_api not in method_first_apis and receiver_offset in positional_methods
+                and not (http_api == url_first_stream_api and receiver_offset in ambiguous_url_first)
+            ):
                 continue
-            argument_node = next((keyword.value for keyword in node.keywords if keyword.arg in {"url", "uri"}), None)
-            if argument_node is None:
+            arguments, unknown_arguments = expanded_keyword_arguments(node, constants, {"url", "uri"})
+            if not arguments:
                 index = (1 if http_api in method_first_apis else 0) + receiver_offset
                 if 0 <= index < len(node.args):
-                    argument_node = node.args[index]
-            if argument_node is not None:
-                value, expression = _python_expression(argument_node, constants)
+                    arguments = [_python_expression(node.args[index], constants)]
+                else:
+                    arguments = unknown_arguments
+            for value, expression in arguments:
                 download_results[(node, "http", expression)] = {"url": value, "expression": expression, "offset": (node.lineno, node.col_offset)}
         api = name.rsplit(".", 1)[-1]
         if api not in {"hf_hub_download", "snapshot_download", "from_pretrained"}:
@@ -5570,6 +5859,36 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             scopes.append(scope)
         merge(scopes, constants)
 
+    def iteration_items(node, constants):
+        iterable = http_value(node, constants)
+        items = []
+        for candidate in value_possibilities(iterable):
+            if isinstance(candidate, SequenceValue):
+                items.extend(candidate.elements)
+                if candidate.open:
+                    items.append(None)
+            elif isinstance(candidate, MappingValue):
+                items.extend(key for key, _, _ in candidate.entries)
+                if candidate.open:
+                    items.append(None)
+            else:
+                items.append(None)
+        return items or [None]
+
+    def assign_iteration_target(target, iterable, constants):
+        items = iteration_items(iterable, constants)
+        if isinstance(target, (python_ast.Tuple, python_ast.List)) and not any(isinstance(element, python_ast.Starred) for element in target.elts):
+            for index, element in enumerate(target.elts):
+                values = [
+                    item.elements[index]
+                    if isinstance(item, SequenceValue) and not item.open and len(item.elements) == len(target.elts)
+                    else None
+                    for item in items
+                ]
+                assign(element, reaching_values(*values), constants)
+            return
+        assign(target, reaching_values(*items), constants)
+
     def process_loop(node, constants: ScopeState) -> None:
         incoming = copy_scope(constants)
         head = copy_scope(constants)
@@ -5579,7 +5898,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             before = copy_scope(head)
             body_scope = copy_scope(head)
             if isinstance(node, (python_ast.For, python_ast.AsyncFor)):
-                assign(node.target, None, body_scope)
+                assign_iteration_target(node.target, node.iter, body_scope)
             process(node.body, body_scope)
             next_head = copy_scope(body_scope)
             merge([before, body_scope], next_head)
@@ -5601,6 +5920,9 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 for default in [*node.args.defaults, *node.args.kw_defaults]:
                     if default is not None:
                         visit_expression(default, constants)
+                if not postponed_annotations:
+                    for annotation in function_annotations(node):
+                        visit_expression(annotation, constants)
                 assign(python_ast.Name(id=node.name, ctx=python_ast.Store()), None, constants)
                 defer_function(node, constants.scope)
             elif isinstance(node, python_ast.ClassDef):
@@ -5612,6 +5934,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 class_state = ScopeState(class_scope, constants)
                 process(node.body, class_state)
                 constants.adopt_shared(class_state)
+                if len(class_definitions[node.name]) == 1:
+                    assign(python_ast.Name(id=node.name, ctx=python_ast.Store()), ("python-class", node.name, ""), constants)
             elif isinstance(node, (python_ast.Import, python_ast.ImportFrom)):
                 for alias in node.names:
                     if alias.name == "*":
@@ -5637,6 +5961,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 for target in node.targets:
                     assign(target, value, constants)
             elif isinstance(node, python_ast.AnnAssign):
+                if not postponed_annotations and constants.scope.kind in {"module", "class"}:
+                    visit_expression(node.annotation, constants)
                 if node.value is not None:
                     visit_expression(node.value, constants)
                     assign(node.target, http_value(node.value, constants), constants)
@@ -5656,10 +5982,12 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 scopes = []
                 body_scope = copy_scope(constants)
                 process(node.body, body_scope)
+                exception_scope = copy_scope(constants)
+                merge([constants, body_scope], exception_scope)
                 process(node.orelse, body_scope)
                 scopes.append(body_scope)
                 for handler in node.handlers:
-                    scope = copy_scope(constants)
+                    scope = copy_scope(exception_scope)
                     if handler.name:
                         scope[handler.name] = None
                     if handler.type is not None:
@@ -6839,9 +7167,9 @@ def _check_independent_source_input(source_path: str, digest: str, data: dict[st
     _fail(False, f"production source input is outside tracked/sealed sources for {source_path}")
 
 
-def _production_activity_inputs(trace_path: Path, cwd: Path, argv: list[str], preexisting_paths: set[str] | None = None, initial_symlinks: dict[str, str] | None = None, initial_symlink_inodes: dict[str, list[int]] | None = None, initial_non_symlinks: list[str] | None = None, initial_descriptors: dict[str, dict[str, Any]] | None = None) -> tuple[dict[str, list[str]], set[str], set[str]]:
+def _production_activity_inputs(trace_path: Path, cwd: Path, argv: list[str], preexisting_paths: set[str] | None = None, initial_symlinks: dict[str, str] | None = None, initial_symlink_inodes: dict[str, list[int]] | None = None, initial_non_symlinks: list[str] | None = None, initial_descriptors: dict[str, dict[str, Any]] | None = None, initial_sealed_directories: list[str] | None = None) -> tuple[dict[str, list[str]], set[str], set[str]]:
     try:
-        closure = read_activity_trace(trace_path, cwd, preexisting_paths, initial_symlinks, initial_symlink_inodes, initial_non_symlinks, initial_descriptors)
+        closure = read_activity_trace(trace_path, cwd, preexisting_paths, initial_symlinks, initial_symlink_inodes, initial_non_symlinks, initial_descriptors, initial_sealed_directories)
     except (OSError, ValueError) as error:
         raise ParityError(f"invalid production activity trace: {error}") from error
     trusted_roots = ("/bin", "/sbin", "/lib", "/lib64", "/usr", "/etc", "/proc", "/sys", "/dev")
@@ -6877,7 +7205,7 @@ def _check_production_source_closure(record: dict[str, Any], method: dict[str, A
     invocation = evidence["invocation"]
     preexisting_paths = {str(Path(record["root"]) / entry["path"]) for entry in record["before_entries"]}
     activity = invocation["activity_trace"]
-    closure, activity_inputs, activity_metadata_inputs = _production_activity_inputs(Path(activity["path"]), Path(invocation["cwd"]), invocation["argv"], preexisting_paths, activity["symlinks"], activity["symlink_inodes"], activity["non_symlinks"], activity["inherited_descriptors"])
+    closure, activity_inputs, activity_metadata_inputs = _production_activity_inputs(Path(activity["path"]), Path(invocation["cwd"]), invocation["argv"], preexisting_paths, activity["symlinks"], activity["symlink_inodes"], activity["non_symlinks"], activity["inherited_descriptors"], activity.get("sealed_directories"))
     root = Path(os.path.normpath(record["root"]))
     declared_dependency_file = record.get("dependency_file")
     dependency_file_lexical = None if declared_dependency_file is None else Path(os.path.normpath(declared_dependency_file))

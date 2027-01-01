@@ -113,10 +113,11 @@ def _terminate_observed_process(process: subprocess.Popen) -> None:
         process.wait()
 
 
-def _activity_symlink_snapshot(cwd: Path, additional_paths: Iterable[Path] = (), search_paths: Iterable[Path] = ()) -> tuple[dict[str, str], dict[str, list[int]], list[str]]:
+def _activity_symlink_snapshot(cwd: Path, additional_paths: Iterable[Path] = (), search_paths: Iterable[Path] = ()) -> tuple[dict[str, str], dict[str, list[int]], list[str], list[str]]:
     symlinks: dict[str, str] = {}
     symlink_inodes: dict[str, list[int]] = {}
     non_symlinks: set[str] = set()
+    sealed_directories: set[str] = set()
     target_chains: list[tuple[Path, str]] = []
 
     def capture(path: Path) -> str | None:
@@ -202,6 +203,7 @@ def _activity_symlink_snapshot(cwd: Path, additional_paths: Iterable[Path] = (),
                 elif entry.is_dir(follow_symlinks=False):
                     non_symlinks.add(str(path))
                     scan(path)
+        sealed_directories.add(str(directory))
 
     capture_chain(cwd)
     scan(cwd)
@@ -230,7 +232,7 @@ def _activity_symlink_snapshot(cwd: Path, additional_paths: Iterable[Path] = (),
         if not replacement.is_absolute():
             replacement = path.parent / replacement
         capture_chain(replacement)
-    return symlinks, symlink_inodes, sorted(non_symlinks)
+    return symlinks, symlink_inodes, sorted(non_symlinks), sorted(sealed_directories)
 
 
 def execute(
@@ -317,7 +319,7 @@ def execute(
         search_paths = [rooted_search_path(environment[name]) for name in ("ROCM_PATH", "CUDA_PATH", "DEPS_ROOT") if environment.get(name)]
         for name in ("PATH", "LD_LIBRARY_PATH", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "PKG_CONFIG_PATH"):
             search_paths.extend(rooted_search_path(value) for value in environment.get(name, "").split(os.pathsep) if value)
-        symlinks, symlink_inodes, non_symlinks = _activity_symlink_snapshot(cwd, snapshot_paths, search_paths)
+        symlinks, symlink_inodes, non_symlinks, sealed_directories = _activity_symlink_snapshot(cwd, snapshot_paths, search_paths)
         trace = {
             "schema": "deepstream-rocm-activity-trace-v1",
             "tool_path": str(tracer),
@@ -327,6 +329,7 @@ def execute(
             "symlinks": symlinks,
             "symlink_inodes": symlink_inodes,
             "non_symlinks": non_symlinks,
+            "sealed_directories": sealed_directories,
             "inherited_descriptors": {
                 "0": {"path": "/dev/null", "directory": False, "cloexec": False},
                 "1": {"path": str(stdout_path), "directory": False, "cloexec": False},
@@ -517,6 +520,7 @@ def read_activity_trace(
     initial_symlink_inodes: dict[str, Any] | None = None,
     initial_non_symlinks: Iterable[str] | None = None,
     initial_descriptors: dict[str, dict[str, Any]] | None = None,
+    initial_sealed_directories: Iterable[str] | None = None,
 ) -> dict[str, list[str]]:
     initial_cwd = Path(cwd).resolve(strict=True)
     working_directories: dict[str, dict[str, Path | None]] = {}
@@ -531,8 +535,9 @@ def read_activity_trace(
     first_write: set[str] = set()
     directories: set[str] = set()
     executions: dict[str, int] = {}
-    sealed_symlinks = initial_symlinks is not None or initial_symlink_inodes is not None or initial_non_symlinks is not None
+    sealed_symlinks = initial_symlinks is not None or initial_symlink_inodes is not None or initial_non_symlinks is not None or initial_sealed_directories is not None
     non_symlinks = set(initial_non_symlinks or ())
+    sealed_directories = set(initial_sealed_directories or ())
     path_state: dict[str, str | None] = {filename: None for filename in non_symlinks}
     path_state.update(initial_symlinks or {})
     path_identities: dict[str, Any] = {}
@@ -541,7 +546,7 @@ def read_activity_trace(
             value = (value["device"], value["inode"])
         device, inode = value
         path_identities[filename] = (int(device), int(inode))
-    if any(not Path(filename).is_absolute() for filename in [*path_state, *path_identities, *non_symlinks]):
+    if any(not Path(filename).is_absolute() for filename in [*path_state, *path_identities, *non_symlinks, *sealed_directories]):
         raise ValueError("initial activity symlink paths must be absolute")
     untracked = object()
     ordinal = 0
@@ -583,6 +588,9 @@ def read_activity_trace(
         if target is not untracked:
             return target
         if sealed_symlinks:
+            for candidate in (path, final_path):
+                if candidate is not None and any(str(parent) in sealed_directories for parent in (candidate, *candidate.parents)):
+                    return None
             for candidate in (path, final_path):
                 if candidate is None or str(candidate) in path_state:
                     continue
@@ -795,7 +803,7 @@ def read_activity_trace(
                 rebased_entries.add(id(entry))
                 if entry["path"] is not None:
                     entry["path"] = rebase(entry["path"])
-        for values in (directories, owned_temporary):
+        for values in (directories, owned_temporary, sealed_directories):
             previous = list(values)
             values.clear()
             values.update(rebased for value in previous if (rebased := rebase(value)) is not None)
@@ -819,31 +827,56 @@ def read_activity_trace(
     path_mutations = {"chdir", "fchdir", "unshare", "rename", "renameat", "renameat2", "link", "linkat", "symlink", "symlinkat", "unlink", "unlinkat", "rmdir", "mkdir", "mkdirat", "mknod", "mknodat", "utime", "fchmodat2"}
     path_resolution = {"open", "openat", "openat2", "creat", "execve", "execveat", "stat", "lstat", "newfstatat", "fstatat64", "statx", "chdir", "fchdir", "truncate", "chmod", "chown", "lchown", "fchmodat", "fchmodat2", "fchownat", "utimensat", "utimes", "utime", "setxattr", "lsetxattr", "removexattr", "lremovexattr"}
     descriptor_mutations = {"open", "openat", "openat2", "creat", "close", "close_range", "dup", "dup2", "dup3", "fcntl", "fchmod", "fchown", "ftruncate", "futimens", "futimes", "fsetxattr", "fremovexattr", "utimensat", "execve", "execveat", "unshare"}
+    descriptor_opens = {"open", "openat", "openat2", "creat"}
 
     def copies_descriptors(syscall: str, arguments: str) -> bool:
         return syscall in {"fork", "vfork"} or syscall in {"clone", "clone3"} and "CLONE_FILES" not in arguments
+
+    def copies_cwd(syscall: str, arguments: str) -> bool:
+        return syscall in {"fork", "vfork"} or syscall in {"clone", "clone3"} and "CLONE_FS" not in arguments
+
+    def related_descriptor_state(pid: str, key: tuple[str, str]) -> bool:
+        parent, _ = key
+        if pid == parent or pid not in descriptor_tables:
+            return True
+        table = descriptor_tables[pid]
+        return table is descriptor_tables.get(parent) or table is unshared_tables.get(parent)
 
     for line in Path(path).read_text().splitlines():
         pid_prefix = re.match(r"^\[pid\s+(\d+)\]\s+(.+)$", line)
         if pid_prefix is not None:
             line = f"{pid_prefix.group(1)} {pid_prefix.group(2)}"
+        process = re.match(r"^(\d+)", line)
+        operation = re.match(r"^\d+\s+(?:<\.\.\.\s+)?([A-Za-z0-9_]+)", line)
+        resumed_key = re.match(r"^(\d+)\s+<\.\.\.\s+([A-Za-z0-9_]+)\s+resumed>", line)
         blocked_descriptors = {key for key in pending if key[1] in descriptor_mutations}
-        if blocked_descriptors:
-            resumed_key = re.match(r"^(\d+)\s+<\.\.\.\s+([A-Za-z0-9_]+)\s+resumed>", line)
-            if resumed_key is None or (resumed_key.group(1), resumed_key.group(2)) not in blocked_descriptors:
-                operation = re.match(r"^\d+\s+(?:<\.\.\.\s+)?([A-Za-z0-9_]+)", line)
-                if operation is not None and (operation.group(1) in descriptor_mutations or copies_descriptors(operation.group(1), line) and any(key[1] not in {"execve", "execveat"} for key in blocked_descriptors)):
-                    raise ValueError("interleaved unfinished descriptor mutation has ambiguous descriptor state")
+        if resumed_key is not None:
+            blocked_descriptors.discard((resumed_key.group(1), resumed_key.group(2)))
+        if process is not None and operation is not None and blocked_descriptors:
+            pid = process.group(1)
+            related = {key for key in blocked_descriptors if related_descriptor_state(pid, key)}
+            ordered_open_close = related and operation.group(1) in {*descriptor_opens, "close"} and all(
+                key[1] in {*descriptor_opens, "close"} for key in related
+            )
+            if related and not ordered_open_close and (
+                operation.group(1) in descriptor_mutations
+                or copies_descriptors(operation.group(1), line) and any(key[1] not in {"execve", "execveat"} for key in related)
+            ):
+                raise ValueError("interleaved unfinished descriptor mutation has ambiguous descriptor state")
         blocked_copies = {key for key, arguments in pending.items() if copies_descriptors(key[1], arguments)}
         if blocked_copies:
-            resumed_key = re.match(r"^(\d+)\s+<\.\.\.\s+([A-Za-z0-9_]+)\s+resumed>", line)
             if resumed_key is None or (resumed_key.group(1), resumed_key.group(2)) not in blocked_copies:
-                process = re.match(r"^(\d+)", line)
-                operation = re.match(r"^\d+\s+(?:<\.\.\.\s+)?([A-Za-z0-9_]+)", line)
                 if process is not None and operation is not None and operation.group(1) in descriptor_mutations:
                     pid = process.group(1)
                     if any(pid == parent or descriptor_tables.get(pid) is descriptor_tables.get(parent) for parent, _ in blocked_copies):
                         raise ValueError("interleaved unfinished descriptor mutation has ambiguous descriptor state")
+        blocked_cwd_copies = {key for key, arguments in pending.items() if copies_cwd(key[1], arguments)}
+        if blocked_cwd_copies:
+            if resumed_key is None or (resumed_key.group(1), resumed_key.group(2)) not in blocked_cwd_copies:
+                if process is not None and operation is not None and operation.group(1) in {"chdir", "fchdir"}:
+                    pid = process.group(1)
+                    if any(pid == parent or working_directories.get(pid) is working_directories.get(parent) for parent, _ in blocked_cwd_copies):
+                        raise ValueError("interleaved unfinished cwd mutation has ambiguous process inheritance")
         blocked = {key for key in pending if key[1] in path_mutations}
         if blocked:
             resumed_key = re.match(r"^(\d+)\s+<\.\.\.\s+([A-Za-z0-9_]+)\s+resumed>", line)
@@ -874,7 +907,7 @@ def read_activity_trace(
                     exec_unshared.add(pid)
                     descriptor_tables[pid] = dict(unshared_tables[pid])
             continue
-        resumed = re.match(r"^(\d+)\s+<\.\.\.\s+([A-Za-z0-9_]+)\s+resumed>\).*\s+=\s+(.+)$", line)
+        resumed = re.match(r"^(\d+)\s+<\.\.\.\s+([A-Za-z0-9_]+)\s+resumed>.*\s+=\s+(.+)$", line)
         if resumed is not None:
             pid, syscall, result = resumed.groups()
             note_pid(pid)
@@ -1008,6 +1041,7 @@ def read_activity_trace(
                 path_identities[filename] = None
             if syscall == "rmdir":
                 directories.discard(filename)
+                sealed_directories.discard(filename)
             if syscall in {"mkdir", "mkdirat", "mknod", "mknodat"}:
                 path_state[filename] = None
                 path_identities[filename] = None
@@ -1093,7 +1127,12 @@ def read_activity_trace(
             no_xdev=syscall == "openat2" and "RESOLVE_NO_XDEV" in flags,
         )
         directory_descriptor = "O_DIRECTORY" in flags or filename in directories
-        descriptor_tables[pid][returned_descriptor(result)] = {
+        result_number = returned_descriptor(result)
+        if result_number in descriptor_tables[pid] and (
+            resumed is not None or any(related_descriptor_state(pid, key) for key in pending)
+        ):
+            raise ValueError("interleaved unfinished descriptor mutation has ambiguous descriptor state")
+        descriptor_tables[pid][result_number] = {
             "path": filename, "cloexec": "O_CLOEXEC" in flags, "directory": directory_descriptor,
         }
         if "O_DIRECTORY" in flags:
