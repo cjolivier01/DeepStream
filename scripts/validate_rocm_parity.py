@@ -40,7 +40,7 @@ import packaging
 
 from scripts.rocm_binary_evidence import debian_ar_members, inspect_archive, inspect_elf_bytes, inspect_wheel, snapshot_tree
 from scripts.rocm_config import canonicalize_configuration, canonicalize_pair, canonicalizer_digest
-from scripts.rocm_execution import compiler_argument_inputs, read_activity_trace, validate_activity_executions, validate_execution_record
+from scripts.rocm_execution import auxiliary_shell_commands, compiler_argument_inputs, read_activity_trace, validate_activity_executions, validate_execution_record
 from scripts.rocm_numerical import compute_metric, normalized_elementwise_error, validate_tensor_datatype
 from scripts.rocm_loader import DEFAULT_LIBRARY_PATHS, loader_dependencies, resolve_library
 from scripts.rocm_oci_evidence import _canonical_container_working_dir, inspect_oci_layout
@@ -1117,6 +1117,97 @@ def _workload_process_observation_code(execution_id: str, process_id: int, runne
     )
 
 
+def _oci_workload_process_observation_code(execution_id: str, inspection_path: str, inspection_digest: str, result_digest: str, terminal_path: str, ready_path: str) -> str:
+    return (
+        "import hashlib,json,os,socket,time\n"
+        "from pathlib import Path\n"
+        f"execution_id={execution_id!r}\n"
+        f"inspection_path={inspection_path!r}\n"
+        f"inspection_digest={inspection_digest!r}\n"
+        f"result_digest={result_digest!r}\n"
+        f"terminal_path={terminal_path!r}\n"
+        f"ready_path={ready_path!r}\n"
+        "inspection_bytes=Path(inspection_path).read_bytes()\n"
+        "if 'sha256:'+hashlib.sha256(inspection_bytes).hexdigest()!=inspection_digest:\n"
+        "    raise RuntimeError('container inspection digest mismatch')\n"
+        "inspection_record=json.loads(inspection_bytes)\n"
+        "if inspection_record.get('record_type')!='oci_container_inspection' or inspection_record.get('execution_id')!=execution_id:\n"
+        "    raise RuntimeError('container inspection execution mismatch')\n"
+        "inspection=inspection_record['inspection']\n"
+        "container_id=inspection_record['container_id']\n"
+        "if not container_id or inspection.get('Id')!=container_id:\n"
+        "    raise RuntimeError('container identity mismatch')\n"
+        "target_pid=inspection['State']['Pid']\n"
+        "if not isinstance(target_pid,int) or isinstance(target_pid,bool) or target_pid<=0:\n"
+        "    raise RuntimeError('container process is not running')\n"
+        "def fields(pid):\n"
+        "    stat=Path(f'/proc/{pid}/stat').read_text()\n"
+        "    return stat[stat.rfind(') ')+2:].split()\n"
+        "def ticks(pid):\n"
+        "    return int(fields(pid)[19])\n"
+        "def ppid(pid):\n"
+        "    for line in Path(f'/proc/{pid}/status').read_text().splitlines():\n"
+        "        if line.startswith('PPid:'):\n"
+        "            return int(line.split()[1])\n"
+        "    raise RuntimeError('missing parent process identity')\n"
+        "observed=time.monotonic_ns()\n"
+        "initial_ticks=ticks(target_pid)\n"
+        "stat=Path(f'/proc/{target_pid}/stat').read_text()\n"
+        "stat_fields=stat[stat.rfind(') ')+2:].split()\n"
+        "start_ticks=int(stat_fields[19])\n"
+        "uptime=float(Path('/proc/uptime').read_text().split()[0])\n"
+        "started=time.monotonic_ns()-round(uptime*1_000_000_000)+round(start_ticks*1_000_000_000/os.sysconf('SC_CLK_TCK'))\n"
+        "argv=[os.fsdecode(value) for value in Path(f'/proc/{target_pid}/cmdline').read_bytes().split(b'\\0') if value]\n"
+        "if not argv:\n"
+        "    raise RuntimeError('container argv is unavailable')\n"
+        "parent_process_id=ppid(target_pid)\n"
+        "ancestors=[]\n"
+        "seen={target_pid}\n"
+        "current=parent_process_id\n"
+        "for _ in range(64):\n"
+        "    if current<=1:\n"
+        "        break\n"
+        "    if current in seen:\n"
+        "        raise RuntimeError('cyclic container ancestry')\n"
+        "    ancestors.append(current)\n"
+        "    seen.add(current)\n"
+        "    current=ppid(current)\n"
+        "else:\n"
+        "    raise RuntimeError('container ancestry is too deep')\n"
+        "if ticks(target_pid)!=initial_ticks:\n"
+        "    raise RuntimeError('stale workload PID')\n"
+        "Path(ready_path).write_text('ready\\n')\n"
+        "for _ in range(360000):\n"
+        "    try:\n"
+        "        current_fields=fields(target_pid)\n"
+        "        if int(current_fields[19])!=initial_ticks:\n"
+        "            raise RuntimeError('stale workload PID')\n"
+        "        if current_fields[0]=='Z':\n"
+        "            exit_observed=time.monotonic_ns()\n"
+        "            break\n"
+        "    except FileNotFoundError:\n"
+        "        exit_observed=time.monotonic_ns()\n"
+        "        break\n"
+        "    time.sleep(0.005)\n"
+        "else:\n"
+        "    raise RuntimeError('workload process did not exit')\n"
+        "for _ in range(360000):\n"
+        "    try:\n"
+        "        terminal=json.loads(Path(terminal_path).read_text())\n"
+        "        break\n"
+        "    except (FileNotFoundError,json.JSONDecodeError):\n"
+        "        time.sleep(0.01)\n"
+        "else:\n"
+        "    raise RuntimeError('missing worker terminal evidence')\n"
+        "if terminal.get('execution_id')!=execution_id or terminal.get('process_exit_monotonic_ns') is None:\n"
+        "    raise RuntimeError('worker terminal identity mismatch')\n"
+        "started=max(started,terminal['started_monotonic_ns'])\n"
+        "ended=min(exit_observed,terminal['process_exit_monotonic_ns'])\n"
+        "process={'execution_id':execution_id,'container_id':container_id,'process_id':target_pid,'process_start_ticks':initial_ticks,'parent_process_id':parent_process_id,'ancestor_process_ids':ancestors,'argv':argv,'host':socket.gethostname(),'host_id':Path('/etc/machine-id').read_text().strip(),'observation_kind':'oci-container','observed_monotonic_ns':observed,'started_monotonic_ns':started,'exit_observed_monotonic_ns':exit_observed,'ended_monotonic_ns':ended,'result_digest':result_digest}\n"
+        "print(json.dumps(process,sort_keys=True,separators=(',',':')))\n"
+    )
+
+
 def _check_workload_process_observation(run: dict[str, Any], activity: dict[str, Any], execution: dict[str, Any], process: dict[str, Any]) -> None:
     run_id = run["run_id"]
     record = activity.get("workload_process_observation_execution")
@@ -1130,10 +1221,67 @@ def _check_workload_process_observation(run: dict[str, Any], activity: dict[str,
     terminal = observation_execution["terminal"]
     _fail(invocation["argv"] == ["/usr/bin/python3", "-I", "-S", "-B", "-c", expected_code], f"workload process observation argv mismatch for {run_id}")
     _fail(invocation["environment"] == _runtime_probe_environment(), f"workload process observation environment mismatch for {run_id}")
+    _fail(invocation.get("source_commit") == execution["invocation"].get("source_commit") and invocation.get("source_tree_digest") == execution["invocation"].get("source_tree_digest"), f"workload process observation source identity mismatch for {run_id}")
     observation = activity["workload_process_observation"]
     _fail(Path(terminal["stdout_path"]) == Path(observation["path"]) and terminal["stdout_digest"] == observation["digest"], f"workload process observation output binding mismatch for {run_id}")
     _fail(invocation["started_wall_ns"] <= Path(observation["path"]).stat().st_mtime_ns <= terminal["ended_wall_ns"], f"workload process observation output freshness mismatch for {run_id}")
     _fail(execution["invocation"]["started_monotonic_ns"] <= invocation["started_monotonic_ns"] <= execution["terminal"]["process_exit_monotonic_ns"], f"workload process observation execution interval mismatch for {run_id}")
+
+
+def _check_oci_workload_process_observation(run: dict[str, Any], activity: dict[str, Any], execution: dict[str, Any], process: dict[str, Any], metadata: dict[str, Any]) -> None:
+    run_id = run["run_id"]
+    runtime = run["oci_runtime"]
+    inspection_record = _json_evidence(runtime["container_inspection_path"], runtime["container_inspection_digest"], f"OCI workload inspection for {run_id}")
+    inspection = inspection_record["inspection"]
+    expected_process_id = _activity_process_id(metadata.get("pid"), "workload")
+    inspected_process_id = _activity_process_id(inspection["State"]["Pid"], "OCI inspection")
+    _fail(inspected_process_id == expected_process_id, f"OCI workload container process mismatch for {run_id}")
+    _fail(inspection_record.get("record_type") == "oci_container_inspection" and inspection_record.get("execution_id") == run["execution"]["execution_id"], f"OCI workload inspection execution mismatch for {run_id}")
+    _fail(inspection_record.get("acceptance_run_id") == run["acceptance_run_id"], f"OCI workload inspection acceptance mismatch for {run_id}")
+    container_id = inspection_record.get("container_id")
+    _fail(isinstance(container_id, str) and bool(container_id) and inspection.get("Id") == container_id == runtime.get("container_id"), f"OCI workload container identity mismatch for {run_id}")
+    _fail(process.get("container_id") == container_id and process.get("process_id") == expected_process_id == inspection["State"]["Pid"], f"OCI workload process identity mismatch for {run_id}")
+    _fail(process.get("observation_kind") == "oci-container", f"OCI workload observation kind mismatch for {run_id}")
+    namespace_evidence = inspection_record.get("namespace_evidence") or {}
+    _fail(runtime.get("namespace_evidence") == namespace_evidence, f"OCI workload inspection namespace mismatch for {run_id}")
+    _fail(isinstance(process.get("process_start_ticks"), int) and not isinstance(process["process_start_ticks"], bool) and process["process_start_ticks"] > 0 and process["process_start_ticks"] == namespace_evidence.get("process_start_ticks"), f"OCI workload stale process identity for {run_id}")
+    _fail(process.get("argv") == namespace_evidence.get("process_argv"), f"OCI workload inspection argv mismatch for {run_id}")
+    ancestors = process.get("ancestor_process_ids")
+    _fail(isinstance(ancestors, list) and bool(ancestors) and ancestors[0] == process.get("parent_process_id") and process["process_id"] not in ancestors and all(isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 for pid in ancestors) and len(set(ancestors)) == len(ancestors), f"OCI workload process ancestry mismatch for {run_id}")
+    observed = process.get("observed_monotonic_ns")
+    exit_observed = process.get("exit_observed_monotonic_ns")
+    _fail(isinstance(observed, int) and not isinstance(observed, bool) and observed >= 0 and observed <= metadata["init_time"], f"OCI workload observation starts after profiling for {run_id}")
+    _fail(isinstance(exit_observed, int) and not isinstance(exit_observed, bool) and exit_observed >= metadata["fini_time"], f"OCI workload process exit observation mismatch for {run_id}")
+    record = activity.get("workload_process_observation_execution")
+    _fail(isinstance(record, dict), f"missing workload process observation execution for {run_id}")
+    observation_execution = _check_execution(
+        {"execution": record}, run["execution"]["execution_id"], acceptance_run_id=run["acceptance_run_id"], check_command=False,
+    )
+    inspection_execution_record = runtime.get("container_inspect_execution")
+    _fail(isinstance(inspection_execution_record, dict), f"missing OCI workload inspection execution for {run_id}")
+    inspection_execution = _check_execution(
+        {"execution": inspection_execution_record}, run["execution"]["execution_id"], acceptance_run_id=run["acceptance_run_id"], check_command=False,
+    )
+    _fail(json.loads(Path(inspection_execution["terminal"]["stdout_path"]).read_text()) == [inspection], f"OCI workload inspection output mismatch for {run_id}")
+    observation = activity["workload_process_observation"]
+    ready_path = observation["path"] + ".ready"
+    expected_code = _oci_workload_process_observation_code(
+        run["execution"]["execution_id"], runtime["container_inspection_path"], runtime["container_inspection_digest"], activity["result_digest"], run["execution"]["terminal_path"], ready_path,
+    )
+    invocation = observation_execution["invocation"]
+    terminal = observation_execution["terminal"]
+    _fail(invocation["execution_backend"] == "host", f"OCI workload observation must execute on the host for {run_id}")
+    _fail(invocation["argv"] == ["/usr/bin/python3", "-I", "-S", "-B", "-c", expected_code], f"OCI workload observation argv mismatch for {run_id}")
+    _fail(invocation["environment"] == _runtime_probe_environment(), f"OCI workload observation environment mismatch for {run_id}")
+    _fail(invocation.get("source_commit") == execution["invocation"].get("source_commit") and invocation.get("source_tree_digest") == execution["invocation"].get("source_tree_digest"), f"OCI workload observation source identity mismatch for {run_id}")
+    _fail(Path(ready_path).read_bytes() == b"ready\n", f"OCI workload observation readiness mismatch for {run_id}")
+    _fail(invocation["started_wall_ns"] <= Path(ready_path).stat().st_mtime_ns <= terminal["ended_wall_ns"], f"OCI workload observation readiness freshness mismatch for {run_id}")
+    _fail(Path(terminal["stdout_path"]) == Path(observation["path"]) and terminal["stdout_digest"] == observation["digest"], f"OCI workload observation output binding mismatch for {run_id}")
+    _fail(invocation["started_wall_ns"] <= Path(observation["path"]).stat().st_mtime_ns <= terminal["ended_wall_ns"], f"OCI workload observation output freshness mismatch for {run_id}")
+    _fail(inspection_execution["terminal"]["ended_monotonic_ns"] <= invocation["started_monotonic_ns"] <= execution["terminal"]["process_exit_monotonic_ns"], f"OCI workload observation execution interval mismatch for {run_id}")
+    _fail(execution["terminal"]["ended_monotonic_ns"] <= terminal["ended_monotonic_ns"], f"OCI workload observation terminal ordering mismatch for {run_id}")
+    _fail(invocation["started_monotonic_ns"] <= observed, f"OCI workload observation predates its execution for {run_id}")
+    _fail(process["ended_monotonic_ns"] <= exit_observed <= terminal["ended_monotonic_ns"], f"OCI workload process exit freshness mismatch for {run_id}")
 
 
 def _uses_direct_workload_profiler(run: dict[str, Any]) -> bool:
@@ -1162,11 +1310,7 @@ def _check_workload_process(
     run_id = run["run_id"]
     direct = _uses_direct_workload_profiler(run)
     process = activity["workload_process"]
-    observation = activity["workload_process_observation"]
-    observation_path = Path(observation["path"])
-    _fail(_json_evidence(observation_path, observation["digest"], f"workload process observation for {run_id}") == process, f"workload process observation content mismatch for {run_id}")
-    if execution["invocation"]["execution_backend"] == "oci":
-        _fail(execution["invocation"]["started_wall_ns"] <= observation_path.stat().st_mtime_ns <= execution["terminal"]["ended_wall_ns"], f"workload process observation freshness mismatch for {run_id}")
+    _fail(_json_evidence(Path(activity["workload_process_observation"]["path"]), activity["workload_process_observation"]["digest"], f"workload process observation for {run_id}") == process, f"workload process observation content mismatch for {run_id}")
     expected_process_id = _activity_process_id(metadata.get("pid"), "workload")
     _fail(activity["execution_id"] == run["execution"]["execution_id"] and activity["process_id"] == expected_process_id, f"workload GPU process mismatch for {run_id}")
     _fail(process.get("execution_id") == run["execution"]["execution_id"] and process.get("process_id") == expected_process_id, f"workload process observation mismatch for {run_id}")
@@ -1195,9 +1339,7 @@ def _check_workload_process(
     ended = process.get("ended_monotonic_ns")
     _fail(isinstance(started, int) and isinstance(ended, int) and execution["invocation"]["started_monotonic_ns"] <= started <= metadata["init_time"] <= metadata["fini_time"] <= ended <= execution["terminal"]["process_exit_monotonic_ns"], f"workload process interval mismatch for {run_id}")
     if execution["invocation"]["execution_backend"] == "oci":
-        inspection_record = _json_evidence(run["oci_runtime"]["container_inspection_path"], run["oci_runtime"]["container_inspection_digest"], "OCI workload inspection")
-        expected_namespace = inspection_record["inspection"]["State"]["Pid"]
-        _fail(expected_process_id == expected_namespace, f"workload GPU container process mismatch for {run_id}")
+        _check_oci_workload_process_observation(run, activity, execution, process, metadata)
 
 
 def _check_workload_gpu_activity(data: dict[str, Any]) -> None:
@@ -1576,9 +1718,12 @@ def _check_oci_namespace_policy(host: dict[str, Any], namespace_evidence: dict[s
 def _check_oci_device_policy(backend: str, inspected_devices: set[str]) -> None:
     if backend == "amd":
         _fail({"/dev/kfd", "/dev/dri"}.issubset(inspected_devices), "inspected AMD device exposure missing")
+        _fail(inspected_devices <= {"/dev/kfd", "/dev/dri"}, "unexpected inspected AMD device exposure")
         return
     _fail(backend == "nvidia", f"unsupported OCI worker backend: {backend}")
     _fail({"/dev/nvidiactl", "/dev/nvidia-uvm"}.issubset(inspected_devices) and any(re.fullmatch(r"/dev/nvidia[0-9]+", path) for path in inspected_devices), "inspected NVIDIA device exposure missing")
+    permitted = {"/dev/nvidiactl", "/dev/nvidia-uvm", *(path for path in inspected_devices if re.fullmatch(r"/dev/nvidia[0-9]+", path))}
+    _fail(inspected_devices <= permitted, "unexpected inspected NVIDIA device exposure")
 
 
 def _check_oci_runtime_evidence(runtime: dict[str, Any], acceptance_run_id: str, allowed_paths: set[str], native_mounts=None, backend: str = "amd") -> None:
@@ -4925,18 +5070,19 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return f"MappingValue({self.entries!r}, open={self.open!r}, open_keys={sorted(self.open_keys, key=repr)!r})"
 
     class SequenceValue:
-        def __init__(self, elements, open=False):
+        def __init__(self, elements, open=False, ordered=True):
             self.elements = tuple(elements)
             self.open = open
+            self.ordered = ordered
 
         def __eq__(self, other):
-            return isinstance(other, SequenceValue) and self.elements == other.elements and self.open == other.open
+            return isinstance(other, SequenceValue) and self.elements == other.elements and self.open == other.open and self.ordered == other.ordered
 
         def __hash__(self):
-            return hash((self.elements, self.open))
+            return hash((self.elements, self.open, self.ordered))
 
         def __repr__(self):
-            return f"SequenceValue({self.elements!r}, open={self.open!r})"
+            return f"SequenceValue({self.elements!r}, open={self.open!r}, ordered={self.ordered!r})"
 
     def reaching_values(*values):
         possibilities = set()
@@ -4953,6 +5099,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
     fallback_http_namespace = "<fallback>"
     url_first_http_namespace = "<url-first-fallback>"
     factory_http_namespace = "<factory-fallback>"
+    unknown_star_binding = object()
     postponed_annotations = any(
         isinstance(statement, python_ast.ImportFrom) and statement.module == "__future__"
         and any(alias.name == "annotations" for alias in statement.names)
@@ -4968,6 +5115,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
     def has_python_marker(value):
         return any(
             python_value_marker(candidate, "python-class") or python_value_marker(candidate, "python-instance")
+            or python_value_marker(candidate, "python-callable")
             for candidate in value_possibilities(value)
         )
 
@@ -5176,7 +5324,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             self.set(name, value)
 
         def __iter__(self):
-            return iter(self.values[self.scope])
+            return (name for name in self.values[self.scope] if isinstance(name, str))
 
         def set(self, name, value, named_expression=False):
             scope, declared = assignment_scope(self.scope, name, named_expression)
@@ -5206,6 +5354,155 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
     def copy_scope(constants):
         return constants.fork()
 
+    missing_location = object()
+
+    def abstract_location(scope, name, path=()):
+        return scope, name, path
+
+    def is_abstract_location(value):
+        return isinstance(value, tuple) and len(value) == 3 and isinstance(value[0], LexicalScope) and isinstance(value[2], tuple)
+
+    def location_value_key(location):
+        return "abstract-location", location
+
+    def alias_value_key(location):
+        return "abstract-alias", location
+
+    def state_name_location(constants, name):
+        scope = constants.scope
+        while scope is not None:
+            if name in scope.global_names:
+                return abstract_location(scope.module, name)
+            if name in scope.nonlocal_names:
+                parent = nonlocal_scope(scope, name)
+                return abstract_location(parent, name)
+            values = constants.values.get(scope, {})
+            if name in values or name in scope.deferred_values or scope.kind == "function" and name in scope.local_names:
+                return abstract_location(scope, name)
+            scope = scope.parent
+        return abstract_location(constants.scope.module, name)
+
+    def stored_location_value(location, constants):
+        scope, name, path = location
+        return constants.values.get(scope, {}).get(location_value_key(location), missing_location)
+
+    def read_location_values(locations, constants):
+        values = []
+        found = False
+        for location in locations:
+            value = stored_location_value(location, constants)
+            if value is missing_location:
+                values.append(None)
+            else:
+                values.append(value)
+                found = True
+        return found, reaching_values(*values) if values else None
+
+    def alias_locations(root, constants):
+        scope, name, path = root
+        marker = constants.values.get(scope, {}).get(alias_value_key(root), missing_location)
+        if marker is missing_location or marker is None:
+            return {root}, False
+        locations = {candidate for candidate in value_possibilities(marker) if is_abstract_location(candidate)}
+        return (locations or {root}), bool(locations)
+
+    def location_for(node, constants):
+        if isinstance(node, python_ast.Name):
+            root = state_name_location(constants, node.id)
+            locations, aliased = alias_locations(root, constants)
+            return locations if aliased else {root}
+        if isinstance(node, python_ast.Attribute):
+            return {
+                abstract_location(scope, name, (*path, ("attribute", node.attr)))
+                for scope, name, path in location_for(node.value, constants)
+            }
+        if isinstance(node, python_ast.Subscript):
+            key = static_key(node.slice, constants)
+            if key is unknown_key:
+                return set()
+            try:
+                hash(key)
+            except TypeError:
+                return set()
+            return {
+                abstract_location(scope, name, (*path, ("subscript", key)))
+                for scope, name, path in location_for(node.value, constants)
+            }
+        return set()
+
+    def store_location(location, value, constants):
+        scope, name, path = location
+        if scope not in constants.values:
+            constants.values[scope] = dict(scope.values)
+        constants.values[scope][location_value_key(location)] = value
+
+    def update_container_location(location, value, target, constants):
+        scope, name, path = location
+        if not path:
+            return
+        parent = abstract_location(scope, name, path[:-1])
+        operation, key = path[-1]
+        found, current = read_location_values({parent}, constants)
+        if not found:
+            current = None
+        updated = []
+        for candidate in value_possibilities(current):
+            if operation == "subscript" and isinstance(candidate, SequenceValue) and isinstance(key, int) and not candidate.open:
+                index = key if key >= 0 else len(candidate.elements) + key
+                if 0 <= index < len(candidate.elements):
+                    elements = list(candidate.elements)
+                    elements[index] = value
+                    updated.append(SequenceValue(elements, candidate.open, candidate.ordered))
+                else:
+                    updated.append(None)
+            elif operation == "subscript" and isinstance(candidate, MappingValue):
+                entries = {entry_key: (entry_value, expression) for entry_key, entry_value, expression in candidate.entries}
+                entries[key] = (value, python_ast.unparse(target))
+                updated.append(MappingValue([(entry_key, *entry) for entry_key, entry in entries.items()], candidate.open, candidate.open_keys))
+            else:
+                updated.append(None)
+        updated_value = reaching_values(*updated)
+        store_location(parent, updated_value, constants)
+        update_container_location(parent, updated_value, target, constants)
+
+    def assign_location(target, value, constants):
+        locations = location_for(target, constants)
+        if locations:
+            for location in locations:
+                store_location(location, value, constants)
+                if isinstance(target, python_ast.Subscript):
+                    update_container_location(location, value, target, constants)
+            return
+        if not isinstance(target, python_ast.Subscript):
+            return
+        bases = location_for(target.value, constants)
+        for base in bases:
+            scope, name, path = base
+            found, current = read_location_values({base}, constants)
+            store_location(base, reaching_values(current, None) if found else None, constants)
+            for candidate_scope, values in constants.values.items():
+                for key in list(values):
+                    if not isinstance(key, tuple) or len(key) != 2 or key[0] != "abstract-location":
+                        continue
+                    location = key[1]
+                    candidate_scope_name, candidate_name, candidate_path = location
+                    if location != base and candidate_scope_name is scope and candidate_name == name and candidate_path[:len(path)] == path:
+                        previous = stored_location_value(location, constants)
+                        store_location(location, reaching_values(previous, value) if previous is not missing_location else value, constants)
+
+    def name_value(node, constants):
+        root = state_name_location(constants, node.id)
+        locations, aliased = alias_locations(root, constants)
+        if aliased:
+            found, value = read_location_values(locations, constants)
+            if found:
+                return value
+        found, value = read_location_values({root}, constants)
+        if found:
+            deferred = root[0].deferred_values.get(root[1], missing_location)
+            return reaching_values(value, deferred) if deferred is not missing_location else value
+        return constants.get(node.id)
+
     def merge(scopes, constants):
         for parent in constants.values:
             keys = set().union(*(scope.values.get(parent, {}).keys() for scope in scopes)) if scopes else set()
@@ -5234,7 +5531,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if not isinstance(node, python_ast.Name):
             return set()
         markers = set()
-        for marker in reaching_http_markers(constants.get(node.id)):
+        for marker in reaching_http_markers(name_value(node, constants)):
             module, attribute = marker[1], marker[2]
             canonical = f"{module}.{attribute}" if attribute else module
             if marker[0] != "http-constructor" and attribute and canonical in supported_constructors:
@@ -5261,6 +5558,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if isinstance(node, python_ast.Attribute):
             canonical = python_ast.unparse(node)
             if canonical in http_namespaces or canonical in supported_constructors:
+                return True
+            if isinstance(node.value, python_ast.Name) and node.value.id == "self":
                 return True
             return http_receiver_name(node.attr)
         if isinstance(node, python_ast.Subscript):
@@ -5304,7 +5603,10 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if isinstance(node, (python_ast.IfExp, python_ast.BoolOp)):
             alternatives = (node.body, node.orelse) if isinstance(node, python_ast.IfExp) else node.values
             return all(proven_httpx_stream_receiver(alternative, constants) for alternative in alternatives)
-        if isinstance(node, (python_ast.Call, python_ast.Attribute, python_ast.Subscript)):
+        if isinstance(node, (python_ast.Call, python_ast.Subscript)):
+            values = possible_expression_values(node, constants)
+            return bool(values) and all(isinstance(value, tuple) and len(value) == 3 and httpx_stream_marker(value) for value in values)
+        if isinstance(node, python_ast.Attribute):
             markers = http_attribute(node, constants)
             return bool(markers) and all(httpx_stream_marker(marker) for marker in markers)
         return False
@@ -5390,6 +5692,10 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if ambiguous_stream_method_first(node, receiver_offset, constants, allow_unknown=namespace != url_first_http_namespace):
             interpretations.add(("stream", receiver_offset))
 
+    def known_local_callable(node, constants):
+        values = possible_expression_values(node, constants)
+        return bool(values) and all(python_value_marker(value, "python-callable") for value in values)
+
     def http_call(node: python_ast.Call, constants: ScopeState) -> set[tuple[str, int]]:
         name = python_ast.unparse(node.func)
         syntactic_api = name.rsplit(".", 1)[-1]
@@ -5416,7 +5722,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return interpretations
         if not interpretations and syntactic_api in {"urlretrieve", "urlopen"}:
             receiver = node.func.value if isinstance(node.func, python_ast.Attribute) else node.func
-            if not known_non_http_expression(receiver, constants):
+            if not known_non_http_expression(receiver, constants) and not known_local_callable(node.func, constants):
                 interpretations.add((syntactic_api, 0))
         if isinstance(node.func, python_ast.Attribute) and not interpretations and http_fallback_receiver(node.func.value, constants, syntactic_api):
             receiver = python_ast.unparse(node.func.value)
@@ -5455,6 +5761,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         for marker in http_constructor_references(node.func, constants):
             if marker[0] == "http-constructor":
                 instances.add(("http-alias", marker[1], ""))
+            elif marker[0] == "python-class":
+                instances.add(("python-instance", marker[1], ""))
         return instances
 
     def http_attribute(node: python_ast.AST, constants: ScopeState) -> set[tuple[str, str, str]]:
@@ -5464,10 +5772,13 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if isinstance(node, python_ast.Name):
             return http_named_markers(node, constants)
         if isinstance(node, python_ast.Call):
-            return http_constructor(node, constants)
+            return reaching_http_markers(http_value(node, constants))
         if isinstance(node, python_ast.Subscript):
             return reaching_http_markers(http_value(node, constants))
         if isinstance(node, python_ast.Attribute):
+            found, stored = read_location_values(location_for(node, constants), constants)
+            if found:
+                return reaching_http_markers(stored)
             receiver_markers = http_attribute(node.value, constants)
             constructors = set()
             for marker in receiver_markers:
@@ -5502,14 +5813,28 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         return constructors
 
     def http_constructor_references(node: python_ast.AST, constants: ScopeState) -> set[tuple[str, str, str]]:
+        def constructor_values(value):
+            markers = reaching_http_markers(value)
+            markers.update(
+                candidate for candidate in value_possibilities(value)
+                if python_value_marker(candidate, "python-class")
+            )
+            return markers
+
         if isinstance(node, python_ast.Name):
-            return http_named_markers(node, constants)
+            return http_named_markers(node, constants) | constructor_values(name_value(node, constants))
         if isinstance(node, python_ast.Attribute):
             return http_constructor_attribute(node, constants)
+        if isinstance(node, (python_ast.Call, python_ast.Subscript)):
+            return constructor_values(http_value(node, constants))
         if isinstance(node, (python_ast.IfExp, python_ast.BoolOp)):
             alternatives = (node.body, node.orelse) if isinstance(node, python_ast.IfExp) else node.values
             return set().union(*(http_constructor_references(alternative, constants) for alternative in alternatives))
         return set()
+
+    def potentially_shadowed_builtin(name: str, constants: ScopeState) -> bool:
+        wildcard = constants.get(unknown_star_binding)
+        return name in constants or any(candidate is True for candidate in value_possibilities(wildcard))
 
     def definite_non_http_expression(node: python_ast.AST, constants: ScopeState) -> bool:
         if isinstance(node, python_ast.Constant):
@@ -5521,7 +5846,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             and node.func.id in {
                 "bool", "bytearray", "bytes", "complex", "dict", "float", "frozenset", "int", "list", "set", "str", "tuple",
             }
-            and node.func.id not in constants
+            and not potentially_shadowed_builtin(node.func.id, constants)
         )
 
     unknown_key = object()
@@ -5586,26 +5911,39 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             open_keys.discard(key)
         return MappingValue(entries, open, open_keys)
 
-    def sequence_value(node: python_ast.List | python_ast.Tuple | python_ast.Set, constants: ScopeState) -> SequenceValue:
-        elements = []
-        open = False
+    def sequence_value(node: python_ast.List | python_ast.Tuple | python_ast.Set, constants: ScopeState) -> Any:
+        alternatives = [([], False, not isinstance(node, python_ast.Set))]
         for element in node.elts:
             if isinstance(element, python_ast.Starred):
                 expanded = http_value(element.value, constants)
-                for candidate in value_possibilities(expanded):
-                    if isinstance(candidate, SequenceValue):
-                        elements.extend(candidate.elements)
-                        open = open or candidate.open
-                    elif isinstance(candidate, MappingValue):
-                        elements.extend(key for key, _, _ in candidate.entries)
-                        open = open or candidate.open
-                    else:
-                        open = True
+                candidates = value_possibilities(expanded)
+                next_alternatives = []
+                for elements, open, ordered in alternatives:
+                    for candidate in candidates:
+                        if isinstance(candidate, SequenceValue):
+                            next_alternatives.append((
+                                [*elements, *candidate.elements],
+                                open or candidate.open,
+                                ordered and candidate.ordered,
+                            ))
+                        elif isinstance(candidate, MappingValue):
+                            next_alternatives.append((
+                                [*elements, *(key for key, _, _ in candidate.entries)],
+                                open or candidate.open,
+                                False,
+                            ))
+                        else:
+                            next_alternatives.append((elements, True, ordered))
+                alternatives = next_alternatives
             else:
-                elements.append(http_value(element, constants))
-        return SequenceValue(elements, open)
+                value = http_value(element, constants)
+                alternatives = [([*elements, value], open, ordered) for elements, open, ordered in alternatives]
+        return reaching_values(*(SequenceValue(elements, open, ordered) for elements, open, ordered in alternatives))
 
     def subscript_value(node: python_ast.Subscript, constants: ScopeState) -> Any:
+        found, stored = read_location_values(location_for(node, constants), constants)
+        if found and not any(candidate is None for candidate in value_possibilities(stored)):
+            return stored
         key = static_key(node.slice, constants)
         base = http_value(node.value, constants)
         values = []
@@ -5625,33 +5963,111 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 elif candidate.open:
                     values.append(None)
             elif isinstance(candidate, SequenceValue) and isinstance(key, int):
-                try:
-                    values.append(candidate.elements[key])
-                except IndexError:
-                    pass
+                if candidate.ordered:
+                    try:
+                        values.append(candidate.elements[key])
+                    except IndexError:
+                        pass
+                else:
+                    values.extend(candidate.elements)
                 if candidate.open:
                     values.append(None)
             else:
                 values.append(None)
-        return reaching_values(*values) if values else non_http_value
+        computed = reaching_values(*values) if values else non_http_value
+        return reaching_values(stored, computed) if found else computed
+
+    def sequence_conversion_value(node: python_ast.AST, constants: ScopeState):
+        if not (
+            isinstance(node, python_ast.Call) and isinstance(node.func, python_ast.Name)
+            and node.func.id in {"list", "tuple"} and not potentially_shadowed_builtin(node.func.id, constants)
+            and not node.keywords and len(node.args) <= 1
+            and not any(isinstance(argument, python_ast.Starred) for argument in node.args)
+        ):
+            return False, None
+        if not node.args:
+            return True, SequenceValue([])
+        converted = http_value(node.args[0], constants)
+        sequences = []
+        for candidate in value_possibilities(converted):
+            if isinstance(candidate, SequenceValue):
+                sequences.append(SequenceValue(candidate.elements, candidate.open, candidate.ordered))
+            elif isinstance(candidate, MappingValue):
+                sequences.append(SequenceValue([key for key, _, _ in candidate.entries], candidate.open, False))
+            else:
+                sequences.append(SequenceValue([], True))
+        return True, reaching_values(*sequences)
+
+    def getattr_value(node: python_ast.AST, constants: ScopeState):
+        if not (
+            isinstance(node, python_ast.Call) and isinstance(node.func, python_ast.Name)
+            and node.func.id == "getattr" and not potentially_shadowed_builtin(node.func.id, constants)
+            and not node.keywords and len(node.args) == 2
+            and not any(isinstance(argument, python_ast.Starred) for argument in node.args)
+        ):
+            return False, None
+        attribute, _ = _python_expression(node.args[1], constants)
+        if attribute is None:
+            return False, None
+        synthetic = python_ast.Attribute(value=node.args[0], attr=attribute, ctx=python_ast.Load())
+        return True, http_value(synthetic, constants)
+
+    def import_value(node: python_ast.AST, constants: ScopeState):
+        if not (
+            isinstance(node, python_ast.Call) and isinstance(node.func, python_ast.Name)
+            and node.func.id == "__import__" and not potentially_shadowed_builtin(node.func.id, constants)
+            and node.args and len(node.args) <= 5
+            and not any(isinstance(argument, python_ast.Starred) for argument in node.args)
+            and all(keyword.arg is not None for keyword in node.keywords)
+        ):
+            return False, None
+        module, _ = _python_expression(node.args[0], constants)
+        if module not in http_namespaces:
+            return False, None
+        keywords = {keyword.arg: keyword.value for keyword in node.keywords if keyword.arg is not None}
+        level_node = node.args[4] if len(node.args) > 4 else keywords.get("level")
+        if level_node is not None:
+            try:
+                if python_ast.literal_eval(level_node) != 0:
+                    return False, None
+            except (ValueError, TypeError, SyntaxError):
+                return False, None
+        fromlist_node = node.args[3] if len(node.args) > 3 else keywords.get("fromlist")
+        root = module.split(".", 1)[0]
+        root_marker = ("http-alias", root, "")
+        module_marker = ("http-alias", module, "")
+        if fromlist_node is None:
+            return True, root_marker
+        try:
+            fromlist = python_ast.literal_eval(fromlist_node)
+        except (ValueError, TypeError, SyntaxError):
+            return True, reaching_values(root_marker, module_marker)
+        return True, module_marker if fromlist else root_marker
 
     def http_value(node: python_ast.AST, constants: ScopeState) -> Any:
         if isinstance(node, (python_ast.IfExp, python_ast.BoolOp)):
             alternatives = (node.body, node.orelse) if isinstance(node, python_ast.IfExp) else node.values
             return reaching_values(*(http_value(alternative, constants) for alternative in alternatives))
+        if isinstance(node, python_ast.Lambda):
+            return "python-callable", "lambda", ""
         if isinstance(node, python_ast.Call) and isinstance(node.func, python_ast.Attribute) and python_ast.unparse(node.func) in supported_constructors and known_non_http_expression(node.func.value, constants):
             return non_http_value
         constructors = http_constructor(node, constants)
         if constructors:
             return reaching_values(*constructors)
         if isinstance(node, python_ast.Name):
-            value = constants.get(node.id)
+            value = name_value(node, constants)
             markers = http_named_markers(node, constants)
             if markers:
-                return reaching_values(*markers)
-            if has_non_http_marker(value) or has_structured_marker(value) or has_python_marker(value):
+                raw_markers = reaching_http_markers(value)
+                remaining = [candidate for candidate in value_possibilities(value) if candidate not in raw_markers]
+                return reaching_values(*markers, *remaining)
+            if isinstance(value, ReachingValues) or has_non_http_marker(value) or has_structured_marker(value) or has_python_marker(value):
                 return value
         elif isinstance(node, python_ast.Attribute):
+            found, stored = read_location_values(location_for(node, constants), constants)
+            if found:
+                return stored
             constructors = http_constructor_attribute(node, constants)
             if constructors:
                 return reaching_values(*constructors)
@@ -5672,6 +6088,10 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return dictionary_value(node, constants)
         elif isinstance(node, (python_ast.List, python_ast.Tuple, python_ast.Set)):
             return sequence_value(node, constants)
+        for handler in (sequence_conversion_value, getattr_value, import_value):
+            handled, value = handler(node, constants)
+            if handled:
+                return value
         if isinstance(node, python_ast.Call) and isinstance(node.func, python_ast.Name):
             instances = []
             for candidate in value_possibilities(constants.get(node.func.id)):
@@ -5690,11 +6110,33 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             alternatives = (node.body, node.orelse) if isinstance(node, python_ast.IfExp) else node.values
             return set().union(*(possible_expression_values(alternative, constants) for alternative in alternatives))
         if isinstance(node, python_ast.Name):
-            return value_possibilities(constants.get(node.id))
+            return value_possibilities(name_value(node, constants))
+        if isinstance(node, python_ast.Attribute):
+            found, stored = read_location_values(location_for(node, constants), constants)
+            if found:
+                return value_possibilities(stored)
         if isinstance(node, (python_ast.Call, python_ast.Dict, python_ast.List, python_ast.Tuple, python_ast.Set, python_ast.Subscript)):
             return value_possibilities(http_value(node, constants))
         value, _ = _python_expression(node, constants)
         return {value}
+
+    def value_arguments(value, expression):
+        possibilities = value if isinstance(value, (set, frozenset)) else value_possibilities(value)
+        candidates = sorted(possibilities, key=repr)
+        return list(dict.fromkeys(
+            (candidate, expression) if isinstance(candidate, str) else (None, expression)
+            for candidate in candidates
+        ))
+
+    def expression_arguments(node: python_ast.AST, constants: ScopeState):
+        expression = python_ast.unparse(node)
+        if isinstance(node, python_ast.BinOp) and isinstance(node.op, python_ast.Add):
+            arguments = []
+            for left, _ in expression_arguments(node.left, constants):
+                for right, _ in expression_arguments(node.right, constants):
+                    arguments.append((left + right if left is not None and right is not None else None, expression))
+            return list(dict.fromkeys(arguments))
+        return value_arguments(possible_expression_values(node, constants), expression)
 
     def receiver_compatibility(node: python_ast.AST, constants: ScopeState) -> bool | None:
         if isinstance(node, (python_ast.IfExp, python_ast.BoolOp)):
@@ -5721,7 +6163,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         for keyword in node.keywords:
             if keyword.arg is not None:
                 if keyword.arg in names:
-                    explicit.append(_python_expression(keyword.value, constants))
+                    explicit.extend(expression_arguments(keyword.value, constants))
                 continue
             expression = "**" + python_ast.unparse(keyword.value)
             expansion = http_value(keyword.value, constants)
@@ -5732,8 +6174,9 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     candidate_unknown.append((None, expression))
                     continue
                 matches = [
-                    (value if isinstance(value, str) else None, value_expression)
+                    match
                     for key, value, value_expression in candidate.entries if key in names
+                    for match in value_arguments(value, value_expression)
                 ]
                 matched_keys = {key for key, _, _ in candidate.entries if key in names}
                 if matches:
@@ -5747,7 +6190,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             else:
                 unknown.extend(candidate_unknown)
         if explicit:
-            return explicit[:1], []
+            return list(dict.fromkeys(explicit)), []
         if expanded:
             return list(dict.fromkeys(expanded)), []
         return [], list(dict.fromkeys(unknown))
@@ -5813,15 +6256,24 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 and not (http_api == url_first_stream_api and receiver_offset in ambiguous_url_first)
             ):
                 continue
+            index = (1 if http_api in method_first_apis else 0) + receiver_offset
             arguments, unknown_arguments = expanded_keyword_arguments(node, constants, {"url", "uri"})
             if not arguments:
-                index = (1 if http_api in method_first_apis else 0) + receiver_offset
                 if 0 <= index < len(node.args):
-                    arguments = [_python_expression(node.args[index], constants)]
+                    arguments = expression_arguments(node.args[index], constants)
                 else:
                     arguments = unknown_arguments
+            if (
+                http_api not in method_first_apis and index == receiver_offset
+                and any(candidate_api in method_first_apis for candidate_api, _ in http_apis)
+            ):
+                arguments = [(value, expression) for value, expression in arguments if not valid_http_method(value)]
             for value, expression in arguments:
-                download_results[(node, "http", expression)] = {"url": value, "expression": expression, "offset": (node.lineno, node.col_offset)}
+                resolution_key = f"{path}:http:{node.lineno}:{node.col_offset}:{expression}"
+                download_results[(node, "http", expression, value)] = {
+                    "url": value, "expression": expression, "offset": (node.lineno, node.col_offset),
+                    "resolution_key": resolution_key,
+                }
         api = name.rsplit(".", 1)[-1]
         if api not in {"hf_hub_download", "snapshot_download", "from_pretrained"}:
             return
@@ -5928,10 +6380,18 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         for index, element in enumerate(target.elts):
             candidates = []
             for candidate in value_possibilities(value):
-                if not isinstance(candidate, SequenceValue) or candidate.open:
+                if not isinstance(candidate, SequenceValue):
                     candidates.append(None)
                     continue
                 elements = candidate.elements
+                if candidate.open or not candidate.ordered:
+                    if isinstance(element, python_ast.Starred):
+                        candidates.append(SequenceValue(elements, candidate.open, candidate.ordered))
+                    else:
+                        candidates.extend(elements)
+                        if candidate.open or not elements:
+                            candidates.append(None)
+                    continue
                 if not starred and len(elements) == len(target.elts):
                     candidates.append(elements[index])
                 elif starred and len(elements) >= len(target.elts) - 1:
@@ -5948,14 +6408,22 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             values.append(reaching_values(*candidates))
         return values
 
-    def assign(target: python_ast.AST, value: Any, constants: ScopeState, named_expression: bool = False) -> None:
+    def assign(target: python_ast.AST, value: Any, constants: ScopeState, named_expression: bool = False, source: python_ast.AST | None = None) -> None:
         if isinstance(target, python_ast.Name):
             constants.set(target.id, value, named_expression)
+            root = state_name_location(constants, target.id)
+            store_location(root, value, constants)
+            aliases = set()
+            if source is not None:
+                aliases = location_for(source, constants) - {root}
+            constants.values[root[0]][alias_value_key(root)] = reaching_values(*aliases) if aliases else None
         elif isinstance(target, (python_ast.Tuple, python_ast.List)):
             for element, element_value in zip(target.elts, unpacked_target_values(target, value)):
                 assign(element, element_value, constants, named_expression)
         elif isinstance(target, python_ast.Starred):
             assign(target.value, value, constants, named_expression)
+        elif isinstance(target, (python_ast.Attribute, python_ast.Subscript)):
+            assign_location(target, value, constants)
 
     def prebind_loop(scope, body):
         bindings, globals_, nonlocals = scope_bindings(body)
@@ -6000,6 +6468,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             body_scope = copy_scope(head)
             if isinstance(node, (python_ast.For, python_ast.AsyncFor)):
                 assign_iteration_target(node.target, node.iter, body_scope)
+            else:
+                visit_expression(node.test, body_scope)
             process(node.body, body_scope)
             next_head = copy_scope(body_scope)
             merge([before, body_scope], next_head)
@@ -6010,8 +6480,69 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         else:
             _fail(False, f"Python loop analysis did not converge for {path}:{node.lineno}")
         alternate = copy_scope(head)
+        if isinstance(node, python_ast.While):
+            visit_expression(node.test, alternate)
         process(node.orelse, alternate)
         merge([incoming, head, alternate], constants)
+
+    def assign_capture(name, value, constants):
+        assign(python_ast.Name(id=name, ctx=python_ast.Store()), value, constants)
+
+    def assign_match_pattern(pattern, subject, constants):
+        if isinstance(pattern, python_ast.MatchAs):
+            if pattern.name:
+                assign_capture(pattern.name, subject, constants)
+            if pattern.pattern is not None:
+                assign_match_pattern(pattern.pattern, subject, constants)
+        elif isinstance(pattern, python_ast.MatchStar):
+            if pattern.name:
+                assign_capture(pattern.name, subject, constants)
+        elif isinstance(pattern, python_ast.MatchSequence):
+            target = python_ast.Tuple(elts=[
+                python_ast.Starred(value=python_ast.Name(id="capture", ctx=python_ast.Store()))
+                if isinstance(subpattern, python_ast.MatchStar) else python_ast.Name(id="capture", ctx=python_ast.Store())
+                for subpattern in pattern.patterns
+            ])
+            for subpattern, value in zip(pattern.patterns, unpacked_target_values(target, subject)):
+                assign_match_pattern(subpattern, value, constants)
+        elif isinstance(pattern, python_ast.MatchMapping):
+            matched_keys = set()
+            for key_node, subpattern in zip(pattern.keys, pattern.patterns):
+                key = static_key(key_node, constants)
+                matched_keys.add(key)
+                values = []
+                for candidate in value_possibilities(subject):
+                    if not isinstance(candidate, MappingValue):
+                        values.append(None)
+                        continue
+                    entries = {entry_key: (value, expression) for entry_key, value, expression in candidate.entries}
+                    if key is unknown_key:
+                        values.extend(value for value, _ in entries.values())
+                        if candidate.open:
+                            values.append(None)
+                    else:
+                        values.append(entries.get(key, (None, None))[0])
+                assign_match_pattern(subpattern, reaching_values(*values), constants)
+            if pattern.rest:
+                values = []
+                for candidate in value_possibilities(subject):
+                    if isinstance(candidate, MappingValue):
+                        values.append(MappingValue([
+                            (key, value, expression) for key, value, expression in candidate.entries if key not in matched_keys
+                        ], candidate.open, candidate.open_keys - matched_keys))
+                    else:
+                        values.append(None)
+                assign_capture(pattern.rest, reaching_values(*values), constants)
+        elif isinstance(pattern, python_ast.MatchClass):
+            for subpattern in [*pattern.patterns, *pattern.kwd_patterns]:
+                assign_match_pattern(subpattern, None, constants)
+        elif isinstance(pattern, python_ast.MatchOr):
+            alternatives = []
+            for subpattern in pattern.patterns:
+                alternative = copy_scope(constants)
+                assign_match_pattern(subpattern, subject, alternative)
+                alternatives.append(alternative)
+            merge(alternatives, constants)
 
     def process(body: list[python_ast.stmt], constants: ScopeState) -> None:
         for node in body:
@@ -6024,7 +6555,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 if not postponed_annotations:
                     for annotation in function_annotations(node):
                         visit_expression(annotation, constants)
-                assign(python_ast.Name(id=node.name, ctx=python_ast.Store()), None, constants)
+                assign(python_ast.Name(id=node.name, ctx=python_ast.Store()), ("python-callable", "function", ""), constants)
                 defer_function(node, constants.scope)
             elif isinstance(node, python_ast.ClassDef):
                 for decorator in node.decorator_list:
@@ -6033,7 +6564,6 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     visit_expression(base, constants)
                 for keyword in node.keywords:
                     visit_expression(keyword.value, constants)
-                assign(python_ast.Name(id=node.name, ctx=python_ast.Store()), None, constants)
                 class_scope = LexicalScope("class", function_parent(constants.scope))
                 configure_scope(class_scope, node.body)
                 class_state = ScopeState(class_scope, constants)
@@ -6047,6 +6577,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                         module = node.module or ""
                         exports = http_star_exports.get(module)
                         if exports is None:
+                            constants[unknown_star_binding] = True
                             for name in list(constants):
                                 constants[name] = None
                         else:
@@ -6072,7 +6603,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 value = http_value(node.value, constants)
                 for target in node.targets:
                     visit_target(target, constants)
-                    assign(target, value, constants)
+                    assign(target, value, constants, source=node.value)
             elif isinstance(node, python_ast.AnnAssign):
                 if node.value is not None:
                     visit_expression(node.value, constants)
@@ -6081,7 +6612,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     value = None
                 visit_target(node.target, constants)
                 if node.value is not None:
-                    assign(node.target, value, constants)
+                    assign(node.target, value, constants, source=node.value)
                 if not postponed_annotations and constants.scope.kind in {"module", "class"}:
                     visit_expression(node.annotation, constants)
             elif isinstance(node, python_ast.AugAssign):
@@ -6095,7 +6626,6 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 visit_expression(node.iter, constants)
                 process_loop(node, constants)
             elif isinstance(node, python_ast.While):
-                visit_expression(node.test, constants)
                 process_loop(node, constants)
             elif isinstance(node, (python_ast.Try, getattr(python_ast, "TryStar", python_ast.Try))):
                 scopes = []
@@ -6123,16 +6653,11 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 process(node.body, constants)
             elif isinstance(node, python_ast.Match):
                 visit_expression(node.subject, constants)
+                subject = http_value(node.subject, constants)
                 bodies = []
                 for case in node.cases:
                     scope = copy_scope(constants)
-                    for name in python_ast.walk(case.pattern):
-                        if isinstance(name, python_ast.MatchAs) and name.name:
-                            scope[name.name] = None
-                        elif isinstance(name, python_ast.MatchStar) and name.name:
-                            scope[name.name] = None
-                        elif isinstance(name, python_ast.MatchMapping) and name.rest:
-                            scope[name.rest] = None
+                    assign_match_pattern(case.pattern, subject, scope)
                     if case.guard is not None:
                         visit_expression(case.guard, scope)
                     process(case.body, scope)
@@ -6419,6 +6944,15 @@ def _container_base_selection(
         return record["resolved_base_inventory_id"], record["resolved_base_origin"]
     _fail(record["base_inventory_id"] == final_base["id"] and source_base["origin"] == final_base["origin"], f"container final-stage base mismatch for {record['image_id']}")
     return record["base_inventory_id"], source_base["origin"]
+
+
+def _check_container_resolved_base_input(record: dict[str, Any], build: dict[str, Any], reference: str, base_image: dict[str, Any]) -> None:
+    entries = [entry for entry in build.get("local_base_inputs", []) if entry.get("reference") == reference]
+    _fail(len(entries) == 1, f"resolved base local proof coverage mismatch for {record['image_id']}:{reference}")
+    entry = entries[0]
+    _fail(entry["image_manifest_digest"] == record["base_image_digest"] == base_image["manifest_digest"], f"resolved base local manifest mismatch for {record['image_id']}:{reference}")
+    _fail(Path(record["base_oci_layout_path"]) == Path(entry["oci_layout_path"]), f"resolved base local layout mismatch for {record['image_id']}:{reference}")
+    _fail(base_image["config_digest"] == entry["image_config_digest"] and base_image["diff_ids"] == entry["diff_ids"], f"resolved base local inspection mismatch for {record['image_id']}:{reference}")
 
 
 def _git_clone_instructions(
@@ -6790,11 +7324,22 @@ def _source_inventory(
                     if url not in emitted_release_urls:
                         emit_release(url, asset)
                         emitted_release_urls.add(url)
+            legacy_http_callsites = {}
+            for download in python_downloads:
+                if "revision" not in download and not download["url"]:
+                    legacy_key = f"{path}:{download['expression']}"
+                    legacy_http_callsites.setdefault(legacy_key, set()).add(download["resolution_key"])
             for download in python_downloads:
                 expression = download["expression"]
+                legacy_key = f"{path}:{expression}"
                 if "revision" in download:
                     _fail(re.fullmatch(r"[0-9a-f]{40}", download.get("revision") or "") is not None, f"mutable or unresolved Hugging Face revision for {path}:{expression}")
-                url = download["url"] or (resolved_urls or {}).get(f"{path}:{expression}")
+                    url = download["url"] or (resolved_urls or {}).get(legacy_key)
+                else:
+                    url = download["url"] or (resolved_urls or {}).get(download["resolution_key"])
+                    if not url and legacy_key in (resolved_urls or {}):
+                        _fail(len(legacy_http_callsites[legacy_key]) == 1, f"legacy Python download URL resolver is ambiguous for {legacy_key}; use callsite-specific resolution keys")
+                        url = (resolved_urls or {})[legacy_key]
                 _fail(bool(url), f"unresolved Python download URL for {path}:{expression}")
                 _fail(urlsplit(url).scheme in {"http", "https"}, f"unsupported Python download URL for {path}:{url}")
                 download_identity = hashlib.sha256(f"{download['offset']}:{expression}:{url}".encode()).hexdigest()
@@ -7192,24 +7737,9 @@ def _check_production_compiler_invocation(method: dict[str, Any], invocation: di
     _fail(len(argv) == 3 and argv[:2] == ["/bin/sh", "-c"], f"acceptance method must use an explicit confined shell operation for {method_id}")
     _fail("`" not in argv[2] and "$(" not in argv[2], f"acceptance method contains shell command substitution for {method_id}")
     try:
-        lexer = shlex.shlex(argv[2], posix=True, punctuation_chars=True)
-        lexer.whitespace_split = True
-        tokens = list(lexer)
+        commands = auxiliary_shell_commands(argv[2])
     except ValueError as error:
-        raise ParityError(f"acceptance method has invalid shell quoting for {method_id}") from error
-    commands = []
-    current = []
-    for token in tokens:
-        if token == "&&":
-            _fail(bool(current), f"acceptance method has an empty shell operation for {method_id}")
-            commands.append(current)
-            current = []
-        else:
-            _fail(token not in {"|", ";", "&", "(", ")", "<", ">", ">>", "<<"}, f"acceptance method has an unsupported shell operator for {method_id}")
-            current.append(token)
-    if current:
-        commands.append(current)
-    _fail(bool(commands), f"acceptance method has no auxiliary commands for {method_id}")
+        raise ParityError(f"acceptance method {error} for {method_id}") from error
     if operation == "native-finalize":
         allowed = {"/usr/bin/strip", "/bin/chmod"}
     elif operation == "link-assets":
@@ -7526,6 +8056,56 @@ def _check_container_build_command(build_execution: dict[str, Any], build: dict[
     _fail(save_argv[1:] == ["save", "--output", build["oci_archive_path"], build["image_iid"]], f"classic build save command mismatch for {label}")
     _fail(build_execution["terminal"]["ended_monotonic_ns"] <= save_execution["invocation"]["started_monotonic_ns"], f"classic save started before build completion for {label}")
     _fail(save_execution["invocation"]["started_wall_ns"] <= archive_mtime <= save_execution["terminal"]["ended_wall_ns"], f"classic archive freshness mismatch for {label}")
+
+
+def _check_driver_image_evidence(build: dict[str, Any], driver_execution_id: str | None = None) -> None:
+    label = build["image_reference"]
+    build_execution = _check_execution(
+        {"execution": build["execution"]}, driver_execution_id or build["parent_execution_id"],
+        acceptance_run_id=build["acceptance_run_id"], check_command=False,
+    )
+    save_execution = _check_execution(
+        {"execution": build["runtime_executions"]["save"]}, build["execution"]["execution_id"],
+        acceptance_run_id=build["acceptance_run_id"], check_command=False,
+    ) if "save" in build["runtime_executions"] else None
+    build_document = _json_evidence(build["record_path"], _file_digest(Path(build["record_path"])), "driver-image build record")
+    _fail(build_document.get("record_digest") == _digest({key: value for key, value in build_document.items() if key != "record_digest"}), f"driver-image build record digest mismatch for {label}")
+    _fail(build_document == build, f"driver-image build content mismatch for {label}")
+    _check_container_build_command(build_execution, build, save_execution)
+    _check_container_base_inputs(build, build_execution)
+    context_identity, context_entries = _tree_identity(Path(build["context_path"]))
+    _fail(context_identity == build["context_digest"] and context_entries == build["context_entries"], f"driver-image build context mismatch for {label}")
+    _fail(_file_digest(Path(build["definition_path"])) == build["definition_digest"], f"driver-image build definition mismatch for {label}")
+    _fail(_file_digest(Path(build["oci_archive_path"])) == build["oci_archive_digest"], f"driver-image build archive mismatch for {label}")
+    _fail(_tree_identity(Path(build["oci_layout_path"]))[0] == build["oci_layout_digest"], f"driver-image build layout mismatch for {label}")
+    inspection_document = _json_evidence(build["oci_inspection_path"], build["oci_inspection_digest"], "driver-image OCI inspection")
+    _fail(inspection_document.get("record_digest") == _digest({key: value for key, value in inspection_document.items() if key != "record_digest"}) == build["oci_inspection_record_digest"], f"driver-image OCI inspection digest mismatch for {label}")
+    _fail(inspection_document.get("record_type") == "oci_layout_inspection" and inspection_document.get("execution_id") == build["execution_id"] and inspection_document.get("acceptance_run_id") == build["acceptance_run_id"] and inspection_document.get("image_reference") == build["image_reference"], f"driver-image OCI inspection identity mismatch for {label}")
+    recorded_image = inspection_document["inspection"]
+    for key, build_key in (("manifest_digest", "image_manifest_digest"), ("config_digest", "image_config_digest"), ("index_digest", "oci_index_digest"), ("layer_digests", "layer_digests"), ("diff_ids", "diff_ids")):
+        _fail(recorded_image[key] == build[build_key], f"driver-image output identity mismatch for {label}: {key}")
+    recorded_cache = recorded_image.get("loader_cache")
+    image = inspect_oci_layout(
+        Path(build["oci_layout_path"]),
+        expected_image_id=recorded_image.get("image_id"),
+        expected_manifest_digest=build["image_manifest_digest"],
+        execution_context={"execution": recorded_cache["execution"]} if recorded_cache else None,
+    )
+    _fail(image == recorded_image, f"driver-image physical/recorded inspection mismatch for {label}")
+    with tempfile.TemporaryDirectory(prefix="rocm-driver-image-") as temporary:
+        normalized = Path(temporary) / "layout"
+        docker = _prepare_oci_archive_layout(
+            Path(build["oci_archive_path"]), build["image_reference"], normalized,
+            selection_image=build["image_config_digest"], image_id=recorded_image.get("image_id"),
+        )
+        normalized_image = inspect_oci_layout(
+            normalized,
+            expected_image_id=recorded_image.get("image_id"),
+            expected_manifest_digest=build["image_manifest_digest"],
+            execution_context={"execution": recorded_cache["execution"]} if recorded_cache else None,
+        )
+        _fail(normalized_image == recorded_image, f"driver-image normalized archive/recorded inspection mismatch for {label}")
+        _validate_docker_oci_equivalence(normalized_image, docker)
 
 
 def _check_acceptance_production(data: dict[str, Any]) -> None:
@@ -7906,7 +8486,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         execution_records.extend(
             {"execution": run["workload_gpu_activity"]["workload_process_observation_execution"]}
             for component in leaves for run in component["validation_runs"]
-            if "workload_gpu_activity" in run and not _uses_direct_workload_profiler(run) and not run.get("oci_runtime")
+            if "workload_gpu_activity" in run and not _uses_direct_workload_profiler(run)
         )
         execution_records.extend(
             {"execution": endpoint_execution}
@@ -8192,6 +8772,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                 _check_allowed_executable(_check_execution({"execution": nested}, nested["parent_execution_id"], acceptance_run_id=acceptance["id"], check_command=False), allowed_paths)
         if "driver_image" in acceptance:
             image_build = acceptance["driver_image"]
+            _check_driver_image_evidence(image_build, acceptance["driver_execution"]["execution_id"])
             inspection = _json_evidence(image_build["oci_inspection_path"], image_build["oci_inspection_digest"], "driver-image OCI inspection")
             cache = inspection["inspection"].get("loader_cache")
             if cache:
@@ -8236,7 +8817,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                     parent_id = run["execution"]["parent_execution_id"] if activity["profiler_execution"]["execution_id"] == run["execution"]["execution_id"] else run["execution"]["execution_id"]
                     profiler_execution = _check_execution({"execution": activity["profiler_execution"]}, parent_id, acceptance_run_id=run["acceptance_run_id"], check_command=False)
                     _check_allowed_executable(profiler_execution, allowed_paths)
-                    if not run.get("oci_runtime") and "workload_process_observation_execution" in activity:
+                    if "workload_process_observation_execution" in activity:
                         observation_execution = activity["workload_process_observation_execution"]
                         _check_allowed_executable(_check_execution({"execution": observation_execution}, observation_execution["parent_execution_id"], acceptance_run_id=observation_execution["acceptance_run_id"], check_command=False), allowed_paths)
                 if "oci_runtime" in run:
@@ -8526,6 +9107,8 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                 except ValueError as error:
                     raise ParityError(f"invalid base OCI evidence for {record['image_id']}: {error}") from error
                 _fail(base_image["manifest_digest"] == record["base_image_digest"], f"resolved base manifest mismatch for {record['image_id']}")
+                resolved_base_reference = resolved_base_origin.removeprefix(f"base:{definition_path}:")
+                _check_container_resolved_base_input(record, build, resolved_base_reference, base_image)
         _verify_detached_ledger(data)
 
 

@@ -455,11 +455,23 @@ the runner itself and direct or multi-level descendants. They record the actual
 immediate `parent_process_id` and order `ancestor_process_ids` as
 `[immediate parent, ..., runner]`. OCI workloads use a host-executed
 attach-style profiler bound to the daemon-inspected container `State.Pid`, rather than treating the `docker run` client PID as the
-workload parent. A digest-bound
+workload parent. The inspection snapshot records that PID's start ticks and
+argv. Every OCI attach also requires a runner-issued
+`workload_process_observation_execution`: it starts after inspection and before
+profiling, authenticates the inspection digest and container ID, reads real
+`/proc` start ticks, argv, and ancestry, publishes initial-capture readiness,
+rejects PID reuse while polling for exit, and waits for the worker terminal
+before emitting its observation. The
+validator binds the observation's parent, source, environment, result, output,
+freshness, and execution census, and requires its start-tick/argv identity to
+match the independent inspection snapshot. Post-hoc JSON files, missing
+executions, stale process identities, and invalid ancestry or lifetimes fail. A digest-bound
 `workload_process_observation` is required with `execution_id`, `process_id`,
 `parent_process_id` (or the full `ancestor_process_ids` chain), `argv`, `host`,
 `host_id`, `observation_kind`, `started_monotonic_ns`, `ended_monotonic_ns`, and
-`result_digest`. The inline process record must equal that physical observation.
+`result_digest`. OCI observations additionally carry `container_id`,
+`process_start_ticks`, `observed_monotonic_ns`, and
+`exit_observed_monotonic_ns`. The inline process record must equal that physical observation.
 This is the runtime
 producer interface required for every positive AMD and NVIDIA workload; a
 separate platform smoke operation or unrelated concurrent profiler cannot
@@ -2478,7 +2490,11 @@ declare a positive operation
 (`native-finalize`, `wheel-build`, `install-assets`, `link-assets`, `metadata`,
 or `archive-package`) and reconcile the same actual input closure;
 link/metadata-only methods may have no file inputs. Shell command substitution
-is rejected, and every descendant executable must belong to the declared
+is rejected. Only unquoted `&&` separates auxiliary commands; pipelines,
+`||`, background/control operators, redirections, and unquoted newlines fail in
+both the producer and independent validator, while quoted operators and
+backslash-newline continuations remain valid. Installation Python must remain
+inline `-c` code. Every descendant executable must belong to the declared
 operation or the compiler's assembler/linker frontend chain, with a resolved
 physical ELF identity and allowlisted digest. Only the already authenticated
 root executable is exempt from that per-descendant check; auxiliary tools and
@@ -2594,7 +2610,9 @@ base declaration and reference digest. When build arguments change that
 selection, `resolved_base_inventory_id`, `resolved_base_origin`, and
 `resolved_base_reference_digest` explicitly bind the resolved physical base;
 all three are checked together, and base payload/scratch validation uses that
-resolved identity. Classic rootfs payload is validated exactly without
+resolved identity. The final external reference must have exactly one local-base
+entry whose manifest equals `base_image_digest` and whose recorded layout is the
+physical layout reinspected for that same config and ordered diff IDs. Classic rootfs payload is validated exactly without
 requiring `/Dockerfile`; when that optional file is present, its digest must
 match the recorded definition, and any other unexpected payload still fails.
 Native Docker loads and successful
@@ -2610,7 +2628,10 @@ dependency and preload closure before Docker metadata is accepted. Repeated
 validation and archive substitution cannot bypass that comparison. Every OCI
 run has a physical archive/layout and native closure: daemon-resident images
 are exported with a runner-issued `docker image save --output` execution and
-reinspected, while input archives retain their load evidence. Post-cleanup
+reinspected, while input archives retain their load evidence. The acceptance
+`driver_image` receives the same detached build-record, offline command,
+context/definition, local-base, archive/layout, and normalized output-identity
+checks as workload images. Post-cleanup
 absence uses the same Docker CLI path and digest as the runtime, with the full
 `container inspect` argv and Docker's specific `No such container: <id>` error;
 a daemon, permission, or other inspection failure cannot prove absence. Removal
@@ -2644,7 +2665,9 @@ the execution census, where identical duplicates deduplicate and conflicting
 records or source identities fail.
 Digest-check OCI run and daemon inspection records and derive actual network,
 mount, capability, privilege, and backend-appropriate AMD/NVIDIA device state
-from them. PID/IPC/UTS/user/cgroup modes must be private rather than host or
+from them. AMD inspection permits exactly `/dev/kfd` and `/dev/dri`; NVIDIA
+permits `/dev/nvidiactl`, `/dev/nvidia-uvm`, and numbered `/dev/nvidia<N>` nodes,
+with no cross-backend or unrelated additions. PID/IPC/UTS/user/cgroup modes must be private rather than host or
 joined namespaces. Empty/default `UsernsMode` additionally requires a
 container `/proc/<pid>/ns/user` identity distinct from the host, authenticated
 Docker daemon user-namespace remapping, or a numeric nonzero-UID workload with
@@ -2719,8 +2742,11 @@ not HTTP downloads. Dotted attributes, subscripts, and exact named factory
 receivers retain session/client calls without reinterpreting adapter, `__dict__`,
 or `client_config` data; real `httpx._api` functions remain in scope, and
 `http_client_factory`/`http_session_factory` forms are recognized. Conditional
-receivers containing constructors retain compatible instances. Mixed
-bound/unbound `request`/`get`/`stream` calls use receiver compatibility rather
+receivers containing constructors retain compatible instances. Structured and
+Python-instance alternatives survive HTTP-marker unions, including conditional
+constructor classes. Unshadowed `getattr`, `__import__`, `list`/`tuple`
+conversion, and subscripted constructors propagate their actual static markers.
+Mixed bound/unbound `request`/`get`/`stream` calls use receiver compatibility rather
 than arity, preserving optional arguments. Method-first handling applies to
 `request` and proven HTTPX `stream` receivers, while URL-first wrappers retain
 their first URL expression, including unresolved variables and URL-returning
@@ -2736,8 +2762,18 @@ parents, and methods and class-body lambdas skip every class namespace.
 async context forms.
 Reaching-definition analysis invalidates imports, deletions, repeated-loop
 bindings, and comprehension assignment expressions, and merges loop-else paths
-conservatively; comprehension-local targets do not leak. Ambiguous revisions
-always require their callsite's typed resolver entry. URL download and mutable
+conservatively; comprehension-local targets do not leak. Open unpacking retains
+known elements plus unknown possibilities, starred sequence alternatives remain
+separate, and set destructuring is unordered. While tests reevaluate from every
+loop-head state with short-circuit merging and final-test effects. Unknown star
+imports suppress builtin assumptions for every name they may export. Ambiguous
+revisions always require their callsite's typed resolver entry. Every statically
+known Python HTTP URL alternative emits its own URL/release record. Residual
+dynamic HTTP URLs carry a `resolution_key` of the form
+`path:http:line:column:expression`, so independent callsites require independent
+resolver entries. A legacy `path:expression` entry remains valid only for one
+unresolved HTTP callsite; a legacy key colliding across callsites fails rather
+than silently sharing one URL. URL download and mutable
 content semantics are derived from each regex match's own source position, so
 documentation-first/download-second non-archive and mutable URLs cannot bypass
 offline evidence. Shell continuations are folded before associating URLs and

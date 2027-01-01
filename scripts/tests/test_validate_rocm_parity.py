@@ -32,7 +32,7 @@ import scripts.rocm_oci_runtime as oci_runtime_module
 from scripts.rocm_binary_evidence import inspect_archive, inspect_elf_bytes, inspect_wheel, snapshot_tree
 from scripts.rocm_config import canonicalize_configuration, canonicalize_pair, canonicalizer_digest
 from scripts.rocm_execution import _activity_symlink_snapshot, canonical_digest, compiler_argument_inputs, execute, read_activity_trace, validate_activity_executions, validate_execution_record
-from scripts.rocm_acceptance import run_production
+from scripts.rocm_acceptance import _validate_auxiliary_operation, run_production
 from scripts.rocm_oci_runtime import _docker_archive_from_oci, _docker_userns_remapping, _prepare_oci_archive_layout, _probe_events, _tree_identity, _verify_inspected_confinement, _verify_inspected_container_identity, _verify_userns_confinement, build_image, build_image_classic, docker_external_image_references, docker_stages, docker_syntax_references, docker_target_stage, run_container, run_host_driver_confinement
 from scripts.rocm_oci_evidence import _apply_layer, _final_regular_content, inspect_oci_layout
 from scripts.rocm_numerical import _hota_assignments, _match_frame, _structured_field_datatypes, _tracker_backend, _tracker_records, _validate_structured_values, compute_metric
@@ -56,12 +56,15 @@ from scripts.validate_rocm_parity import (
     _check_workload_process,
     _check_attach_ancestry,
     _workload_process_observation_code,
+    _oci_workload_process_observation_code,
     _check_snapshot_tree_source,
     _check_host_bound_execution,
     _check_completed_before,
     _check_oci_archive_evidence,
     _check_container_cleanup,
     _check_container_base_inputs,
+    _check_container_resolved_base_input,
+    _check_driver_image_evidence,
     _check_confinement_denials,
     _oci_nested_executions,
     _check_native_oci_load_evidence,
@@ -6150,6 +6153,44 @@ def test_auxiliary_shell_command_substitution_is_rejected(script):
         _check_production_compiler_invocation(method, invocation, {"compiler_path": ""})
 
 
+@pytest.mark.parametrize("script", [
+    "/bin/cp /a /b || /usr/bin/python3 /tmp/external.py",
+    "/bin/cp /a /b\n/usr/bin/python3 /tmp/external.py",
+    "/bin/cp /a /b; /usr/bin/python3 /tmp/external.py",
+    "/bin/cp /a /b | /usr/bin/python3 /tmp/external.py",
+    "/bin/cp /a /b |& /usr/bin/python3 /tmp/external.py",
+    "/bin/cp /a /b & /usr/bin/python3 /tmp/external.py",
+    "/bin/cp /a /b 2> /tmp/log",
+    "/bin/cp /a /b 2>> /tmp/log",
+    "/bin/cp /a /b 2>&1",
+    "/bin/cp /a /b &> /tmp/log",
+    "/bin/cp /a /b <<< /tmp/input",
+    "/bin/cp /a /b >| /tmp/output",
+    "/bin/cp /a /b &&& /bin/chmod 0644 /b",
+    "/bin/cp /a /b ;; /bin/chmod 0644 /b",
+    "/bin/cp /a /b ;& /bin/chmod 0644 /b",
+    "/bin/cp /a /b ;;& /bin/chmod 0644 /b",
+])
+def test_auxiliary_shell_control_operators_are_rejected_by_both_validators(script):
+    method = {"id": "build-amd-control", "method_type": "auxiliary", "operation": "install-assets", "source_inputs": {}, "argv": ["/bin/sh", "-c", script]}
+    with pytest.raises(ValueError, match="unsupported shell operator"):
+        _validate_auxiliary_operation(method)
+    with pytest.raises(ParityError, match="unsupported shell operator"):
+        _check_production_compiler_invocation(method, method, {"compiler_path": ""})
+
+
+def test_auxiliary_shell_preserves_quoted_and_continued_and_commands():
+    script = "/bin/cp '/tmp/a&&b' '/tmp/out>file' && \\\n /bin/chmod 0644 '/tmp/out>file' && /usr/bin/python3 -c 'print(\"&& || >\\n\")'"
+    method = {"id": "build-amd-valid-shell", "method_type": "auxiliary", "operation": "install-assets", "source_inputs": {}, "argv": ["/bin/sh", "-c", script]}
+    _validate_auxiliary_operation(method)
+    _check_production_compiler_invocation(method, method, {"compiler_path": ""})
+    method["argv"][2] = "/usr/bin/python3 /tmp/external.py"
+    with pytest.raises(ValueError, match="inline reviewed installation logic"):
+        _validate_auxiliary_operation(method)
+    with pytest.raises(ParityError, match="inline reviewed installation logic"):
+        _check_production_compiler_invocation(method, method, {"compiler_path": ""})
+
+
 def test_physical_elf_compiler_wrapper_is_rejected_by_descendant_policy(tmp_path):
     wrapper_source = tmp_path / "wrapper.c"
     wrapper_source.write_text('#include <unistd.h>\nint main(int argc, char **argv) { (void)argc; argv[0] = (char *)"/usr/bin/cc"; execv("/usr/bin/cc", argv); return 127; }\n')
@@ -6227,6 +6268,70 @@ def _compile_production_fixture(tmp_path, decoy=False):
     manifest_path = tmp_path / "manifest.json"
     manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
     return manifest, manifest_path
+
+
+def _external_builder_manifest(root, separator):
+    manifest, manifest_path = _compile_production_fixture(root)
+    method = manifest["methods"][0]
+    source, source_digest = next(iter(method["source_inputs"].items()))
+    repository = Path(manifest["repository_root"])
+    builder = repository / "external_builder.py"
+    output = Path(method["root"]) / "libactual.so"
+    builder.write_text(
+        "from pathlib import Path\nimport sys\n"
+        "out=Path(sys.argv[1]); out.write_bytes(Path(sys.argv[2]).read_bytes()+b'external-builder\\n')\n"
+    )
+    expected = Path(source).read_bytes() + b"external-builder\n"
+    script = (
+        f"/bin/cp /definitely/missing /unused{separator}"
+        f"/usr/bin/python3 {shlex.quote(str(builder))} {shlex.quote(str(output))} {shlex.quote(source)}"
+    )
+    method.update({
+        "id": "build-amd-external-script", "method_type": "auxiliary", "operation": "install-assets",
+        "argv": ["/bin/sh", "-c", script],
+        "source_inputs": {
+            str(builder): "sha256:" + hashlib.sha256(builder.read_bytes()).hexdigest(),
+            source: source_digest,
+        },
+        "outputs": {"libactual.so": "sha256:" + hashlib.sha256(expected).hexdigest()},
+    })
+    method.pop("dependency_file")
+    method.pop("link_inputs")
+    manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+    return method, manifest_path
+
+
+@pytest.mark.parametrize("separator", [" || ", "\n"])
+def test_auxiliary_external_builder_command_chains_fail_end_to_end(tmp_path, separator):
+    method, manifest_path = _external_builder_manifest(tmp_path, separator)
+    with pytest.raises(ParityError, match="unsupported shell operator"):
+        _check_production_compiler_invocation(method, method, {"compiler_path": ""})
+    with pytest.raises(ValueError, match="unsupported shell operator"):
+        run_production(manifest_path)
+
+
+def test_auxiliary_quoted_and_command_chain_succeeds_end_to_end(tmp_path):
+    manifest, manifest_path = _compile_production_fixture(tmp_path)
+    method = manifest["methods"][0]
+    prebuilt = tmp_path / "pre&&built>.so"
+    shutil.copy2(tmp_path / "expected.so", prebuilt)
+    output_name = "libactual&&out>.so"
+    output = Path(method["root"]) / output_name
+    script = shlex.join(["/bin/cp", str(prebuilt), str(output)]) + " && " + shlex.join(["/bin/chmod", "0644", str(output)])
+    method.update({
+        "id": "build-amd-quoted-and", "method_type": "auxiliary", "operation": "install-assets",
+        "argv": ["/bin/sh", "-c", script],
+        "source_inputs": {str(prebuilt): "sha256:" + hashlib.sha256(prebuilt.read_bytes()).hexdigest()},
+        "outputs": {output_name: "sha256:" + hashlib.sha256(prebuilt.read_bytes()).hexdigest()},
+    })
+    method.pop("dependency_file")
+    method.pop("link_inputs")
+    manifest["sealed_source_roots"].append(str(tmp_path))
+    manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+    result = run_production(manifest_path)
+    production = json.loads(Path(result["path"]).read_text())
+    assert production["methods"][0]["outputs"] == method["outputs"]
+    assert output.read_bytes() == prebuilt.read_bytes()
 
 
 def test_production_compiler_input_closure_rejects_decoys_and_substitution(tmp_path):
@@ -7422,6 +7527,90 @@ def test_valid_full_parity_validator_fixture():
     data = ledger()
     make_full_acceptance(data)
     validate_ledger(data, full_parity=True)
+
+
+def _driver_image_evidence_fixture(root):
+    context = root / "context"
+    context.mkdir()
+    (context / "tool").write_text("fixture\n")
+    (context / "Dockerfile").write_text("FROM scratch\nCOPY tool /tool\n")
+    return build_image_classic(
+        context_path=context, definition_path=context / "Dockerfile",
+        output_archive=root / "image.tar", output_layout=root / "layout", evidence_root=root,
+        execution_id="driver-image-check", acceptance_run_id="acceptance", parent_execution_id="driver",
+        environment={"PATH": "/usr/bin:/bin"}, image_reference="parity-driver-image-check:latest",
+        image_id="driver-image-check", source_commit=COMMIT, source_tree_digest=DIGEST,
+    )
+
+
+def _rewrite_driver_image_build_record(build):
+    record = copy.deepcopy(build)
+    record.pop("record_digest", None)
+    record["record_digest"] = _digest(record)
+    Path(build["record_path"]).write_bytes(json.dumps(record, sort_keys=True, separators=(",", ":")).encode())
+    build["record_digest"] = record["record_digest"]
+
+
+def _rewrite_driver_image_option(build, option, value):
+    execution = build["execution"]
+    for kind in ("invocation", "terminal"):
+        path = Path(execution[f"{kind}_path"])
+        document = json.loads(path.read_text())
+        index = next(index for index, argument in enumerate(document["argv"]) if argument == option or argument.startswith(option + "="))
+        document["argv"][index] = f"{option}={value}"
+        document["command"] = shlex.join(document["argv"])
+        document["record_digest"] = _digest({key: value for key, value in document.items() if key != "record_digest"})
+        path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+        execution[f"{kind}_digest"] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    _rewrite_driver_image_build_record(build)
+
+
+@pytest.mark.parametrize("option,value,message", [
+    ("--network", "host", "container build network is not offline"),
+    ("--pull", "true", "container build pull is not disabled"),
+])
+def test_driver_image_rejects_non_offline_build_commands(tmp_path, option, value, message):
+    build = _driver_image_evidence_fixture(tmp_path)
+    _rewrite_driver_image_option(build, option, value)
+    with pytest.raises(ParityError, match=message):
+        _check_driver_image_evidence(build)
+
+
+def test_driver_image_rejects_stale_detached_record(tmp_path):
+    build = _driver_image_evidence_fixture(tmp_path)
+    path = Path(build["record_path"])
+    document = json.loads(path.read_text())
+    document["image_reference"] = "stale-driver-image"
+    document["record_digest"] = _digest({key: value for key, value in document.items() if key != "record_digest"})
+    path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+    with pytest.raises(ParityError, match="driver-image build content mismatch"):
+        _check_driver_image_evidence(build)
+
+
+def test_driver_image_requires_external_base_proof(tmp_path):
+    build = _driver_image_evidence_fixture(tmp_path)
+    definition = Path(build["definition_path"])
+    definition.write_text("FROM example.invalid/unproven:latest\n")
+    build["definition_digest"] = "sha256:" + hashlib.sha256(definition.read_bytes()).hexdigest()
+    build["context_digest"], build["context_entries"] = _tree_identity(Path(build["context_path"]))
+    _rewrite_driver_image_build_record(build)
+    with pytest.raises(ParityError, match="container local base proof coverage mismatch"):
+        _check_driver_image_evidence(build)
+
+
+def test_driver_image_output_manifest_is_checked(tmp_path):
+    build = _driver_image_evidence_fixture(tmp_path)
+    build["image_manifest_digest"] = DIGEST
+    _rewrite_driver_image_build_record(build)
+    with pytest.raises(ParityError, match="driver-image output identity mismatch"):
+        _check_driver_image_evidence(build)
+
+
+def test_driver_image_uses_acceptance_driver_parent(tmp_path):
+    build = _driver_image_evidence_fixture(tmp_path)
+    _check_driver_image_evidence(build, "driver")
+    with pytest.raises(ParityError, match="invalid execution evidence"):
+        _check_driver_image_evidence(build, "other-driver")
 
 
 def test_public_full_parity_rejects_fixture_evidence():
@@ -11053,6 +11242,17 @@ def test_nvidia_oci_worker_uses_native_devices_and_cuda_closure():
         _check_oci_native_closure(without_cuda, backend="nvidia")
 
 
+@pytest.mark.parametrize("backend,devices", [
+    ("amd", {"/dev/kfd", "/dev/dri", "/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia0"}),
+    ("amd", {"/dev/kfd", "/dev/dri", "/dev/tty"}),
+    ("nvidia", {"/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia0", "/dev/kfd", "/dev/dri"}),
+    ("nvidia", {"/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia0", "/dev/tty"}),
+])
+def test_oci_device_policy_rejects_cross_backend_and_unrelated_devices(backend, devices):
+    with pytest.raises(ParityError, match=f"unexpected inspected {backend.upper()} device exposure"):
+        _check_oci_device_policy(backend, devices)
+
+
 def test_nvidia_oci_runner_enumerates_devices_and_exports_daemon_image(tmp_path):
     context = tmp_path / "context"
     context.mkdir()
@@ -11369,6 +11569,7 @@ def test_buildx_and_classic_builder_commands_enforce_offline_identity(tmp_path):
         _container_base_selection({**resolved_record, "resolved_base_origin": "base:Dockerfile:${BASE}"}, source_base, "Dockerfile", definition_text, build["build_args"])
     execution = validate_execution_record(build["execution"], acceptance_run_id="acceptance", parent_execution_id="driver")
     _check_container_build_command(execution, build)
+    _check_driver_image_evidence(build)
     wrong_inspection = execute(
         ["/usr/bin/python3", "-c", "print('Name: default\\nDriver: docker')"],
         cwd=tmp_path, evidence_root=tmp_path, execution_id="substitute-builder-inspection",
@@ -11473,6 +11674,60 @@ def test_docker_arg_base_selection_is_preserved_and_unresolved_from_fails():
     assert final["image"] == "scratch" and [stage["image"] for stage in final["target_stage"]["ancestors"]] == ["first", "scratch"]
     with pytest.raises(ParityError, match="unknown Docker target stage"):
         _final_docker_base("Dockerfile", targeted, target="missing")
+
+
+def test_final_external_base_rejects_same_payload_manifest_layout_substitution(tmp_path):
+    references = ["example.invalid/base-a:1", "example.invalid/base-b:1"]
+    layouts = [tmp_path / "layout-a", tmp_path / "layout-b"]
+    for layout in layouts:
+        _nested_zstd_oci_layout(layout)
+    index_path = layouts[1] / "index.json"
+    index = json.loads(index_path.read_text())
+    nested_descriptor = index["manifests"][0]
+    nested_path = layouts[1] / "blobs" / "sha256" / nested_descriptor["digest"].removeprefix("sha256:")
+    nested = json.loads(nested_path.read_text())
+    manifest_descriptor = nested["manifests"][0]
+    manifest_path = layouts[1] / "blobs" / "sha256" / manifest_descriptor["digest"].removeprefix("sha256:")
+    manifest = json.loads(manifest_path.read_text())
+    manifest["annotations"] = {"org.deepstream.test.variant": "second"}
+    manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    manifest_digest = "sha256:" + hashlib.sha256(manifest_bytes).hexdigest()
+    (layouts[1] / "blobs" / "sha256" / manifest_digest.removeprefix("sha256:")).write_bytes(manifest_bytes)
+    manifest_path.unlink()
+    manifest_descriptor.update(digest=manifest_digest, size=len(manifest_bytes))
+    nested_bytes = json.dumps(nested, sort_keys=True, separators=(",", ":")).encode()
+    nested_digest = "sha256:" + hashlib.sha256(nested_bytes).hexdigest()
+    (layouts[1] / "blobs" / "sha256" / nested_digest.removeprefix("sha256:")).write_bytes(nested_bytes)
+    nested_path.unlink()
+    index["manifests"][0].update(digest=nested_digest, size=len(nested_bytes))
+    index_path.write_bytes(json.dumps(index, sort_keys=True, separators=(",", ":")).encode())
+    inspections = [inspect_oci_layout(layout) for layout in layouts]
+    assert inspections[0]["manifest_digest"] != inspections[1]["manifest_digest"]
+    assert inspections[0]["config_digest"] == inspections[1]["config_digest"]
+    assert inspections[0]["rootfs_entries"] == inspections[1]["rootfs_entries"]
+    build = {"local_base_inputs": [
+        {
+            "reference": reference, "oci_layout_path": str(layout),
+            "image_manifest_digest": inspection["manifest_digest"], "image_config_digest": inspection["config_digest"],
+            "diff_ids": inspection["diff_ids"],
+        }
+        for reference, layout, inspection in zip(references, layouts, inspections, strict=True)
+    ]}
+    record = {
+        "image_id": "child", "base_image_digest": inspections[1]["manifest_digest"],
+        "base_oci_layout_path": str(layouts[1]),
+    }
+    _check_container_resolved_base_input(record, build, references[1], inspections[1])
+    substituted = {
+        **record, "base_image_digest": inspections[0]["manifest_digest"],
+        "base_oci_layout_path": str(layouts[0]),
+    }
+    with pytest.raises(ParityError, match="resolved base local manifest mismatch"):
+        _check_container_resolved_base_input(substituted, build, references[1], inspections[0])
+    duplicated = copy.deepcopy(build)
+    duplicated["local_base_inputs"].append(copy.deepcopy(duplicated["local_base_inputs"][1]))
+    with pytest.raises(ParityError, match="resolved base local proof coverage mismatch"):
+        _check_container_resolved_base_input(record, duplicated, references[1], inspections[1])
 
 
 def test_external_image_arguments_follow_stage_scope_and_heredocs():
@@ -12227,6 +12482,77 @@ def _rewrite_oci_daemon_inspection(runtime, update):
     record_path.write_bytes(json.dumps(record, sort_keys=True, separators=(",", ":")).encode())
     runtime["record_digest"] = record["record_digest"]
     return document
+
+
+def _add_oci_device_evidence(runtime, path):
+    runtime["devices"].append({"source": path, "target": path, "source_type": "character-device"})
+    inspected = {"PathOnHost": path, "PathInContainer": path, "CgroupPermissions": "rwm"}
+    runtime["actual_devices"].append(inspected)
+    _rewrite_oci_daemon_inspection(runtime, lambda document: document["inspection"]["HostConfig"].setdefault("Devices", []).append(inspected))
+    execution = runtime["execution"]
+    for kind in ("invocation", "terminal"):
+        envelope_path = Path(execution[f"{kind}_path"])
+        envelope = json.loads(envelope_path.read_text())
+        argv = list(envelope["argv"])
+        image_index = argv.index(runtime["image_config_digest"])
+        argv[image_index:image_index] = ["--device", f"{path}:{path}"]
+        envelope["argv"] = argv
+        envelope["command"] = shlex.join(argv)
+        envelope["devices"] = copy.deepcopy(runtime["devices"])
+        envelope["record_digest"] = _digest({key: value for key, value in envelope.items() if key != "record_digest"})
+        envelope_path.write_bytes(json.dumps(envelope, sort_keys=True, separators=(",", ":")).encode())
+        execution[f"{kind}_digest"] = "sha256:" + hashlib.sha256(envelope_path.read_bytes()).hexdigest()
+        if kind == "terminal":
+            runtime["host_argv"] = argv
+            runtime["host_command"] = envelope["command"]
+    record = copy.deepcopy(runtime)
+    record.pop("record_digest", None)
+    record["record_digest"] = _digest(record)
+    Path(runtime["record_path"]).write_bytes(json.dumps(record, sort_keys=True, separators=(",", ":")).encode())
+    runtime["record_digest"] = record["record_digest"]
+
+
+@pytest.mark.parametrize("backend,additions", [
+    ("amd", ["/dev/nvidia0"]),
+    ("amd", ["/dev/tty"]),
+    ("nvidia", ["/dev/kfd", "/dev/dri"]),
+])
+def test_full_oci_runtime_rejects_unpermitted_inspected_devices(tmp_path, backend, additions):
+    context = tmp_path / "context"
+    context.mkdir()
+    application = context / "deepstream-app"
+    application.write_bytes(_static_app_fixture(backend, device="/dev/kfd" if backend == "amd" else "/dev/nvidia0"))
+    application.chmod(0o755)
+    (context / "Dockerfile").write_text('FROM scratch\nCOPY . /\nENTRYPOINT ["/deepstream-app"]\n')
+    if backend == "nvidia":
+        (context / "libcuda.so.1").write_bytes(_elf_fixture("nvidia", "libcuda.so.1"))
+        source = tmp_path / "consumer.s"
+        source.write_text(".section .text\n")
+        subprocess.run([
+            "cc", "-shared", "-nostdlib", "-Wl,--build-id=none", "-Wl,--no-as-needed,-soname,libconsumer.so", "-Wl,-rpath,$ORIGIN",
+            f"-L{context}", "-l:libcuda.so.1", "-x", "assembler", str(source), "-o", str(context / "libconsumer.so"),
+        ], check=True, capture_output=True)
+    image_reference = f"parity-{backend}-device-policy:{hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16]}"
+    build = build_image_classic(
+        context_path=context, definition_path=context / "Dockerfile",
+        output_archive=tmp_path / "image.tar", output_layout=tmp_path / "layout", evidence_root=tmp_path,
+        execution_id=f"{backend}-device-build", acceptance_run_id="acceptance", parent_execution_id="driver",
+        environment={"PATH": "/usr/bin:/bin"}, image_reference=image_reference, image_id=f"{backend}-device-policy",
+        source_commit=COMMIT, source_tree_digest=DIGEST,
+    )
+    runtime = run_container(
+        image=image_reference, evidence_root=tmp_path, execution_id=f"{backend}-device-run",
+        acceptance_run_id="acceptance", parent_execution_id="driver", working_dir="/",
+        rocm_devices=backend == "amd", nvidia_devices=backend == "nvidia",
+        image_manifest_digest=build["image_manifest_digest"], image_config_digest=build["image_config_digest"],
+        environment={"PATH": "/usr/bin:/bin"}, source_commit=COMMIT, source_tree_digest=DIGEST, require_success=True,
+    )
+    allowed = {runtime["runtime_identity"]["docker_cli_path"]}
+    _check_oci_runtime_evidence(runtime, "acceptance", allowed, backend=backend)
+    for path in additions:
+        _add_oci_device_evidence(runtime, path)
+    with pytest.raises(ParityError, match=f"unexpected inspected {backend.upper()} device exposure"):
+        _check_oci_runtime_evidence(runtime, "acceptance", allowed, backend=backend)
 
 
 def _launch_state_fixture():
@@ -15001,7 +15327,7 @@ def test_http_method_url_union_preserves_both_interpretations():
     )
     _, downloads = _python_dynamic_inventory("method_url_union.py", source)
     assert {(download["url"], download["expression"]) for download in downloads} == {
-        (None, "method"), (None, "PAYLOAD_URL"),
+        ("https://example.invalid/actual.onnx", "method"), (None, "PAYLOAD_URL"),
     }
 
 
@@ -15577,6 +15903,161 @@ def test_http_aliased_call_result_does_not_retain_callable_marker(tmp_path):
     } == {f"release:fetch.py:{first}"}
 
 
+def test_http_attribute_and_subscript_locations(tmp_path):
+    attribute_url = "https://example.invalid/attribute.onnx"
+    source = (
+        "import httpx\n"
+        "class Config:\n"
+        "    def run(self):\n"
+        f"        self.c = httpx.Client()\n        self.c.get('{attribute_url}')\n"
+        "        self.session = {}\n        self.session.get(MAPPING_URL)\n"
+    )
+    _, downloads = _python_dynamic_inventory("attribute_locations.py", source)
+    assert [(download["url"], download["expression"]) for download in downloads] == [(attribute_url, repr(attribute_url))]
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    with pytest.raises(ParityError, match=f"missing offline input asset for {attribute_url}"):
+        _source_inventory(**arguments)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, [attribute_url])
+    records = _source_inventory(**arguments)
+    assert any(record["category"] == "release" and record["origin"] == f"release:fetch.py:{attribute_url}" for record in records)
+
+    overwritten = (
+        "import httpx\n"
+        "clients = [httpx.Client()]\n"
+        "clients[0] = {}\n"
+        "clients[0].get(STALE_URL)\n"
+        "for c in clients:\n"
+        "    c.get(ITERATION_URL)\n"
+    )
+    _, downloads = _python_dynamic_inventory("overwritten_subscript.py", overwritten)
+    assert downloads == []
+
+    merged = (
+        "import httpx\n"
+        "clients = [httpx.Client()]\n"
+        "other = clients\n"
+        "if flag:\n"
+        "    clients[0] = {}\n"
+        "other[0].get(BRANCH_ALIAS_URL)\n"
+        "def setup():\n"
+        "    clients[0] = httpx.Client()\n"
+        "setup()\n"
+        "other[0].get(DEFERRED_URL)\n"
+    )
+    _, downloads = _python_dynamic_inventory("merged_locations.py", merged)
+    assert {(download["url"], download["expression"]) for download in downloads} == {
+        (None, "BRANCH_ALIAS_URL"), (None, "DEFERRED_URL"),
+    }
+
+    cross_method = (
+        "import httpx\n"
+        "class Config:\n"
+        "    def setup(self):\n"
+        "        self.c = httpx.Client()\n"
+        "    def run(self):\n"
+        "        self.c.get(CROSS_METHOD_URL)\n"
+    )
+    _, downloads = _python_dynamic_inventory("cross_method.py", cross_method)
+    assert [(download["url"], download["expression"]) for download in downloads] == [(None, "CROSS_METHOD_URL")]
+
+
+def test_http_class_outer_name_remains_bound_during_class_body(tmp_path):
+    url = "https://example.invalid/class-outer.onnx"
+    source = f"import httpx\nC = httpx.Client()\nclass C:\n    C.get('{url}')\n"
+    _, downloads = _python_dynamic_inventory("class_outer.py", source)
+    assert [(download["url"], download["expression"]) for download in downloads] == [(url, repr(url))]
+    root = tmp_path / "class-outer"
+    root.mkdir()
+    arguments = _python_source_inventory_arguments(root, source)
+    arguments["offline_assets"] = _python_offline_assets(root, [url])
+    records = _source_inventory(**arguments)
+    assert any(record["category"] == "release" and record["origin"] == f"release:fetch.py:{url}" for record in records)
+
+
+def test_http_match_subject_values_reach_captures(tmp_path):
+    source = (
+        "import httpx, requests\n"
+        "match [httpx.Client(), {}, requests.Session()]:\n"
+        "    case [first, *rest]:\n"
+        "        first.get(FIRST_URL)\n"
+        "        rest[0].get(MAPPING_URL)\n"
+        "        rest[1].get(REST_URL)\n"
+        "match {'client': httpx.Client(), 'nested': {'session': requests.Session()}, 'mapping': {}, 'other': requests.Session()}:\n"
+        "    case {'client': c, 'nested': {'session': session}, 'mapping': mapping, **rest}:\n"
+        "        c.get(CLIENT_URL)\n"
+        "        session.get(SESSION_URL)\n"
+        "        mapping.get(MAPPING_URL)\n"
+        "        rest['other'].get(REST_CLIENT_URL)\n"
+        "match [httpx.Client()]:\n"
+        "    case [c] | (c,):\n"
+        "        c.get(OR_URL)\n"
+    )
+    _, downloads = _python_dynamic_inventory("match_subjects.py", source)
+    assert [(download["url"], download["expression"]) for download in downloads] == [
+        (None, "FIRST_URL"), (None, "REST_URL"), (None, "CLIENT_URL"),
+        (None, "SESSION_URL"), (None, "REST_CLIENT_URL"), (None, "OR_URL"),
+    ]
+
+    url = "https://example.invalid/match.onnx"
+    exact = f"import httpx\nmatch [httpx.Client(), {{}}]:\n    case [c, other]:\n        c.get('{url}')\n        other.get(MAPPING_URL)\n"
+    root = tmp_path / "match"
+    root.mkdir()
+    arguments = _python_source_inventory_arguments(root, exact)
+    with pytest.raises(ParityError, match=f"missing offline input asset for {url}"):
+        _source_inventory(**arguments)
+    arguments["offline_assets"] = _python_offline_assets(root, [url])
+    records = _source_inventory(**arguments)
+    assert any(record["category"] == "release" and record["origin"] == f"release:fetch.py:{url}" for record in records)
+
+
+def test_http_local_urlopen_callables_do_not_inherit_urllib(tmp_path):
+    local = (
+        "def urlopen(url):\n"
+        "    return url\n"
+        "urlopen('https://example.invalid/local-open.onnx')\n"
+        "urlretrieve = lambda url: url\n"
+        "urlretrieve('https://example.invalid/local-retrieve.onnx')\n"
+    )
+    _, downloads = _python_dynamic_inventory("local_urlopen.py", local)
+    assert downloads == []
+    root = tmp_path / "local-callable"
+    root.mkdir()
+    arguments = _python_source_inventory_arguments(root, local)
+    records = _source_inventory(**arguments)
+    assert not any(record["category"] == "release" and "local-" in record["origin"] for record in records)
+
+    unknown = (
+        "urlopen('https://example.invalid/unknown-open.onnx')\n"
+        "urlretrieve('https://example.invalid/unknown-retrieve.onnx')\n"
+    )
+    _, downloads = _python_dynamic_inventory("unknown_urlopen.py", unknown)
+    assert [download["url"] for download in downloads] == [
+        "https://example.invalid/unknown-open.onnx", "https://example.invalid/unknown-retrieve.onnx",
+    ]
+    imported = (
+        "from urllib.request import urlopen, urlretrieve\n"
+        "urlopen('https://example.invalid/urllib-open.onnx')\n"
+        "urlretrieve('https://example.invalid/urllib-retrieve.onnx')\n"
+    )
+    _, downloads = _python_dynamic_inventory("imported_urlopen.py", imported)
+    assert [download["url"] for download in downloads] == [
+        "https://example.invalid/urllib-open.onnx", "https://example.invalid/urllib-retrieve.onnx",
+    ]
+
+    root = tmp_path / "unknown-callable"
+    root.mkdir()
+    arguments = _python_source_inventory_arguments(root, unknown)
+    with pytest.raises(ParityError, match="missing offline input asset for https://example.invalid/unknown-open.onnx"):
+        _source_inventory(**arguments)
+    urls = ["https://example.invalid/unknown-open.onnx", "https://example.invalid/unknown-retrieve.onnx"]
+    arguments["offline_assets"] = _python_offline_assets(root, urls)
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{url}" for url in urls}
+
+
 def test_http_aliases_reanalyze_module_and_converge_competing_writers():
     source = (
         "import httpx\n"
@@ -15667,6 +16148,231 @@ def test_abbreviated_http_session_and_client_constructors_are_tracked():
         "https://example.invalid/async-client.bin",
         "https://example.invalid/alias-async-client.bin",
     ]
+
+
+def test_http_sequence_alternatives_open_and_unordered_unpacking(tmp_path):
+    urls = [
+        "https://example.invalid/open-unpack.onnx",
+        "https://example.invalid/starred-alternative.onnx",
+        "https://example.invalid/set-unpack.onnx",
+    ]
+    source = (
+        "import httpx\n"
+        "def fetch(others):\n"
+        "    c, *rest = [httpx.Client(), *others]\n"
+        f"    c.get({urls[0]!r})\n"
+        "values = [*([{}] if flag else [httpx.Client()])]\n"
+        f"values[0].get({urls[1]!r})\n"
+        "first, second = {httpx.Client(), None}\n"
+        f"second.get({urls[2]!r})\n"
+    )
+    _, downloads = _python_dynamic_inventory("fetch.py", source)
+    assert [(download["url"], download["expression"]) for download in downloads] == [
+        (url, repr(url)) for url in urls
+    ]
+
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    with pytest.raises(ParityError, match=f"missing offline input asset for {urls[0]}"):
+        _source_inventory(**arguments)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, urls)
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{url}" for url in urls}
+
+    probe = (
+        "import json\n"
+        "from scripts.validate_rocm_parity import _python_dynamic_inventory\n"
+        f"source = {source!r}\n"
+        "_, downloads = _python_dynamic_inventory('fetch.py', source)\n"
+        "print(json.dumps([[download['url'], download['expression']] for download in downloads]))\n"
+    )
+    expected = [[url, repr(url)] for url in urls]
+    for seed in ("0", "1", "12", "19"):
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", probe],
+            cwd=Path(__file__).resolve().parents[2],
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": seed},
+            check=True, capture_output=True, text=True,
+        )
+        assert json.loads(result.stdout) == expected
+
+
+def test_http_while_test_rejoins_loop_head_and_requires_offline_asset(tmp_path):
+    url = "https://example.invalid/while-second-test.onnx"
+    source = (
+        "import httpx\n"
+        "c = {}\n"
+        "i = 0\n"
+        f"while (not i) or c.get({url!r}):\n"
+        "    if i:\n"
+        "        break\n"
+        "    c = httpx.Client()\n"
+        "    i = 1\n"
+    )
+    _, downloads = _python_dynamic_inventory("fetch.py", source)
+    assert [(download["url"], download["expression"]) for download in downloads] == [(url, repr(url))]
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    with pytest.raises(ParityError, match=f"missing offline input asset for {url}"):
+        _source_inventory(**arguments)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, [url])
+    records = _source_inventory(**arguments)
+    assert any(record["category"] == "release" and record["origin"] == f"release:fetch.py:{url}" for record in records)
+
+
+def test_http_unions_preserve_structures_and_conditional_constructor_classes(tmp_path):
+    container_url = "https://example.invalid/container-union.onnx"
+    custom_url = "https://example.invalid/custom-stream.onnx"
+    httpx_url = "https://example.invalid/httpx-stream.onnx"
+    source = (
+        "import requests, httpx\n"
+        "class Wrapper:\n"
+        "    def stream(self, url):\n"
+        "        return url\n"
+        "flag = True\n"
+        "values = [requests.get] if flag else requests.get\n"
+        f"values[0]({container_url!r})\n"
+        "c = (httpx.Client if condition else Wrapper)()\n"
+        f"c.stream(M, {httpx_url!r})\n"
+    )
+    _, downloads = _python_dynamic_inventory("fetch.py", source)
+    assert {(download["url"], download["expression"]) for download in downloads} == {
+        (container_url, repr(container_url)),
+        (httpx_url, repr(httpx_url)),
+        (None, "M"),
+    }
+    dynamic = next(download for download in downloads if download["expression"] == "M")
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    arguments["resolved_urls"] = {dynamic["resolution_key"]: custom_url}
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, [container_url, custom_url, httpx_url])
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{url}" for url in (container_url, custom_url, httpx_url)}
+
+
+def test_http_expression_wrappers_preserve_static_markers_and_offline_assets(tmp_path):
+    urls = [
+        "https://example.invalid/getattr.onnx",
+        "https://example.invalid/getattr-constructor.onnx",
+        "https://example.invalid/import.onnx",
+        "https://example.invalid/import-fromlist.onnx",
+        "https://example.invalid/list-conversion.onnx",
+        "https://example.invalid/tuple-conversion.onnx",
+        "https://example.invalid/subscript-constructor.onnx",
+        "https://example.invalid/mapping-constructor.onnx",
+    ]
+    source = (
+        "import requests, httpx\n"
+        "fetch = getattr(requests, 'get')\n"
+        f"fetch({urls[0]!r})\n"
+        "client = getattr(httpx, 'Client')()\n"
+        f"client.get({urls[1]!r})\n"
+        "fetch = __import__('requests').get\n"
+        f"fetch({urls[2]!r})\n"
+        "fetch = __import__('requests', fromlist=['get']).get\n"
+        f"fetch({urls[3]!r})\n"
+        "fetch = list([requests.get])[0]\n"
+        f"fetch({urls[4]!r})\n"
+        "fetch = tuple([requests.get])[0]\n"
+        f"fetch({urls[5]!r})\n"
+        "client = [httpx.Client][0]()\n"
+        f"client.get({urls[6]!r})\n"
+        "client = {'C': httpx.Client}['C']()\n"
+        f"client.get({urls[7]!r})\n"
+    )
+    _, downloads = _python_dynamic_inventory("fetch.py", source)
+    assert [download["url"] for download in downloads] == urls
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    with pytest.raises(ParityError, match=f"missing offline input asset for {urls[0]}"):
+        _source_inventory(**arguments)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, urls)
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{url}" for url in urls}
+
+
+def test_http_static_url_alternatives_each_require_offline_assets(tmp_path):
+    first = "https://example.invalid/first.onnx"
+    second = "https://example.invalid/second.onnx"
+    source = (
+        "import requests\n"
+        "if flag:\n"
+        f"    url = {first!r}\n"
+        "else:\n"
+        f"    url = {second!r}\n"
+        "requests.get(url)\n"
+        "requests.get(url=url)\n"
+        "options = {'url': url}\n"
+        "requests.get(**options)\n"
+    )
+    _, downloads = _python_dynamic_inventory("fetch.py", source)
+    assert len(downloads) == 6
+    assert {(download["url"], download["expression"]) for download in downloads} == {
+        (first, "url"), (second, "url"),
+    }
+    assert len({download["resolution_key"] for download in downloads}) == 3
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    with pytest.raises(ParityError, match=f"missing offline input asset for {first}"):
+        _source_inventory(**arguments)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, [first])
+    with pytest.raises(ParityError, match=f"missing offline input asset for {second}"):
+        _source_inventory(**arguments)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, [first, second])
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{first}", f"release:fetch.py:{second}"}
+
+
+def test_http_dynamic_resolver_is_callsite_scoped_and_rejects_legacy_collision(tmp_path):
+    first = "https://example.invalid/first-dynamic.onnx"
+    second = "https://example.invalid/second-dynamic.onnx"
+    source = (
+        "import requests\n"
+        "def first_fetch(url):\n"
+        "    requests.get(url)\n"
+        "def second_fetch(url):\n"
+        "    requests.get(url)\n"
+    )
+    _, downloads = _python_dynamic_inventory("fetch.py", source)
+    assert [download["url"] for download in downloads] == [None, None]
+    keys = [download["resolution_key"] for download in downloads]
+    assert len(set(keys)) == 2
+
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    arguments["resolved_urls"] = {"fetch.py:url": first}
+    with pytest.raises(ParityError, match="legacy Python download URL resolver is ambiguous"):
+        _source_inventory(**arguments)
+    arguments["resolved_urls"] = dict(zip(keys, [first, second]))
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, [first, second])
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{first}", f"release:fetch.py:{second}"}
+
+
+def test_http_unknown_star_import_invalidates_builtin_assumptions(tmp_path):
+    url = "https://example.invalid/star-shadowed-dict.onnx"
+    source = (
+        "from external import *\n"
+        "client = dict()\n"
+        f"client.get({url!r})\n"
+    )
+    _, downloads = _python_dynamic_inventory("fetch.py", source)
+    assert [(download["url"], download["expression"]) for download in downloads] == [(url, repr(url))]
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    with pytest.raises(ParityError, match=f"missing offline input asset for {url}"):
+        _source_inventory(**arguments)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, [url])
+    records = _source_inventory(**arguments)
+    assert any(record["category"] == "release" and record["origin"] == f"release:fetch.py:{url}" for record in records)
 
 
 @pytest.mark.parametrize("binding", [
@@ -16641,61 +17347,249 @@ def test_post_hoc_command_observation_is_rejected():
         _check_completed_before([command], {"invocation": {"started_monotonic_ns": 19}}, "RDMA command")
 
 
-def test_oci_workload_profiler_attaches_to_inspected_container_pid(tmp_path):
+def _oci_activity_fixture(root):
+    context = root / "oci-activity-context"
+    context.mkdir()
+    source = context / "workload.c"
+    source.write_text("#include <time.h>\nint main(void) { struct timespec delay = {20, 0}; return nanosleep(&delay, 0); }\n")
+    subprocess.run(["/usr/bin/cc", "-static", "-O2", str(source), "-o", str(context / "workload")], check=True, capture_output=True)
+    (context / "workload").chmod(0o755)
+    (context / "Dockerfile").write_text("FROM scratch\nCOPY workload /bin/workload\n")
+    image_reference = f"parity-oci-activity:{hashlib.sha256(str(root).encode()).hexdigest()[:16]}"
+    build = build_image_classic(
+        context_path=context,
+        definition_path=context / "Dockerfile",
+        output_archive=root / "oci-activity.tar",
+        output_layout=root / "oci-activity-layout",
+        evidence_root=root,
+        execution_id="oci-activity-image",
+        acceptance_run_id="acceptance",
+        parent_execution_id="driver",
+        environment={"PATH": "/usr/bin:/bin"},
+        image_reference=image_reference,
+        image_id="oci-activity",
+        source_commit=COMMIT,
+        source_tree_digest=DIGEST,
+    )
     result_digest = _digest({"test": DIGEST})
-    run = {
-        "run_id": "oci-run",
-        "command": "/bin/workload",
-        "execution": {"execution_id": "run"},
-        "result_digests": {"test": DIGEST},
+    device = {
+        "uuid": "GPU-01234567-89ab-cdef-0123-456789abcdef",
+        "pci_bdf": "0000:01:00.0",
+        "ordinal": 0,
+        "architecture": "sm_86",
+        "marketing_name": "NVIDIA Fixture GPU",
     }
-    now = time.time_ns()
-    execution = {
-        "invocation": {"execution_backend": "oci", "started_wall_ns": now - 1000, "started_monotonic_ns": 0},
-        "terminal": {"ended_wall_ns": now + 1000, "ended_monotonic_ns": 100, "process_exit_monotonic_ns": 100, "process_id": 999},
-    }
-    process = {
-        "execution_id": "run",
-        "process_id": 123,
-        "parent_process_id": 998,
-        "argv": ["/bin/workload"],
-        "host": "host",
-        "host_id": "machine",
-        "observation_kind": "runner-descendant",
-        "ancestor_process_ids": [],
-        "started_monotonic_ns": 0,
-        "ended_monotonic_ns": 30,
-        "result_digest": result_digest,
-    }
+    output = root / "oci-activity.json"
+    runner = root / "cupti-oci-runner"
+    runner.write_text(
+        "#!/usr/bin/python3\n"
+        "import json,socket,sys,time\n"
+        "from pathlib import Path\n"
+        "arguments=sys.argv[1:]\n"
+        "pid=int(arguments[arguments.index('--pid')+1])\n"
+        "output=arguments[arguments.index('--output-file')+1]\n"
+        "started=time.monotonic_ns()\n"
+        "time.sleep(0.05)\n"
+        "ended=time.monotonic_ns()\n"
+        f"device={device!r}\n"
+        "document={'format':'cupti-activity-json-v1','metadata':{'hostname':socket.gethostname(),'machine_id':Path('/etc/machine-id').read_text().strip(),'pid':pid,'init_time':started,'fini_time':ended},'devices':[device],'records':[{'kind':'kernel','operation':'oci_fixture_kernel','process_id':pid,'thread_id':pid+1,'correlation_id':1,'start_timestamp':started,'end_timestamp':ended,'device_uuid':device['uuid']}]}\n"
+        "Path(output).write_text(json.dumps(document,sort_keys=True,separators=(',',':')))\n"
+    )
+    runner.chmod(0o755)
+    execution_id = "oci-workload"
+    observation_id = "oci-workload-observation"
+    terminal_path = root / (hashlib.sha256(execution_id.encode()).hexdigest()[:24] + ".terminal.json")
+    observation_output = root / (hashlib.sha256(observation_id.encode()).hexdigest()[:24] + ".stdout")
+    ready_path = Path(str(observation_output) + ".ready")
+    observations = {}
+
+    def on_inspect(info):
+        code = _oci_workload_process_observation_code(
+            execution_id, info["inspection_path"], info["inspection_digest"], result_digest, str(terminal_path), str(ready_path),
+        )
+
+        def monitor():
+            observations["process"] = execute(
+                ["/usr/bin/python3", "-I", "-S", "-B", "-c", code],
+                cwd=root, evidence_root=root, execution_id=observation_id,
+                acceptance_run_id="acceptance", parent_execution_id=execution_id,
+                environment=_runtime_probe_environment(), source_commit=COMMIT, source_tree_digest=DIGEST,
+            )
+
+        thread = threading.Thread(target=monitor)
+        thread.start()
+        observations["thread"] = thread
+        for _ in range(6000):
+            if ready_path.exists():
+                break
+            if not thread.is_alive():
+                thread.join()
+                record = observations["process"]
+                terminal = json.loads(Path(record["terminal_path"]).read_text())
+                pytest.fail(f"OCI observation failed before readiness: {Path(terminal['stderr_path']).read_text(errors='replace')}")
+            time.sleep(0.005)
+        else:
+            pytest.fail("OCI observation did not become ready")
+        observations["profiler"] = execute(
+            [str(runner), "--trace=cuda", "--output-file", str(output), "--pid", str(info["process_id"])],
+            cwd=root, evidence_root=root, execution_id="oci-workload-profiler",
+            acceptance_run_id="acceptance", parent_execution_id=execution_id,
+            environment=_runtime_probe_environment(), source_commit=COMMIT, source_tree_digest=DIGEST,
+        )
+
+    runtime = run_container(
+        image=image_reference,
+        evidence_root=root,
+        execution_id=execution_id,
+        acceptance_run_id="acceptance",
+        parent_execution_id="driver",
+        command=["/bin/workload"],
+        working_dir="/",
+        user=f"{os.getuid()}:{os.getgid()}",
+        image_manifest_digest=build["image_manifest_digest"],
+        image_config_digest=build["image_config_digest"],
+        image_archive=Path(build["oci_archive_path"]),
+        environment={"PATH": "/usr/bin:/bin"},
+        source_commit=COMMIT,
+        source_tree_digest=DIGEST,
+        inspect_timeout_seconds=60.0,
+        on_inspect=on_inspect,
+        require_success=True,
+    )
+    observations["thread"].join()
+    observation_record = observations["process"]
+    assert observation_record["exit_code"] == 0
+    observation_terminal = json.loads(Path(observation_record["terminal_path"]).read_text())
+    process = json.loads(Path(observation_terminal["stdout_path"]).read_text())
+    document = json.loads(output.read_text())
+    host = document["metadata"]["hostname"]
+    host_id = document["metadata"]["machine_id"]
+    metadata, records = _parse_cupti_activity(document, device, host, host_id)
+    profiler_record = observations["profiler"]
     activity = {
-        "execution_id": "run",
-        "process_id": 123,
+        "path": str(output),
+        "digest": "sha256:" + hashlib.sha256(output.read_bytes()).hexdigest(),
+        "profiler": {
+            "name": "cupti-oci-json-runner", "version": "1", "format": "cupti-activity-json-v1",
+            "path": str(runner), "digest": "sha256:" + hashlib.sha256(runner.read_bytes()).hexdigest(),
+        },
+        "profiler_execution": profiler_record,
+        "execution_id": execution_id,
+        "process_id": process["process_id"],
+        "device": device,
         "result_digest": result_digest,
         "workload_argv": ["/bin/workload"],
         "workload_process": process,
-        "profiler_execution": {"execution_id": "profiler"},
+        "workload_process_observation": _host_observation_reference(Path(observation_terminal["stdout_path"])),
+        "workload_process_observation_execution": observation_record,
+        "records": records,
     }
-    observation_path = tmp_path / "process.json"
-    observation_path.write_bytes(json.dumps(process, sort_keys=True, separators=(",", ":")).encode())
-    os.utime(observation_path, ns=(now, now))
-    activity["workload_process_observation"] = _host_observation_reference(observation_path)
-    profiler_execution = {
-        "invocation": {"execution_backend": "host", "argv": ["rocprofv3", "--pid", "123"]},
-        "terminal": {"process_id": 1000},
+    run = {
+        "run_id": "oci-activity-run",
+        "backend": "nvidia",
+        "command": runtime["container_command"],
+        "platform_id": "oci-activity-platform",
+        "acceptance_run_id": "acceptance",
+        "execution": runtime["execution"],
+        "oci_runtime": runtime,
+        "result_digests": {"test": DIGEST},
+        "workload_gpu_activity": activity,
     }
-    inspection_path = tmp_path / "container.json"
-    inspection = {"inspection": {"State": {"Pid": 123}}}
-    inspection_path.write_bytes(json.dumps(inspection, sort_keys=True, separators=(",", ":")).encode())
-    run["oci_runtime"] = {
-        "container_inspection_path": str(inspection_path),
-        "container_inspection_digest": "sha256:" + hashlib.sha256(inspection_path.read_bytes()).hexdigest(),
-    }
-    run["workload_gpu_activity"] = activity
-    _check_workload_process(run, activity, execution, profiler_execution, {"pid": 123, "init_time": 10, "fini_time": 20}, {"host": "host", "host_id": "machine"})
-    direct_run = copy.deepcopy(run)
-    direct_run["workload_gpu_activity"]["profiler_execution"] = {"execution_id": "run"}
-    with pytest.raises(ParityError, match="OCI workload profiler must attach from the host"):
-        _check_workload_process(direct_run, direct_run["workload_gpu_activity"], execution, profiler_execution, {"pid": 123, "init_time": 10, "fini_time": 20}, {"host": "host", "host_id": "machine"})
+    platform = {"id": "oci-activity-platform", "backend": "nvidia", "device": device, "host": host, "host_id": host_id}
+    data = {"evaluation_platforms": [platform], "components": [{"node_type": "leaf", "children": [], "validation_runs": [run]}]}
+    execution_evidence = validate_execution_record(runtime["execution"], acceptance_run_id="acceptance", parent_execution_id="driver")
+    profiler_evidence = validate_execution_record(profiler_record, acceptance_run_id="acceptance", parent_execution_id=execution_id)
+    return data, execution_evidence, profiler_evidence, metadata, platform
+
+
+def _replace_oci_observation(activity, path, mutate):
+    process = copy.deepcopy(activity["workload_process"])
+    mutate(process)
+    path.write_bytes(json.dumps(process, sort_keys=True, separators=(",", ":")).encode())
+    activity["workload_process"] = process
+    activity["workload_process_observation"] = _host_observation_reference(path)
+
+
+def test_oci_workload_profiler_authenticates_real_container_observation(tmp_path):
+    data, _, _, _, _ = _oci_activity_fixture(tmp_path)
+    _check_workload_gpu_activity(data)
+    activity = data["components"][0]["validation_runs"][0]["workload_gpu_activity"]
+    process = activity["workload_process"]
+    assert process["observation_kind"] == "oci-container"
+    assert process["container_id"] == data["components"][0]["validation_runs"][0]["oci_runtime"]["container_id"]
+    assert process["process_start_ticks"] > 0
+    assert Path(activity["workload_process_observation"]["path"] + ".ready").read_bytes() == b"ready\n"
+
+
+def test_oci_workload_observation_rejects_missing_posthoc_stale_and_invalid_evidence(tmp_path):
+    data, execution, profiler, metadata, platform = _oci_activity_fixture(tmp_path)
+    run = data["components"][0]["validation_runs"][0]
+
+    def check(candidate):
+        _check_workload_process(candidate, candidate["workload_gpu_activity"], execution, profiler, metadata, platform)
+
+    missing = copy.deepcopy(run)
+    missing["workload_gpu_activity"].pop("workload_process_observation_execution")
+    with pytest.raises(ParityError, match="missing workload process observation execution"):
+        check(missing)
+
+    posthoc = copy.deepcopy(run)
+    _replace_oci_observation(posthoc["workload_gpu_activity"], tmp_path / "posthoc.json", lambda _process: None)
+    with pytest.raises(ParityError, match="OCI workload observation argv mismatch"):
+        check(posthoc)
+
+    stale = copy.deepcopy(run)
+    _replace_oci_observation(stale["workload_gpu_activity"], tmp_path / "stale.json", lambda process: process.__setitem__("process_start_ticks", process["process_start_ticks"] + 1))
+    with pytest.raises(ParityError, match="OCI workload stale process identity"):
+        check(stale)
+
+    ancestry = copy.deepcopy(run)
+    _replace_oci_observation(ancestry["workload_gpu_activity"], tmp_path / "ancestry.json", lambda process: process.__setitem__("ancestor_process_ids", []))
+    with pytest.raises(ParityError, match="OCI workload process ancestry mismatch"):
+        check(ancestry)
+
+    lifetime = copy.deepcopy(run)
+    _replace_oci_observation(lifetime["workload_gpu_activity"], tmp_path / "lifetime.json", lambda process: process.__setitem__("started_monotonic_ns", metadata["init_time"] + 1))
+    with pytest.raises(ParityError, match="workload process interval mismatch"):
+        check(lifetime)
+
+    result = copy.deepcopy(run)
+    result["workload_gpu_activity"]["result_digest"] = DIGEST
+    with pytest.raises(ParityError, match="workload GPU result binding mismatch"):
+        check(result)
+
+    observation_record = run["workload_gpu_activity"]["workload_process_observation_execution"]
+    for field, value, message in (
+        ("source_commit", "2" * 40, "OCI workload observation source identity mismatch"),
+        ("environment", {}, "OCI workload observation environment mismatch"),
+    ):
+        originals = {}
+        for kind in ("invocation", "terminal"):
+            path = Path(observation_record[f"{kind}_path"])
+            originals[kind] = (path.read_bytes(), observation_record[f"{kind}_digest"])
+            document = json.loads(path.read_text())
+            document[field] = value
+            if field == "environment":
+                document["environment_digest"] = canonical_digest(value)
+            document["record_digest"] = _digest({key: item for key, item in document.items() if key != "record_digest"})
+            path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+            observation_record[f"{kind}_digest"] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+        try:
+            with pytest.raises(ParityError, match=message):
+                check(run)
+        finally:
+            for kind, (content, digest) in originals.items():
+                path = Path(observation_record[f"{kind}_path"])
+                path.write_bytes(content)
+                observation_record[f"{kind}_digest"] = digest
+
+    observation_path = Path(run["workload_gpu_activity"]["workload_process_observation"]["path"])
+    timestamps = observation_path.stat().st_atime_ns, observation_path.stat().st_mtime_ns
+    observation_invocation = json.loads(Path(observation_record["invocation_path"]).read_text())
+    os.utime(observation_path, ns=(timestamps[0], observation_invocation["started_wall_ns"] - 1))
+    with pytest.raises(ParityError, match="OCI workload observation output freshness mismatch"):
+        check(run)
+    os.utime(observation_path, ns=timestamps)
 
 
 def test_snapshot_https_client_executes_paginated_requests(tmp_path, monkeypatch):

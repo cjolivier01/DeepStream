@@ -83,6 +83,91 @@ def _container_command(value: Iterable[str] | str | None) -> tuple[str | None, l
     return shlex.join(arguments), arguments
 
 
+def auxiliary_shell_commands(script: str) -> list[list[str]]:
+    commands: list[list[str]] = []
+    command: list[str] = []
+    token: list[str] = []
+    token_started = False
+    quote = None
+    index = 0
+
+    def finish_token() -> None:
+        nonlocal token, token_started
+        if token_started:
+            command.append("".join(token))
+            token = []
+            token_started = False
+
+    while index < len(script):
+        character = script[index]
+        following = script[index + 1] if index + 1 < len(script) else ""
+        if quote is not None:
+            if character == quote:
+                quote = None
+                index += 1
+                continue
+            if character == "\\" and quote == '"':
+                if not following:
+                    raise ValueError("invalid shell quoting")
+                if following in {'$', '`', '"', "\\"}:
+                    token.append(following)
+                    index += 2
+                    continue
+                if following in {"\n", "\r"}:
+                    index += 2 + int(following == "\r" and script[index + 2:index + 3] == "\n")
+                    continue
+                token.extend(["\\", following])
+                index += 2
+                continue
+            token.append(character)
+            index += 1
+            continue
+        if character == "\\":
+            if not following:
+                raise ValueError("invalid shell quoting")
+            if following in {"\n", "\r"}:
+                index += 2 + int(following == "\r" and script[index + 2:index + 3] == "\n")
+                continue
+            token.append(following)
+            token_started = True
+            index += 2
+            continue
+        if character in {"'", '"'}:
+            quote = character
+            token_started = True
+            index += 1
+            continue
+        if character in {"\n", "\r"}:
+            raise ValueError("unsupported shell operator: unquoted newline")
+        if character.isspace():
+            finish_token()
+            index += 1
+            continue
+        if character in ";&|<>()":
+            if character == "&" and following == "&":
+                finish_token()
+                if not command:
+                    raise ValueError("empty shell operation")
+                commands.append(command)
+                command = []
+                index += 2
+                continue
+            raise ValueError(f"unsupported shell operator: {script[index:index + 2] if following else character}")
+        token.append(character)
+        token_started = True
+        index += 1
+    if quote is not None:
+        raise ValueError("invalid shell quoting")
+    finish_token()
+    if command:
+        commands.append(command)
+    elif commands:
+        raise ValueError("empty shell operation")
+    if not commands:
+        raise ValueError("no auxiliary commands")
+    return commands
+
+
 def _namespace_identities(pid: int | str) -> dict[str, str]:
     result = {}
     for name in ("uts", "mnt", "time"):

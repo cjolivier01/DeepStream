@@ -1303,6 +1303,18 @@ def _namespace_snapshot(inspection: dict[str, Any]) -> dict[str, Any]:
     if isinstance(pid, int) and pid > 0:
         namespaces = {}
         errors = {}
+        try:
+            stat_text = Path(f"/proc/{pid}/stat").read_text()
+            fields = stat_text[stat_text.rfind(") ") + 2:].split()
+            result["process_start_ticks"] = int(fields[19])
+            result["process_argv"] = [
+                os.fsdecode(value)
+                for value in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+                if value
+            ]
+            result["process_observed_monotonic_ns"] = time.monotonic_ns()
+        except (OSError, IndexError, ValueError) as error:
+            errors["process_identity"] = str(error)
         namespace_root = Path(f"/proc/{pid}/ns")
         for name in ("cgroup", "ipc", "mnt", "net", "pid", "pid_for_children", "time", "time_for_children", "user", "uts"):
             try:
@@ -1973,6 +1985,7 @@ def _run_container(
     source_commit: str | None = None,
     source_tree_digest: str | None = None,
     inspect_timeout_seconds: float = 10.0,
+    on_inspect: Any = None,
     on_complete: Any = None,
     require_success: bool = False,
 ) -> dict[str, Any]:
@@ -2225,6 +2238,28 @@ def _run_container(
             timeout_seconds=inspect_timeout_seconds,
             observed=observed,
         )
+        if observed.get("confinement_verified") and observed.get("inspection") is not None:
+            inspection_path = _evidence_path(evidence_root, execution_id, "container-inspection")
+            _write_record(inspection_path, {
+                "schema_version": _OCI_RUNTIME_SCHEMA_VERSION,
+                "record_type": "oci_container_inspection",
+                "execution_id": execution_id,
+                "acceptance_run_id": acceptance_run_id,
+                "container_id": observed.get("container_id"),
+                "inspection": observed["inspection"],
+                "namespace_evidence": observed.get("namespaces"),
+            })
+            observed["inspection_path"] = str(inspection_path)
+            observed["inspection_digest"] = file_digest(inspection_path)
+            if on_inspect is not None:
+                on_inspect({
+                    "container_id": observed["container_id"],
+                    "process_id": observed["inspection"]["State"]["Pid"],
+                    "inspection_path": observed["inspection_path"],
+                    "inspection_digest": observed["inspection_digest"],
+                    "inspection": observed["inspection"],
+                    "namespace_evidence": observed.get("namespaces"),
+                })
 
     launch_execution, launch_evidence, stdout, stderr = _invoke(
         argv,
@@ -2311,9 +2346,9 @@ def _run_container(
             if actual is None or actual.get("RW") != (not requested["read_only"]):
                 raise ValueError(f"inspected bind mount does not preserve requested read-only state: {requested['target']}")
 
-    inspection_path = None
-    inspection_digest = None
-    if inspection is not None:
+    inspection_path = observed.get("inspection_path")
+    inspection_digest = observed.get("inspection_digest")
+    if inspection is not None and inspection_path is None:
         inspection_path = _evidence_path(evidence_root, execution_id, "container-inspection")
         _write_record(inspection_path, {
             "schema_version": _OCI_RUNTIME_SCHEMA_VERSION,

@@ -15,7 +15,7 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from scripts.rocm_binary_evidence import snapshot_tree
-from scripts.rocm_execution import canonical_digest, compiler_argument_inputs, execute, read_activity_trace, validate_activity_executions, validate_execution_record
+from scripts.rocm_execution import auxiliary_shell_commands, canonical_digest, compiler_argument_inputs, execute, read_activity_trace, validate_activity_executions, validate_execution_record
 
 _PRODUCTION_SCHEMA = "deepstream-rocm-acceptance-production-v1"
 
@@ -69,27 +69,9 @@ def _validate_auxiliary_operation(method: dict[str, Any]) -> None:
     if "`" in argv[2] or "$(" in argv[2]:
         raise ValueError(f"acceptance method {method_id} contains shell command substitution")
     try:
-        lexer = shlex.shlex(argv[2], posix=True, punctuation_chars=True)
-        lexer.whitespace_split = True
-        tokens = list(lexer)
+        commands = auxiliary_shell_commands(argv[2])
     except ValueError as error:
-        raise ValueError(f"acceptance method {method_id} has invalid shell quoting") from error
-    commands = []
-    current = []
-    for token in tokens:
-        if token == "&&":
-            if not current:
-                raise ValueError(f"acceptance method {method_id} has an empty shell operation")
-            commands.append(current)
-            current = []
-        elif token in {"|", ";", "&", "(", ")", "<", ">", ">>", "<<"}:
-            raise ValueError(f"acceptance method {method_id} has an unsupported shell operator")
-        else:
-            current.append(token)
-    if current:
-        commands.append(current)
-    if not commands:
-        raise ValueError(f"acceptance method {method_id} has no auxiliary commands")
+        raise ValueError(f"acceptance method {method_id} {error}") from error
     if operation == "native-finalize":
         allowed = {"/usr/bin/strip", "/bin/chmod"}
     elif operation == "link-assets":

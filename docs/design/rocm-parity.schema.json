@@ -759,6 +759,7 @@
         },
         "resolved_urls": {
           "type": "object",
+          "description": "Resolved HTTP(S) URLs. Residual dynamic Python HTTP calls use the inventory resolution_key <path>:http:<line>:<column>:<expression>. A legacy <path>:<expression> key is accepted only when exactly one unresolved Python HTTP callsite uses that expression; colliding legacy keys are rejected. Shell, Hugging Face, Git, and wheelhouse resolvers retain their component-specific key forms.",
           "additionalProperties": { "type": "string", "pattern": "^https?://" }
         },
         "resolved_revisions": {
@@ -2732,7 +2733,9 @@
               "required": ["execution_id", "process_id", "parent_process_id", "argv", "host", "host_id", "observation_kind", "started_monotonic_ns", "ended_monotonic_ns", "result_digest"],
               "properties": {
                 "execution_id": { "$ref": "#/$defs/id" },
+                "container_id": { "type": "string", "minLength": 1 },
                 "process_id": { "type": "integer", "minimum": 1 },
+                "process_start_ticks": { "type": "integer", "minimum": 1 },
                 "parent_process_id": { "type": "integer", "minimum": 1 },
                 "ancestor_process_ids": {
                   "type": "array",
@@ -2744,8 +2747,10 @@
                 },
                 "host": { "type": "string", "minLength": 1 },
                 "host_id": { "type": "string", "minLength": 1 },
-                "observation_kind": { "type": "string", "enum": ["direct-profiler-child", "runner-descendant"] },
+                "observation_kind": { "type": "string", "enum": ["direct-profiler-child", "runner-descendant", "oci-container"] },
+                "observed_monotonic_ns": { "type": "integer", "minimum": 0 },
                 "started_monotonic_ns": { "type": "integer", "minimum": 0 },
+                "exit_observed_monotonic_ns": { "type": "integer", "minimum": 0 },
                 "ended_monotonic_ns": { "type": "integer", "minimum": 1 },
                 "result_digest": { "$ref": "#/$defs/digest" }
               },
