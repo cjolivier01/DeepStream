@@ -2405,7 +2405,10 @@ target chains, and recursive tool/runtime search locations. Relative search
 entries anchor at the execution cwd, and symlinked directory targets are scanned
 with device/inode cycle protection without traversing virtual filesystems or
 unrelated root/home trees. Pathname metadata operations follow or preserve the
-final symlink according to their syscall flags. Replay across confined mount
+final symlink according to their syscall flags. `linkat(AT_SYMLINK_FOLLOW)`
+charges the source target, and `openat2` honors `RESOLVE_IN_ROOT` and
+`RESOLVE_BENEATH`, rejects disabled symlink/magic-link traversal, and fails
+closed for `RESOLVE_NO_XDEV` without mount evidence. Replay across confined mount
 layouts uses that sealed state rather than the replay host's links. Replay never
 infers historical targets from final filesystem links; unknown live links fail
 closed. Components resolve in kernel order, following an
@@ -2519,8 +2522,9 @@ local config ID and ordered diff IDs equal that layout. `--pull=false` alone is
 not local-base or registry-confinement proof. The same proof covers external
 images named by `COPY --from` and `RUN --mount from=`. Dockerfile instructions
 are parsed case-insensitively as logical lines with token-preserving
-continuations and quote/arithmetic-aware heredoc boundaries. Delimiters support
-escapes, punctuation, and mixed quoting. Stage aliases and targets are
+continuations and quote/arithmetic/command-substitution-aware heredoc
+boundaries. Delimiters support escapes, punctuation, parentheses, mixed quoting,
+static quoted dollars, and shell double-quote backslash removal. Stage aliases and targets are
 case-insensitive. External-image expansion follows quoted and empty ARG defaults,
 the `-`, `:-`, `+`, and `:+` operators, nested defaults, stage-local declarations,
 and inherited stage arguments. Every effective buildx builder, including the implicit
@@ -2651,7 +2655,9 @@ lexical scopes. Functions and lambdas are analyzed after late bindings, with
 re-analysis of the module and active function when enclosing-binding versions
 change. Parameters, imports, and local assignments shadow outer clients;
 `global`/`nonlocal` writes update their proper enclosing bindings. Competing
-writers use finite conservative reaching-value unions rather than oscillating.
+writers use finite conservative reaching-value unions rather than oscillating,
+and every reachable HTTP marker is evaluated for compatible call and constructor
+interpretations.
 Comprehension targets stay comprehension-local, loop-else bodies retain lexical
 parents, and methods and class-body lambdas skip every class namespace.
 `httpx.AsyncClient` is recognized in direct, aliased, constructor-bound, and

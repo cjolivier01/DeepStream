@@ -328,19 +328,37 @@ def _docker_heredocs(declaration: str) -> list[tuple[str, bool]]:
     markers = []
     quote = None
     escaped = False
+    backtick = False
+    command_parentheses = 0
     arithmetic_parentheses = 0
     arithmetic_brackets = 0
     index = 0
 
-    def delimiter_word(cursor: int) -> tuple[str, int]:
+    def delimiter_word(cursor: int) -> tuple[str, int, bool]:
         characters = []
         delimiter_quote = None
+        dynamic = False
+        present = False
         while cursor < len(declaration):
             character = declaration[cursor]
+            if delimiter_quote is None and (character.isspace() or character in ";|&<>"):
+                break
+            present = True
             if delimiter_quote is not None:
                 if character == delimiter_quote:
                     delimiter_quote = None
+                elif character == "\\" and delimiter_quote == '"':
+                    cursor += 1
+                    if cursor >= len(declaration):
+                        raise ValueError("unterminated Docker heredoc delimiter")
+                    following = declaration[cursor]
+                    if following in {'$', '`', '"', "\\"}:
+                        characters.append(following)
+                    else:
+                        characters.append("\\")
                 else:
+                    if character == "$" and delimiter_quote == '"':
+                        dynamic = True
                     characters.append(character)
             elif character in {"'", '"'}:
                 delimiter_quote = character
@@ -349,17 +367,16 @@ def _docker_heredocs(declaration: str) -> list[tuple[str, bool]]:
                 if cursor >= len(declaration):
                     raise ValueError("unterminated Docker heredoc delimiter")
                 characters.append(declaration[cursor])
-            elif character.isspace() or character in ";|&()<>":
-                break
             else:
+                if character == "$":
+                    dynamic = True
                 characters.append(character)
             cursor += 1
         if delimiter_quote is not None:
             raise ValueError("unterminated Docker heredoc delimiter")
-        delimiter = "".join(characters)
-        if "$" in delimiter:
+        if dynamic:
             raise ValueError("dynamic Docker heredoc delimiters are unsupported")
-        return delimiter, cursor
+        return "".join(characters), cursor, present
 
     while index < len(declaration):
         character = declaration[index]
@@ -371,13 +388,29 @@ def _docker_heredocs(declaration: str) -> list[tuple[str, bool]]:
             escaped = True
             index += 1
             continue
+        if backtick:
+            if character == "`":
+                backtick = False
+            index += 1
+            continue
         if quote is not None:
             if character == quote:
                 quote = None
             index += 1
             continue
+        if character == "`":
+            backtick = True
+            index += 1
+            continue
         if character in {"'", '"'}:
             quote = character
+            index += 1
+            continue
+        if command_parentheses:
+            if character == "(":
+                command_parentheses += 1
+            elif character == ")":
+                command_parentheses -= 1
             index += 1
             continue
         if arithmetic_parentheses:
@@ -406,6 +439,10 @@ def _docker_heredocs(declaration: str) -> list[tuple[str, bool]]:
             arithmetic_brackets = 1
             index += 2
             continue
+        if declaration.startswith("$(", index):
+            command_parentheses = 1
+            index += 2
+            continue
         if not declaration.startswith("<<", index):
             index += 1
             continue
@@ -414,8 +451,8 @@ def _docker_heredocs(declaration: str) -> list[tuple[str, bool]]:
         cursor += int(strip_tabs)
         while cursor < len(declaration) and declaration[cursor].isspace():
             cursor += 1
-        delimiter, cursor = delimiter_word(cursor)
-        if delimiter:
+        delimiter, cursor, present = delimiter_word(cursor)
+        if present:
             markers.append((delimiter, strip_tabs))
         index = cursor
     return markers

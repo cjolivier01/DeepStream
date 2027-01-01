@@ -5090,100 +5090,88 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         deferred[node] = {"scope": scope, "versions": {}}
         pending[node] = None
 
-    def reaching_http_marker(value):
-        if isinstance(value, ReachingValues):
-            markers = [candidate for candidate in value.values if isinstance(candidate, tuple) and len(candidate) == 3 and candidate[0] == "http-alias"]
-            return min(markers, key=repr) if markers else None
-        if isinstance(value, tuple) and len(value) == 3 and value[0] == "http-alias":
-            return value
-        return None
+    def reaching_http_markers(value):
+        candidates = value.values if isinstance(value, ReachingValues) else (value,)
+        return {candidate for candidate in candidates if isinstance(candidate, tuple) and len(candidate) == 3 and candidate[0] == "http-alias"}
 
-    def http_marker(node: python_ast.AST, constants: ScopeState) -> tuple[str, str] | None:
+    def http_markers(node: python_ast.AST, constants: ScopeState) -> set[tuple[str, str]]:
         if not isinstance(node, python_ast.Name):
-            return None
-        marker = reaching_http_marker(constants.get(node.id))
-        return (marker[1], marker[2]) if marker is not None else None
+            return set()
+        return {(marker[1], marker[2]) for marker in reaching_http_markers(constants.get(node.id))}
 
-    def http_call(node: python_ast.Call, constants: ScopeState) -> tuple[bool, str]:
+    def http_call(node: python_ast.Call, constants: ScopeState) -> set[str]:
         name = python_ast.unparse(node.func)
-        api = name.rsplit(".", 1)[-1]
-        direct_marker = http_marker(node.func, constants)
-        if direct_marker is not None:
-            api = direct_marker[1] or api
+        syntactic_api = name.rsplit(".", 1)[-1]
         methods = {"get", "post", "put", "patch", "delete", "head", "options", "request", "download", "urlretrieve", "urlopen"}
-        if api not in methods:
-            return False, api
-        if name.startswith(("requests.", "httpx.", "urllib.")) or api in {"urlretrieve", "urlopen"}:
-            return True, api
-        if direct_marker is not None:
-            return True, api
-        if any(http_marker(candidate, constants) is not None for candidate in python_ast.walk(node.func)):
-            return True, api
+        apis = set()
+        for _, attribute in http_markers(node.func, constants):
+            api = attribute or syntactic_api
+            if api in methods:
+                apis.add(api)
+        if syntactic_api not in methods:
+            return apis
+        if name.startswith(("requests.", "httpx.", "urllib.")) or syntactic_api in {"urlretrieve", "urlopen"}:
+            apis.add(syntactic_api)
+        if any(http_markers(candidate, constants) for candidate in python_ast.walk(node.func)):
+            apis.add(syntactic_api)
         if isinstance(node.func, python_ast.Attribute):
             receiver = python_ast.unparse(node.func.value).rsplit(".", 1)[-1].lower()
-            return any(token in receiver for token in ("session", "client", "http", "requests", "urllib")), api
-        return False, api
+            if any(token in receiver for token in ("session", "client", "http", "requests", "urllib")):
+                apis.add(syntactic_api)
+        return apis
 
-    def http_constructor(node: python_ast.AST, constants: ScopeState) -> tuple[str, str, str] | None:
+    def http_constructor(node: python_ast.AST, constants: ScopeState) -> set[tuple[str, str, str]]:
         if not isinstance(node, python_ast.Call):
-            return None
+            return set()
+        constructors = set()
         name = python_ast.unparse(node.func)
-        if name in {"requests.Session", "requests.sessions.Session", "httpx.Client", "httpx.AsyncClient", "urllib.request.Session"}:
-            return "http-alias", name, ""
+        supported = {"requests.Session", "requests.sessions.Session", "httpx.Client", "httpx.AsyncClient", "urllib.request.Session"}
+        if name in supported:
+            return {("http-alias", name, "")}
         if isinstance(node.func, python_ast.Name):
-            marker = reaching_http_marker(constants.get(node.func.id))
-            if marker is not None:
-                return marker
+            constructors.update(reaching_http_markers(constants.get(node.func.id)))
         elif isinstance(node.func, python_ast.Attribute) and isinstance(node.func.value, python_ast.Name):
-            marker = reaching_http_marker(constants.get(node.func.value.id))
-            if marker is not None:
+            for marker in reaching_http_markers(constants.get(node.func.value.id)):
                 module, attribute = marker[1], marker[2]
                 canonical = f"{module}.{attribute + '.' if attribute else ''}{node.func.attr}"
-                if canonical in {"requests.Session", "requests.sessions.Session", "httpx.Client", "httpx.AsyncClient", "urllib.request.Session"}:
-                    return "http-alias", canonical, ""
-        return None
+                if canonical in supported:
+                    constructors.add(("http-alias", canonical, ""))
+        return constructors
 
-    def http_attribute(node: python_ast.AST, constants: ScopeState) -> tuple[str, str] | None:
+    def http_attribute(node: python_ast.AST, constants: ScopeState) -> set[tuple[str, str]]:
         if isinstance(node, python_ast.Name):
-            marker = reaching_http_marker(constants.get(node.id))
-            if marker is not None:
-                return marker[1], marker[2]
-        elif isinstance(node, python_ast.Call):
-            constructor = http_constructor(node, constants)
-            if constructor is not None:
-                return constructor[1], constructor[2]
-        elif isinstance(node, python_ast.Attribute):
-            marker = http_attribute(node.value, constants)
-            if marker is not None:
-                module, attribute = marker
-                return module, f"{attribute + '.' if attribute else ''}{node.attr}"
-        return None
+            return http_markers(node, constants)
+        if isinstance(node, python_ast.Call):
+            return {(constructor[1], constructor[2]) for constructor in http_constructor(node, constants)}
+        if isinstance(node, python_ast.Attribute):
+            return {(module, f"{attribute + '.' if attribute else ''}{node.attr}") for module, attribute in http_attribute(node.value, constants)}
+        return set()
 
     def http_value(node: python_ast.AST, constants: ScopeState) -> Any:
-        constructor = http_constructor(node, constants)
-        if constructor is not None:
-            return constructor
+        constructors = http_constructor(node, constants)
+        if constructors:
+            return reaching_values(*constructors)
         if isinstance(node, python_ast.Name):
-            marker = reaching_http_marker(constants.get(node.id))
-            if marker is not None:
-                return marker
+            markers = reaching_http_markers(constants.get(node.id))
+            if markers:
+                return reaching_values(*markers)
         elif isinstance(node, python_ast.Attribute) and node.attr in {"get", "post", "put", "patch", "delete", "head", "options", "request", "download", "urlretrieve", "urlopen"}:
-            marker = http_attribute(node.value, constants)
-            if marker is not None:
-                module, attribute = marker
-                return "http-alias", module, node.attr
+            markers = {("http-alias", module, node.attr) for module, _ in http_attribute(node.value, constants)}
+            if markers:
+                return reaching_values(*markers)
         return _python_expression(node, constants)[0]
 
     def emit_call(node: python_ast.Call, constants: ScopeState) -> None:
         load_results.pop(node, None)
-        download_results.pop(node, None)
+        for key in list(download_results):
+            if key[0] is node:
+                download_results.pop(key)
         if not (node.args or node.keywords):
             return
         name = python_ast.unparse(node.func)
         if name.endswith("CDLL") and node.args:
             load_results[node] = ((node.lineno, node.col_offset), python_ast.unparse(node.args[0]))
-        is_http, http_api = http_call(node, constants)
-        if is_http:
+        for http_api in sorted(http_call(node, constants)):
             argument_node = next((keyword.value for keyword in node.keywords if keyword.arg in {"url", "uri"}), None)
             if argument_node is None:
                 index = 1 if http_api == "request" else 0
@@ -5191,7 +5179,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     argument_node = node.args[index]
             if argument_node is not None:
                 value, expression = _python_expression(argument_node, constants)
-                download_results[node] = {"url": value, "expression": expression, "offset": (node.lineno, node.col_offset)}
+                download_results[(node, "http", expression)] = {"url": value, "expression": expression, "offset": (node.lineno, node.col_offset)}
         api = name.rsplit(".", 1)[-1]
         if api not in {"hf_hub_download", "snapshot_download", "from_pretrained"}:
             return
@@ -5224,7 +5212,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             else:
                 url = f"https://huggingface.co/{prefixes[repo_type]}{repository}/tree/{revision}"
         url = url or (resolved_urls or {}).get(resolution_key)
-        download_results[node] = {"url": url, "expression": expression, "offset": (node.lineno, node.col_offset), "revision": revision, "revision_expression": revision_expression, "resolution_key": resolution_key, "kind": "file" if api == "hf_hub_download" else "snapshot"}
+        download_results[(node, "huggingface")] = {"url": url, "expression": expression, "offset": (node.lineno, node.col_offset), "revision": revision, "revision_expression": revision_expression, "resolution_key": resolution_key, "kind": "file" if api == "hf_hub_download" else "snapshot"}
 
     def visit_expression(node: python_ast.AST, constants: ScopeState) -> None:
         if isinstance(node, python_ast.Call):
@@ -5380,7 +5368,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 for item in node.items:
                     visit_expression(item.context_expr, constants)
                     if item.optional_vars is not None:
-                        value = http_constructor(item.context_expr, constants) or _python_expression(item.context_expr, constants)[0]
+                        constructors = http_constructor(item.context_expr, constants)
+                        value = reaching_values(*constructors) if constructors else _python_expression(item.context_expr, constants)[0]
                         assign(item.optional_vars, value, constants)
                 process(node.body, constants)
             elif isinstance(node, python_ast.Match):
@@ -5435,7 +5424,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             if any(candidate["versions"].get(parent, -1) != parent.version for parent in (candidate_scope, *candidate_scope.ancestors())):
                 pending[candidate_node] = None
     loads = sorted(load_results.values(), key=lambda item: item[0])
-    downloads = sorted(download_results.values(), key=lambda item: item["offset"])
+    downloads = sorted(download_results.values(), key=lambda item: (item["offset"], item["expression"]))
     return loads, downloads
 
 

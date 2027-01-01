@@ -5226,6 +5226,54 @@ def test_final_symlink_rebinding_cannot_authorize_outside_write(tmp_path):
         _check_production_source_closure(record, method, data, evidence, {})
 
 
+@pytest.mark.parametrize("kind", ["linkat", "openat2"])
+def test_followed_links_and_rooted_openat2_cannot_hide_outside_writes(tmp_path, kind):
+    manifest, manifest_path = _compile_production_fixture(tmp_path)
+    method = manifest["methods"][0]
+    method_root = Path(method["root"])
+    source_path, source_digest = next(iter(method["source_inputs"].items()))
+    outside_victim = tmp_path / "victim"
+    if kind == "linkat":
+        outside_victim.write_text("original")
+        alias = method_root / "alias"
+        hard = method_root / "hard"
+        script = (
+            "import os; from pathlib import Path; "
+            f"Path({str(source_path)!r}).read_bytes(); os.symlink({str(outside_victim)!r},{str(alias)!r}); "
+            f"os.link({str(alias)!r},{str(hard)!r},follow_symlinks=True); os.truncate({str(hard)!r},0); "
+            f"os.unlink({str(alias)!r}); os.unlink({str(hard)!r})"
+        )
+    else:
+        outside_root = tmp_path / "outside-root"
+        requested = method_root / "victim"
+        outside_victim = outside_root / str(requested).lstrip("/")
+        script = (
+            "import ctypes,os; from pathlib import Path; "
+            f"Path({str(source_path)!r}).read_bytes(); "
+            f"os.makedirs({str(outside_root)!r},exist_ok=True); "
+            f"os.makedirs({str(outside_victim.parent)!r},exist_ok=True); "
+            f"Path({str(requested)!r}).write_text('original'); Path({str(outside_victim)!r}).write_text('original'); "
+            f"descriptor = os.open({str(outside_root)!r}, os.O_RDONLY | os.O_DIRECTORY); "
+            "how_type = type('Openat2', (ctypes.Structure,), {'_fields_': [('flags', ctypes.c_ulonglong), ('mode', ctypes.c_ulonglong), ('resolve', ctypes.c_ulonglong)]}); "
+            "how = how_type(os.O_WRONLY | os.O_TRUNC, 0, 16); "
+            "libc = ctypes.CDLL(None, use_errno=True); "
+            f"result = libc.syscall(437, descriptor, os.fsencode({str(requested)!r}), ctypes.byref(how), 24); "
+            "assert result >= 0, ctypes.get_errno(); os.close(result); os.close(descriptor)"
+        )
+    method.update({
+        "id": f"build-amd-{kind}-outside", "method_type": "auxiliary", "operation": "install-assets",
+        "argv": ["/bin/sh", "-c", shlex.join(["/usr/bin/python3", "-c", script])], "source_inputs": {source_path: source_digest}, "outputs": {},
+    })
+    method.pop("dependency_file")
+    method.pop("link_inputs")
+    manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+    with pytest.raises(ValueError, match="wrote outside its declared root"):
+        run_production(manifest_path)
+    assert outside_victim.read_text() == ""
+    if kind == "openat2":
+        assert requested.read_text() == "original"
+
+
 def test_directory_rename_preserves_symlink_cwd_and_dirfd_state(tmp_path):
     for mode in ("cwd", "dirfd"):
         case_root = tmp_path / mode
@@ -10821,6 +10869,14 @@ def test_docker_syntax_preserves_token_and_stage_identity():
     assert docker_external_image_references(punctuated) == ["busybox"]
     arithmetic = "FROM debian:12\nRUN echo $((1<<2))\nRUN echo $[1<<2]\nCOPY --from=busybox /a /b\n"
     assert docker_external_image_references(arithmetic) == ["debian:12", "busybox"]
+    parenthesized = "FROM busybox\nRUN <<EOF(foo)\nEOF() { :; }\nFROM() { :; }\nEOF\nFROM scratch AS base\nEOF(foo)\nFROM base\n"
+    assert docker_external_image_references(parenthesized) == ["busybox", "base"]
+    substitution = "FROM scratch\nRUN echo $(printf<<RUN)\nFROM mam\nRUN\n"
+    assert docker_external_image_references(substitution) == ["mam"]
+    static_dollar = "FROM scratch\nRUN <<'$EOF'\n$EOF\nCOPY --from=busybox /a /b\n"
+    assert docker_external_image_references(static_dollar) == ["busybox"]
+    escaped_quote = "FROM scratch\nRUN <<\"EO\\\\F\"\nEO\\F\nCOPY --from=busybox /a /b\n"
+    assert docker_external_image_references(escaped_quote) == ["busybox"]
     nested = "ARG OTHER=debian:12\nARG BASE=\nFROM ${BASE:-$OTHER}\n"
     assert docker_stages(nested, require_resolved=True)[0]["image"] == "debian:12"
     assert docker_stages(nested.replace("$OTHER", "${OTHER}"), require_resolved=True)[0]["image"] == "debian:12"
@@ -13133,6 +13189,29 @@ def test_http_aliases_follow_declared_bindings_and_control_flow():
         "https://example.invalid/while-else.bin",
     }
     assert len(downloads) == 9
+
+
+def test_http_aliases_evaluate_all_reaching_markers():
+    source = (
+        "import requests\n"
+        "import httpx\n"
+        "if condition:\n"
+        "    c = httpx.Client()\n"
+        "else:\n"
+        "    c = requests.get\n"
+        "c('https://example.invalid/reachable.bin')\n"
+        "if condition:\n"
+        "    c = requests\n"
+        "else:\n"
+        "    c = httpx\n"
+        "s = c.Session()\n"
+        "s.get('https://example.invalid/session.bin')\n"
+    )
+    _, downloads = _python_dynamic_inventory("marker_unions.py", source)
+    assert [download["url"] for download in downloads] == [
+        "https://example.invalid/reachable.bin",
+        "https://example.invalid/session.bin",
+    ]
 
 
 def test_http_aliases_reanalyze_module_and_converge_competing_writers():

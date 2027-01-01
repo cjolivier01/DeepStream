@@ -537,36 +537,86 @@ def read_activity_trace(
             return None
         return current_symlink_target(final_path if final_path is not None else path)
 
-    def resolve_filesystem_path(candidate: Path, preserve_final: bool, active: set[str] | None = None) -> str:
+    def resolve_filesystem_path(candidate: Path, preserve_final: bool, active: set[str] | None = None, root: Path | None = None, in_root: bool = False, no_symlinks: bool = False, no_magiclinks: bool = False) -> str:
         current = Path(candidate.anchor)
         parts = candidate.parts[1:]
         active = set() if active is None else active
+
+        def confined(filename: str) -> str:
+            if root is not None and not Path(filename).is_relative_to(root):
+                raise ValueError(f"path escapes openat2 directory root: {filename}")
+            return filename
+
         for index, part in enumerate(parts):
             if part == "..":
-                current = current.parent
+                if root is not None:
+                    if current == root:
+                        continue
+                    parent = current.parent
+                    if not parent.is_relative_to(root):
+                        raise ValueError(f"path escapes openat2 directory root: {current}")
+                    current = parent
+                else:
+                    current = current.parent
                 continue
             if preserve_final and index == len(parts) - 1:
-                return str(current / part)
+                return confined(str(current / part))
             path = current / part
             target = symlink_target(path)
+            if target is not None and no_symlinks:
+                raise ValueError(f"symlink traversal is disabled by openat2: {path}")
+            if target is not None and no_magiclinks and str(path).startswith("/proc/"):
+                raise ValueError(f"magic-link traversal is disabled by openat2: {path}")
             if target is None:
                 current = path
                 continue
             if str(path) in active:
                 raise ValueError(f"cyclic symlink state in activity trace: {path}")
             replacement = Path(target)
-            if not replacement.is_absolute():
+            if replacement.is_absolute() and in_root:
+                replacement = root.joinpath(*replacement.parts[1:])
+            elif not replacement.is_absolute():
                 replacement = path.parent / replacement
             active.add(str(path))
             try:
-                current = Path(resolve_filesystem_path(replacement, False, active))
+                current = Path(resolve_filesystem_path(replacement, False, active, root, in_root, no_symlinks, no_magiclinks))
             finally:
                 active.remove(str(path))
-        return str(current)
+        return confined(str(current))
 
-    def resolve(pid: str, value: str, dirfd: str = "AT_FDCWD", preserve_final: bool = False) -> str:
+    def resolve(pid: str, value: str, dirfd: str = "AT_FDCWD", preserve_final: bool = False, in_root: bool = False, beneath: bool = False, no_symlinks: bool = False, no_magiclinks: bool = False, no_xdev: bool = False) -> str:
+        if in_root and beneath:
+            raise ValueError("RESOLVE_IN_ROOT and RESOLVE_BENEATH are mutually exclusive")
+        if no_xdev:
+            raise ValueError("RESOLVE_NO_XDEV requires mount identity evidence")
         candidate = Path(value)
-        if not candidate.is_absolute():
+        root = None
+        if in_root or beneath:
+            if dirfd == "AT_FDCWD":
+                if pid not in working_directories or working_directories[pid]["cwd"] is None:
+                    raise ValueError(f"cannot establish cwd ancestry for PID {pid}: {value}")
+                root = working_directories[pid]["cwd"]
+            else:
+                descriptor_path = None
+                descriptor = None
+                descriptor_match = re.fullmatch(r"(\d+)(?:<([^>]+)>)?", dirfd)
+                if descriptor_match and descriptor_match.group(2):
+                    descriptor = descriptor_tables[pid].get(int(descriptor_match.group(1)))
+                    descriptor_path = None if descriptor is not None and descriptor["path"] is None else descriptor_match.group(2)
+                elif descriptor_match:
+                    descriptor = descriptor_tables[pid].get(int(descriptor_match.group(1)))
+                    descriptor_path = descriptor["path"] if descriptor is not None else None
+                if descriptor_path is None:
+                    raise ValueError(f"unresolved dirfd path in activity trace: {dirfd} {value}")
+                root = Path(descriptor_path)
+                directory_descriptor = descriptor is not None and descriptor.get("directory", False)
+                if not directory_descriptor and str(root) not in directories and not root.is_dir():
+                    raise ValueError(f"openat2 root is not a directory: {root}")
+            if in_root:
+                candidate = root.joinpath(*candidate.parts[1:]) if candidate.is_absolute() else root / candidate
+            elif not candidate.is_absolute():
+                candidate = root / candidate
+        elif not candidate.is_absolute():
             if dirfd != "AT_FDCWD":
                 descriptor_path = None
                 descriptor = None
@@ -588,7 +638,7 @@ def read_activity_trace(
                 if pid not in working_directories or working_directories[pid]["cwd"] is None:
                     raise ValueError(f"cannot establish cwd ancestry for PID {pid}: {value}")
                 candidate = working_directories[pid]["cwd"] / candidate
-        return resolve_filesystem_path(candidate, preserve_final)
+        return resolve_filesystem_path(candidate, preserve_final, root=root, in_root=in_root, no_symlinks=no_symlinks, no_magiclinks=no_magiclinks)
 
     def mutate(pid: str, value: str, dirfd: str = "AT_FDCWD", follow_final: bool = False) -> str:
         nonlocal ordinal
@@ -782,13 +832,14 @@ def read_activity_trace(
             continue
         if syscall in {"rename", "renameat", "renameat2", "link", "linkat"} and strings:
             fields = arguments.split(",")
+            flags = arguments[arguments.rfind('"') + 1:]
+            follow_source = syscall == "linkat" and "AT_SYMLINK_FOLLOW" in flags
             resolved = []
             for index, value in enumerate(strings):
                 dirfd = fields[index * 2].strip() if syscall in {"renameat", "renameat2", "linkat"} and index * 2 < len(fields) else "AT_FDCWD"
-                resolved.append(mutate(pid, _trace_string(value), dirfd))
+                resolved.append(mutate(pid, _trace_string(value), dirfd, follow_final=follow_source and index == 0))
             if len(resolved) == 2:
                 source, destination = resolved
-                flags = arguments[arguments.rfind('"') + 1:]
                 if syscall.startswith("rename"):
                     update_location_state(source, destination, "RENAME_EXCHANGE" in flags)
                 else:
@@ -880,7 +931,14 @@ def read_activity_trace(
         path_index = 0
         dirfd = arguments.split(",", 1)[0].strip() if syscall in {"openat", "openat2"} else "AT_FDCWD"
         flags = "O_WRONLY|O_CREAT|O_TRUNC" if syscall == "creat" else arguments[arguments.rfind('"') + 1:]
-        filename = resolve(pid, _trace_string(strings[path_index]), dirfd, preserve_final="O_NOFOLLOW" in flags)
+        filename = resolve(
+            pid, _trace_string(strings[path_index]), dirfd, preserve_final="O_NOFOLLOW" in flags,
+            in_root=syscall == "openat2" and "RESOLVE_IN_ROOT" in flags,
+            beneath=syscall == "openat2" and "RESOLVE_BENEATH" in flags,
+            no_symlinks=syscall == "openat2" and "RESOLVE_NO_SYMLINKS" in flags,
+            no_magiclinks=syscall == "openat2" and "RESOLVE_NO_MAGICLINKS" in flags,
+            no_xdev=syscall == "openat2" and "RESOLVE_NO_XDEV" in flags,
+        )
         directory_descriptor = "O_DIRECTORY" in flags or filename in directories
         descriptor_tables[pid][returned_descriptor(result)] = {
             "path": filename, "cloexec": "O_CLOEXEC" in flags, "directory": directory_descriptor,
