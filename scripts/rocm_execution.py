@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 EXECUTION_SCHEMA_VERSION = 2
-ACTIVITY_TRACE_SYSCALLS = "%file,process,unshare,fchdir,fchmod,fchown,ftruncate,close,close_range,dup,dup2,dup3,fcntl,fsetxattr,fremovexattr"
+ACTIVITY_TRACE_SYSCALLS = "%file,process,unshare,fchdir,fchmod,fchown,ftruncate,utimensat,close,close_range,dup,dup2,dup3,fcntl,fsetxattr,fremovexattr"
 
 
 def canonical_digest(value: Any) -> str:
@@ -267,7 +267,7 @@ def _activity_symlink_snapshot(cwd: Path, additional_paths: Iterable[Path] = (),
             scanned_directories.add(identity)
             entries = os.scandir(directory)
         except PermissionError as error:
-            if (details is not None and details.st_uid == os.getuid()) or os.access(directory.parent, os.W_OK):
+            if (details is not None and details.st_uid == os.getuid()) or os.access(directory, os.W_OK) or os.access(directory.parent, os.W_OK):
                 raise ValueError(f"cannot enumerate activity snapshot directory {directory}: {error}") from error
             return
         except (FileNotFoundError, NotADirectoryError):
@@ -624,6 +624,10 @@ def read_activity_trace(
     pending: dict[tuple[str, str], str] = {}
     pending_close_generations = {}
     descriptor_generations = {}
+    descriptor_table_identities = {}
+    closed_descriptor_generations = set()
+    closed_pending_generations = set()
+    satisfied_closes = set()
     closed_pending_opens = {}
     reads: dict[str, int] = {}
     metadata_inputs: dict[str, int] = {}
@@ -940,11 +944,17 @@ def read_activity_trace(
         table = descriptor_tables[pid]
         return table is descriptor_tables.get(parent) or table is unshared_tables.get(parent)
 
+    def table_identity(table) -> int:
+        key = id(table)
+        if key not in descriptor_table_identities:
+            descriptor_table_identities[key] = (len(descriptor_table_identities) + 1, table)
+        return descriptor_table_identities[key][0]
+
     def descriptor_generation(table, number: int) -> int:
-        return descriptor_generations.get(id(table), {}).get(number, 0)
+        return descriptor_generations.get(table_identity(table), {}).get(number, 0)
 
     def advance_descriptor_generation(table, number: int) -> None:
-        generations = descriptor_generations.setdefault(id(table), {})
+        generations = descriptor_generations.setdefault(table_identity(table), {})
         generations[number] = generations.get(number, 0) + 1
 
     for line in Path(path).read_text().splitlines():
@@ -1036,6 +1046,7 @@ def read_activity_trace(
         closed_during_open = closed_pending_opens.pop((pid, syscall), set()) if syscall in descriptor_opens else set()
         close_generation = pending_close_generations.pop((pid, syscall), None) if syscall == "close" else None
         if result.startswith("-") or not result[:1].isdigit():
+            satisfied_closes.discard((pid, syscall))
             if syscall in {"execve", "execveat", "close_range"} and pid in unshared_tables:
                 descriptor_tables[pid] = unshared_tables.pop(pid)
                 if not unshared_previous.pop(pid, False):
@@ -1230,9 +1241,17 @@ def read_activity_trace(
             number = int(descriptor_match.group(1))
             table = descriptor_tables[pid]
             if close_generation is not None:
-                table, number, generation = close_generation
-                if generation != descriptor_generation(table, number):
+                table, number, _ = close_generation
+                if (pid, syscall) in satisfied_closes:
+                    satisfied_closes.discard((pid, syscall))
                     continue
+            generation = descriptor_generation(table, number)
+            identity = (table_identity(table), number, generation)
+            if close_generation is not None and identity in closed_pending_generations:
+                raise ValueError("interleaved unfinished descriptor mutation has ambiguous descriptor state")
+            if close_generation is not None:
+                closed_pending_generations.add(identity)
+            closed_descriptor_generations.add(identity)
             if number not in table:
                 for key in pending:
                     if key[1] in descriptor_opens and related_descriptor_state(pid, key):
@@ -1254,17 +1273,24 @@ def read_activity_trace(
         )
         directory_descriptor = "O_DIRECTORY" in flags or filename in directories
         result_number = returned_descriptor(result)
-        reused_close = any(
-            number == result_number and generation == descriptor_generation(descriptor_tables[pid], result_number) and related_descriptor_state(pid, key)
-            for key, (_, number, generation) in pending_close_generations.items()
-        )
-        if result_number in descriptor_tables[pid] and not reused_close and (
+        reused_close = next((
+            key for key, (close_table, number, generation) in pending_close_generations.items()
+            if number == result_number
+            and generation == descriptor_generation(descriptor_tables[pid], result_number)
+            and (table_identity(close_table), number, generation) not in closed_descriptor_generations
+            and related_descriptor_state(pid, key)
+        ), None)
+        if result_number in descriptor_tables[pid] and reused_close is None and (
             resumed is not None or any(related_descriptor_state(pid, key) for key in pending)
         ):
             raise ValueError("interleaved unfinished descriptor mutation has ambiguous descriptor state")
         if result_number in closed_during_open:
             descriptor_tables[pid].pop(result_number, None)
         else:
+            if reused_close is not None:
+                close_table, close_number, close_generation = pending_close_generations[reused_close]
+                closed_descriptor_generations.add((table_identity(close_table), close_number, close_generation))
+                satisfied_closes.add(reused_close)
             advance_descriptor_generation(descriptor_tables[pid], result_number)
             descriptor_tables[pid][result_number] = {
                 "path": filename, "cloexec": "O_CLOEXEC" in flags, "directory": directory_descriptor,

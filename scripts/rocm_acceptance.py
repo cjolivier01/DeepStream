@@ -72,6 +72,8 @@ def _validate_auxiliary_operation(method: dict[str, Any]) -> None:
         commands = auxiliary_shell_commands(argv[2])
     except ValueError as error:
         raise ValueError(f"acceptance method {method_id} {error}") from error
+    if any("$(" in argument for command in commands for argument in command):
+        raise ValueError(f"acceptance method {method_id} contains shell command substitution")
     if operation == "native-finalize":
         allowed = {"/usr/bin/strip", "/bin/chmod"}
     elif operation == "link-assets":

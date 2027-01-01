@@ -477,7 +477,7 @@ def _docker_heredocs(declaration: str) -> list[tuple[str, bool]]:
     return markers
 
 
-def docker_logical_instructions(text: str) -> list[tuple[int, str, str]]:
+def _docker_logical_instruction_spans(text: str) -> list[tuple[int, str, str, int]]:
     text = text.removeprefix("\ufeff")
     instructions = []
     pending = None
@@ -533,12 +533,16 @@ def docker_logical_instructions(text: str) -> list[tuple[int, str, str]]:
             continue
         declaration = declaration + fragment if continuing else declaration
         pending = None
-        instructions.append((start, instruction, declaration))
+        instructions.append((start, instruction, declaration, offset))
         if instruction in {"COPY", "RUN"}:
             heredocs.extend(_docker_heredocs(declaration))
     if pending is not None or heredocs:
         raise ValueError("unterminated Docker continuation or heredoc")
     return instructions
+
+
+def docker_logical_instructions(text: str) -> list[tuple[int, str, str]]:
+    return [(start, instruction, declaration) for start, instruction, declaration, _ in _docker_logical_instruction_spans(text)]
 
 
 def _docker_literal_dollars(text: str) -> str:
@@ -746,6 +750,15 @@ def docker_syntax_references(text: str) -> list[str]:
     return references
 
 
+def _docker_bind_mount_options(value: str, offset: int) -> list[str]:
+    options = value.split(",")
+    mount_types = [option.removeprefix("type=") for option in options if option.startswith("type=")]
+    if len(mount_types) > 1 or mount_types and mount_types[0] != "bind":
+        channel = mount_types[0] if mount_types else "ambiguous"
+        raise ValueError(f"unmodeled RUN mount input channel {channel!r} at offset {offset}; only bind mounts are permitted")
+    return options
+
+
 def docker_external_image_references(text: str, build_args: Mapping[str, str] | None = None) -> list[str]:
     build_args = build_args or {}
     stages = docker_stages(text, build_args, require_resolved=True)
@@ -789,7 +802,7 @@ def docker_external_image_references(text: str, build_args: Mapping[str, str] | 
             if instruction == "COPY" and flag == "--from":
                 operands.append((offset, _docker_expand(value, arguments, True, "external image")))
             if instruction == "RUN" and flag == "--mount":
-                for option in value.split(","):
+                for option in _docker_bind_mount_options(value, offset):
                     if option.startswith("from="):
                         operands.append((offset, _docker_expand(option.removeprefix("from="), arguments, True, "external image")))
             index += 1
@@ -803,6 +816,215 @@ def docker_external_image_references(text: str, build_args: Mapping[str, str] | 
             raise ValueError(f"unknown numeric Docker stage reference: {image}")
         references.append(image)
     return list(dict.fromkeys(references))
+
+
+def _docker_declaration_tokens(declaration: str) -> list[tuple[int, int, str]]:
+    spans = []
+    start = None
+    quote = None
+    escaped = False
+
+    def append(end: int) -> None:
+        nonlocal start
+        if start is None:
+            return
+        raw = declaration[start:end]
+        try:
+            tokens = shlex.split(raw, posix=True)
+        except ValueError as error:
+            raise ValueError(f"invalid Docker declaration token: {raw!r}") from error
+        if len(tokens) != 1:
+            raise ValueError(f"invalid Docker declaration token: {raw!r}")
+        spans.append((start, end, tokens[0]))
+        start = None
+
+    for index, character in enumerate(declaration):
+        if escaped:
+            escaped = False
+            continue
+        if character == "\\" and quote != "'":
+            escaped = True
+            continue
+        if quote is not None:
+            if character == quote:
+                quote = None
+            continue
+        if character in {"'", '"'}:
+            quote = character
+            if start is None:
+                start = index
+            continue
+        if character.isspace():
+            append(index)
+        elif start is None:
+            start = index
+    append(len(declaration))
+    return spans
+
+
+def _docker_syntax_and_build_args(text: str, build_args: Mapping[str, str], pinned: Mapping[str, str]) -> tuple[str, dict[str, str]]:
+    sealed_args = dict(build_args)
+    if "BUILDKIT_SYNTAX" in build_args:
+        sealed_args["BUILDKIT_SYNTAX"] = pinned[build_args["BUILDKIT_SYNTAX"]]
+        return text, sealed_args
+    bom_length = len(text) - len(text.lstrip("\ufeff"))
+    shebang = re.match(r"\A#![^\n]*(?:\r?\n|$)", text[bom_length:])
+    prefix_length = bom_length + (shebang.end() if shebang is not None else 0)
+    remainder = text[prefix_length:]
+    if remainder.lstrip().startswith("{"):
+        leading = len(remainder) - len(remainder.lstrip())
+        document, end = json.JSONDecoder().raw_decode(remainder, leading)
+        reference = document["syntax"]
+        document["syntax"] = pinned[reference]
+        encoded = json.dumps(document, sort_keys=True, separators=(",", ":"))
+        return text[:prefix_length] + remainder[:leading] + encoded + remainder[end:], sealed_args
+    lines = []
+    original_consumed = 0
+    for line_number, line in enumerate(text.splitlines(keepends=True)):
+        original_consumed += len(line)
+        stripped = line.strip()
+        if line_number == 0 and re.match(r"^\ufeff?#!", stripped):
+            lines.append(line)
+            continue
+        match_text = stripped.removeprefix("\ufeff") if line_number == 0 else stripped
+        if not match_text:
+            lines.append(line)
+            break
+        match = re.fullmatch(r"(?i)(?:#|//)\s*syntax\s*=\s*(.+)", match_text)
+        if match is not None:
+            reference = docker_syntax_references(line)[0]
+            value_start = line.index(match.group(1))
+            value_end = value_start + len(match.group(1))
+            value = line[value_start:value_end]
+            reference_start = value.index(reference)
+            value = value[:reference_start] + pinned[reference] + value[reference_start + len(reference):]
+            line = line[:value_start] + value + line[value_end:]
+            lines.append(line)
+            continue
+        lines.append(line)
+        if re.fullmatch(r"(?i)(?:#|//)\s*(?:escape|check)\s*=\s*.+", match_text):
+            continue
+        break
+    consumed = "".join(lines)
+    return consumed + text[original_consumed:], sealed_args
+
+
+def _docker_manifest_build_reference(manifest_digest: str) -> str:
+    if re.fullmatch(r"sha256:[0-9a-f]{64}", manifest_digest) is None:
+        raise ValueError(f"invalid proved base manifest digest: {manifest_digest!r}")
+    return f"deepstream-rocm-evidence-base:{manifest_digest.removeprefix('sha256:')}"
+
+
+def docker_pin_build_definition(
+    text: str,
+    build_args: Mapping[str, str] | None,
+    local_base_inputs: Iterable[Mapping[str, Any]],
+) -> tuple[str, dict[str, str]]:
+    build_args = dict(build_args or {})
+    bom = "\ufeff" if text.startswith("\ufeff") else ""
+    text = text.removeprefix("\ufeff")
+    entries = list(local_base_inputs)
+    references = docker_external_image_references(text, build_args)
+    if [entry["reference"] for entry in entries] != references:
+        raise ValueError("container local base proof coverage mismatch while pinning the definition")
+    pinned = {}
+    for entry in entries:
+        expected = _docker_manifest_build_reference(entry["image_manifest_digest"])
+        if entry.get("build_reference", expected) != expected:
+            raise ValueError(f"container base build reference mismatch for {entry['reference']}")
+        pinned[entry["reference"]] = expected
+    stages = docker_stages(text, build_args, require_resolved=True)
+    stages_by_offset = {stage["offset"]: stage for stage in stages}
+    global_arguments: dict[str, str | None] = {}
+    arguments: dict[str, str | None] = {}
+    cursor = 0
+    fragments = []
+
+    def external_replacement(image: str, offset: int) -> str | None:
+        previous = [stage for stage in stages if stage["offset"] < offset]
+        if any(stage["alias"] is not None and stage["alias"].lower() == image.lower() for stage in previous) or image == "scratch":
+            return None
+        if image.isdigit():
+            if int(image) < len(previous):
+                return None
+            raise ValueError(f"unknown numeric Docker stage reference: {image}")
+        return pinned[image]
+
+    for offset, instruction, declaration, header_end in _docker_logical_instruction_spans(text):
+        fragments.append(text[cursor:offset])
+        raw_header = text[offset:header_end]
+        new_declaration = declaration
+        if instruction == "FROM":
+            arguments = dict(stages_by_offset[offset]["arguments"])
+        elif instruction == "ARG":
+            target = global_arguments if not stages or offset < stages[0]["offset"] else arguments
+            inherited = {} if target is global_arguments else global_arguments
+            name, value = _docker_argument(declaration, target, inherited, build_args)
+            target[name] = value
+        if instruction in {"FROM", "COPY", "RUN"}:
+            tokens = _docker_declaration_tokens(declaration)
+            edits = []
+            if instruction == "FROM":
+                index = 0
+                while index < len(tokens) and tokens[index][2].startswith("--"):
+                    flag = tokens[index][2].partition("=")[0]
+                    index += 2 if flag == "--platform" and "=" not in tokens[index][2] else 1
+                if index < len(tokens):
+                    start, end, value = tokens[index]
+                    image = _docker_expand(value, global_arguments, True, "FROM")
+                    if stages_by_offset[offset]["base"] is None and image != "scratch":
+                        edits.append((start, end, pinned[image]))
+            else:
+                index = 0
+                while index < len(tokens) and tokens[index][2].startswith("--"):
+                    start, end, token = tokens[index]
+                    flag, separator, value = token.partition("=")
+                    separate_value = not separator and flag in {"--from", "--mount"}
+                    if separate_value:
+                        index += 1
+                        if index >= len(tokens):
+                            raise ValueError(f"missing {flag} value at offset {offset}")
+                        start, end, value = tokens[index]
+                    if instruction == "COPY" and flag == "--from":
+                        image = _docker_expand(value, arguments, True, "external image")
+                        replacement = external_replacement(image, offset)
+                        if replacement is not None:
+                            edits.append((start, end, f"--from={replacement}" if separator else replacement))
+                    if instruction == "RUN" and flag == "--mount":
+                        options = _docker_bind_mount_options(value, offset)
+                        changed = False
+                        rewritten = []
+                        for option in options:
+                            if option.startswith("from="):
+                                original = option.removeprefix("from=")
+                                image = _docker_expand(original, arguments, True, "external image")
+                                replacement = external_replacement(image, offset)
+                                if replacement is not None:
+                                    option = f"from={replacement}"
+                                    changed = True
+                            rewritten.append(option)
+                        if changed:
+                            mount = ",".join(rewritten)
+                            replacement = f"--mount={mount}" if separator else mount
+                            edits.append((start, end, shlex.join([replacement])))
+                    index += 1
+            for start, end, replacement in sorted(edits, reverse=True):
+                new_declaration = new_declaration[:start] + replacement + new_declaration[end:]
+        if new_declaration == declaration:
+            fragments.append(raw_header)
+        else:
+            prefix = re.match(r"^(\s*[A-Za-z]+(?:[ \t]+)?)", raw_header)
+            if prefix is None:
+                raise ValueError(f"invalid Docker instruction header at offset {offset}")
+            instruction_prefix = prefix.group(1)
+            if not instruction_prefix[-1].isspace():
+                instruction_prefix += " "
+            line_ending = "\r\n" if raw_header.endswith("\r\n") else "\n" if raw_header.endswith("\n") else ""
+            fragments.append(instruction_prefix + new_declaration + line_ending)
+        cursor = header_end
+    fragments.append(text[cursor:])
+    pinned_text = bom + "".join(fragments)
+    return _docker_syntax_and_build_args(pinned_text, build_args, pinned)
 
 
 def docker_target_stage(text: str, build_args: Mapping[str, str] | None = None, target: str | None = None) -> dict[str, Any]:
@@ -828,6 +1050,30 @@ def docker_target_stage(text: str, build_args: Mapping[str, str] | None = None, 
     return {"selected": ancestors[0], "ancestors": ancestors}
 
 
+def _seal_build_context(context: Path, evidence_root: Path, execution_id: str) -> tuple[Path, Path]:
+    identity = hashlib.sha256(execution_id.encode()).hexdigest()[:24]
+    sealed_root = evidence_root / f"{identity}.sealed-build-inputs"
+    if sealed_root.is_relative_to(context):
+        raise ValueError("build evidence root cannot be inside the source context when sealing build inputs")
+    sealed_root.mkdir(parents=True, exist_ok=False)
+    sealed_context = sealed_root / "context"
+    hardlinks = {}
+
+    def copy_file(source: str, destination: str) -> str:
+        metadata = os.stat(source, follow_symlinks=False)
+        identity = metadata.st_dev, metadata.st_ino
+        if identity in hardlinks:
+            os.link(hardlinks[identity], destination)
+            shutil.copystat(source, destination, follow_symlinks=False)
+        else:
+            shutil.copy2(source, destination)
+            hardlinks[identity] = destination
+        return destination
+
+    shutil.copytree(context, sealed_context, symlinks=True, copy_function=copy_file)
+    return sealed_root, sealed_context
+
+
 def _prove_local_base_layouts(
     *,
     definition: Path,
@@ -843,8 +1089,9 @@ def _prove_local_base_layouts(
     runtime_identity: dict[str, Any],
     source_commit: str | None,
     source_tree_digest: str | None,
+    definition_text: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    references = docker_external_image_references(definition.read_text(), build_args)
+    references = docker_external_image_references(definition.read_text() if definition_text is None else definition_text, build_args)
     supplied = dict(local_base_layouts or {})
     if set(supplied) != set(references):
         raise ValueError(f"local base layout coverage mismatch: required={references}, supplied={sorted(supplied)}")
@@ -878,12 +1125,29 @@ def _prove_local_base_layouts(
         local = _json_output(output, f"local Docker base {reference}")
         if not isinstance(local, dict) or local.get("Id") != inspection["config_digest"] or local.get("RootFS", {}).get("Layers") != inspection["diff_ids"]:
             raise ValueError(f"local Docker base identity mismatch for {reference}")
+        build_reference = _docker_manifest_build_reference(inspection["manifest_digest"])
+        pin_execution, _, _, _ = _invoke(
+            [docker, "tag", inspection["config_digest"], build_reference],
+            cwd=cwd,
+            evidence_root=evidence_root,
+            execution_id=f"{execution_id}-base-{index}-pin",
+            acceptance_run_id=acceptance_run_id,
+            parent_execution_id=parent_execution_id,
+            environment=environment,
+            source_commit=source_commit,
+            source_tree_digest=source_tree_digest,
+            runtime_identity=runtime_identity,
+            require_success=True,
+        )
         loader_cache = inspection.get("loader_cache")
         if loader_cache is not None:
             executions[f"base_loader_cache_{index}"] = loader_cache["execution"]
         executions[f"base_inspect_{index}"] = inspect_execution
+        executions[f"base_pin_{index}"] = pin_execution
         records.append({
             "reference": reference,
+            "build_reference": build_reference,
+            "pin_execution": pin_execution,
             "oci_layout_path": str(layout),
             "oci_layout_digest": layout_digest,
             "image_manifest_digest": inspection["manifest_digest"],
@@ -972,8 +1236,15 @@ def build_image(
     environment_map = _docker_environment(environment)
     docker = str(resolve_executable(docker, cwd, environment_map))
     image_reference = image_reference or f"deepstream-rocm-evidence:{_slug(execution_id)}-{uuid.uuid4().hex}"
+    definition_bytes = definition.read_bytes()
+    definition_digest = "sha256:" + hashlib.sha256(definition_bytes).hexdigest()
+    definition_text = definition_bytes.decode()
+    docker_external_image_references(definition_text, build_args)
     context_digest, context_entries = _tree_identity(context)
-    definition_digest = file_digest(definition)
+    sealed_root, sealed_context = _seal_build_context(context, evidence_root, execution_id)
+    sealed_context_digest, sealed_context_entries = _tree_identity(sealed_context)
+    if sealed_context_digest != context_digest or sealed_context_entries != context_entries:
+        raise ValueError("source context changed while sealing Docker build inputs")
     runtime_identity, runtime_executions = _runtime_identity(
         docker,
         buildx=True,
@@ -1014,17 +1285,22 @@ def build_image(
         runtime_identity=runtime_identity,
         source_commit=source_commit,
         source_tree_digest=source_tree_digest,
+        definition_text=definition_text,
     )
     runtime_executions.update(base_executions)
-    target_stage = docker_target_stage(definition.read_text(), build_args, target)
+    target_stage = docker_target_stage(definition_text, build_args, target)
+    sealed_definition_text, sealed_build_args = docker_pin_build_definition(definition_text, build_args, local_base_inputs)
+    sealed_definition = sealed_root / "definition.Dockerfile"
+    sealed_definition.write_bytes(sealed_definition_text.encode())
+    sealed_definition_digest = file_digest(sealed_definition)
     argv = [
         docker, "buildx", "build", "--network=none", "--pull=false",
         "--output", f"type=oci,dest={archive}", "--tag", image_reference,
-        "--file", str(definition), "--provenance=false", "--progress=plain",
+        "--file", str(sealed_definition), "--provenance=false", "--progress=plain",
     ]
     if builder is not None:
         argv.extend(["--builder", builder])
-    for key, value in sorted((build_args or {}).items()):
+    for key, value in sorted(sealed_build_args.items()):
         if not key or not isinstance(value, str):
             raise ValueError("build args require nonempty names and string values")
         argv.extend(["--build-arg", f"{key}={value}"])
@@ -1032,7 +1308,7 @@ def build_image(
         argv.extend(["--target", target])
     if platform is not None:
         argv.extend(["--platform", platform])
-    argv.append(str(context))
+    argv.append(str(sealed_context))
     build_execution, _, _, build_stderr = _invoke(
         argv,
         cwd=cwd,
@@ -1053,6 +1329,8 @@ def build_image(
         )
     if _tree_identity(context)[0] != context_digest or file_digest(definition) != definition_digest:
         raise ValueError("OCI build context or definition changed during the build")
+    if _tree_identity(sealed_context)[0] != sealed_context_digest or file_digest(sealed_definition) != sealed_definition_digest:
+        raise ValueError("sealed OCI build inputs changed during the build")
     archive_digest = file_digest(archive)
     _extract_oci_archive(archive, layout)
     inspection = inspect_oci_layout(layout, execution_context={
@@ -1104,8 +1382,14 @@ def build_image(
         "context_path": str(context),
         "context_digest": context_digest,
         "context_entries": context_entries,
+        "sealed_context_path": str(sealed_context),
+        "sealed_context_digest": sealed_context_digest,
+        "sealed_context_entries": sealed_context_entries,
         "definition_path": str(definition),
         "definition_digest": definition_digest,
+        "sealed_definition_path": str(sealed_definition),
+        "sealed_definition_digest": sealed_definition_digest,
+        "sealed_build_args": dict(sorted(sealed_build_args.items())),
         "oci_archive_path": str(archive),
         "oci_archive_digest": archive_digest,
         "oci_layout_path": str(layout),
@@ -1357,6 +1641,8 @@ def _verify_inspected_confinement(inspection: dict[str, Any], namespace_evidence
         raise ValueError("inspected container has CDI/device requests, which are not permitted")
     if host.get("Tmpfs"):
         raise ValueError("inspected container has tmpfs mounts, which are not permitted")
+    if host.get("Privileged") is not False or host.get("CapAdd"):
+        raise ValueError("inspected container has privileged mode or added capabilities")
     if host.get("NetworkMode") != "none" or host.get("ReadonlyRootfs") is not True:
         raise ValueError("inspected container does not have network=none and a read-only rootfs")
     for field in ("PidMode", "IpcMode", "UTSMode", "UsernsMode", "CgroupnsMode"):
@@ -1369,8 +1655,8 @@ def _verify_inspected_confinement(inspection: dict[str, Any], namespace_evidence
     security_options = host.get("SecurityOpt") or []
     if any(str(option).lower().replace(":", "=") == "seccomp=unconfined" for option in security_options):
         raise ValueError("inspected container has seccomp=unconfined")
-    if not any(str(option).startswith("no-new-privileges") for option in security_options):
-        raise ValueError("inspected container lacks no-new-privileges")
+    if "no-new-privileges" not in security_options:
+        raise ValueError("inspected container lacks exact enabled no-new-privileges")
 
 
 def _verify_cidfile_container_id(cidfile: Path, container_id: str) -> None:
@@ -1615,6 +1901,7 @@ def _discard_docker_legacy_blobs(layout: Path, docker_layers: list[str]) -> list
                     raise ValueError(f"OCI manifest {digest} has an invalid layer descriptor")
                 referenced.add(layer["digest"])
     discarded = []
+    legacy_configs = {}
     for path in sorted(blobs.iterdir()):
         if not path.is_file() or not re.fullmatch(r"[0-9a-f]{64}", path.name):
             raise ValueError(f"invalid physical OCI blob name {path.name}")
@@ -1634,15 +1921,27 @@ def _discard_docker_legacy_blobs(layout: Path, docker_layers: list[str]) -> list
                 document = json.loads(content)
             except (UnicodeDecodeError, json.JSONDecodeError) as error:
                 raise ValueError(f"unrecognized unreferenced blob in hybrid archive: {digest}") from error
-            legacy_config = (
+            common_legacy_config = (
                 isinstance(document, dict)
                 and isinstance(document.get("id"), str)
+                and bool(document["id"])
                 and isinstance(document.get("created"), str)
-                and isinstance(document.get("config"), dict)
+                and bool(document["created"])
                 and isinstance(document.get("container_config"), dict)
-                and document.get("architecture") == "amd64"
                 and document.get("os") == "linux"
+                and ("parent" not in document or isinstance(document["parent"], str) and bool(document["parent"]))
                 and "rootfs" not in document
+            )
+            legacy_config = (
+                common_legacy_config
+                and isinstance(document.get("config"), dict)
+                and document.get("architecture") == "amd64"
+            )
+            scratch_config = (
+                common_legacy_config
+                and "config" not in document
+                and "architecture" not in document
+                and "parent" not in document
             )
             legacy_manifest = (
                 isinstance(document, dict)
@@ -1653,14 +1952,36 @@ def _discard_docker_legacy_blobs(layout: Path, docker_layers: list[str]) -> list
                 and isinstance(document.get("layers"), list)
                 and all(isinstance(layer, dict) and layer.get("digest") in referenced for layer in document["layers"])
             )
-            if legacy_config:
-                kind = "legacy-docker-config"
+            if legacy_config or scratch_config:
+                identity = document["id"]
+                if identity in legacy_configs:
+                    raise ValueError(f"duplicate legacy Docker config identity: {identity}")
+                legacy_configs[identity] = {
+                    "digest": digest,
+                    "parent": document.get("parent"),
+                    "scratch": scratch_config,
+                }
+                kind = "legacy-docker-scratch-config" if scratch_config else "legacy-docker-config"
             elif legacy_manifest:
                 kind = "legacy-docker-manifest"
             else:
                 raise ValueError(f"unrecognized unreferenced blob in hybrid archive: {digest}")
-        discarded.append({"digest": digest, "size": size, "kind": kind})
-        path.unlink()
+        discarded.append({"digest": digest, "size": size, "kind": kind, "path": path})
+    for identity, record in legacy_configs.items():
+        if record["scratch"] and not any(candidate["parent"] == identity for candidate in legacy_configs.values()):
+            raise ValueError(f"unreferenced empty Docker scratch config: {record['digest']}")
+        seen = set()
+        current = identity
+        while legacy_configs[current]["parent"] is not None:
+            if current in seen:
+                raise ValueError(f"cyclic legacy Docker config ancestry: {current}")
+            seen.add(current)
+            parent = legacy_configs[current]["parent"]
+            if parent not in legacy_configs:
+                raise ValueError(f"missing legacy Docker parent config {parent} for {current}")
+            current = parent
+    for record in discarded:
+        record.pop("path").unlink()
     return discarded
 
 
@@ -2708,8 +3029,15 @@ def build_image_classic(
     docker = str(resolve_executable(docker, cwd, environment_map))
     image_reference = image_reference or f"deepstream-rocm-evidence:{_slug(execution_id)}-{uuid.uuid4().hex}"
     image_id = image_id or image_reference
+    definition_bytes = definition.read_bytes()
+    definition_digest = "sha256:" + hashlib.sha256(definition_bytes).hexdigest()
+    definition_text = definition_bytes.decode()
+    docker_external_image_references(definition_text, {})
     context_digest, context_entries = _tree_identity(context)
-    definition_digest = file_digest(definition)
+    sealed_root, sealed_context = _seal_build_context(context, evidence_root, execution_id)
+    sealed_context_digest, sealed_context_entries = _tree_identity(sealed_context)
+    if sealed_context_digest != context_digest or sealed_context_entries != context_entries:
+        raise ValueError("source context changed while sealing Docker build inputs")
     runtime_identity, runtime_executions = _runtime_identity(
         docker,
         buildx=False,
@@ -2736,13 +3064,22 @@ def build_image_classic(
         runtime_identity=runtime_identity,
         source_commit=source_commit,
         source_tree_digest=source_tree_digest,
+        definition_text=definition_text,
     )
     runtime_executions.update(base_executions)
+    sealed_definition_text, sealed_build_args = docker_pin_build_definition(definition_text, {}, local_base_inputs)
+    sealed_definition = sealed_root / "definition.Dockerfile"
+    sealed_definition.write_bytes(sealed_definition_text.encode())
+    sealed_definition_digest = file_digest(sealed_definition)
     iid_path = _require_new_output(evidence_root / f"{hashlib.sha256(execution_id.encode()).hexdigest()[:24]}.iid", "classic image ID")
-    argv = [docker, "build", "--network=none", "--pull=false", "--file", str(definition), "--tag", image_reference, "--iidfile", str(iid_path)]
+    argv = [docker, "build", "--network=none", "--pull=false", "--file", str(sealed_definition), "--tag", image_reference, "--iidfile", str(iid_path)]
+    for key, value in sorted(sealed_build_args.items()):
+        if not key or not isinstance(value, str):
+            raise ValueError("build args require nonempty names and string values")
+        argv.extend(["--build-arg", f"{key}={value}"])
     if platform is not None:
         argv.extend(["--platform", platform])
-    argv.append(str(context))
+    argv.append(str(sealed_context))
     build_execution, _, _, build_stderr = _invoke(
         argv,
         cwd=cwd,
@@ -2760,6 +3097,8 @@ def build_image_classic(
         raise RuntimeError(f"classic Docker build failed: {build_stderr.decode('utf-8', errors='replace')[-4000:]}")
     if _tree_identity(context)[0] != context_digest or file_digest(definition) != definition_digest:
         raise ValueError("OCI build context or definition changed during the build")
+    if _tree_identity(sealed_context)[0] != sealed_context_digest or file_digest(sealed_definition) != sealed_definition_digest:
+        raise ValueError("sealed OCI build inputs changed during the build")
     image_iid = iid_path.read_text().strip()
     if re.fullmatch(r"sha256:[0-9a-f]{64}", image_iid) is None:
         raise ValueError("classic build did not produce a valid immutable image ID")
@@ -2842,8 +3181,14 @@ def build_image_classic(
         "context_path": str(context),
         "context_digest": context_digest,
         "context_entries": context_entries,
+        "sealed_context_path": str(sealed_context),
+        "sealed_context_digest": sealed_context_digest,
+        "sealed_context_entries": sealed_context_entries,
         "definition_path": str(definition),
         "definition_digest": definition_digest,
+        "sealed_definition_path": str(sealed_definition),
+        "sealed_definition_digest": sealed_definition_digest,
+        "sealed_build_args": dict(sorted(sealed_build_args.items())),
         "oci_archive_path": str(archive),
         "oci_archive_digest": archive_digest,
         "oci_layout_path": str(layout),

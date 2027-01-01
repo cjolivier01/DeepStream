@@ -420,8 +420,10 @@ validate source and destination agents through their correlated completion;
 explicit ordinal pairs, when present, must be complete and select the same
 manifested agent. Host-to-host-only activity, missing endpoints, and cross-device
 copies fail. Every accepted HIP API record must carry a
-successful return status. Async copies and memsets additionally require exactly
-one matching correlation completion on the selected agent. `memory_copy` requires
+successful return status. Async copies and memsets, and synchronous D2D memcpy,
+require exactly one matching correlation completion on the selected agent. API
+correlation claims are injective: duplicate correlation IDs and reuse of one
+completion by multiple API calls fail. `memory_copy` requires
 both endpoint IDs: H2D/D2H bind the selected GPU endpoint and require a manifested
 host agent at the other, D2D requires both endpoints to select that GPU, and
 memset requires its destination on that GPU. `Device` is memset-only; memcpy and
@@ -2193,7 +2195,12 @@ counted through a stub.
   actual OCI manifest identity rather than replacing it with a synthetic
   serialization. Omit only verified legacy Docker config/manifest or declared
   uncompressed-layer compatibility blobs from the normalized layout, recording
-  their identities and rejecting other unreferenced content. For a single-image
+  their identities and rejecting other unreferenced content. Legacy Docker
+  `id`/`parent` links must resolve without cycles. The empty scratch compatibility
+  config has no runtime `config` or `architecture`; accept it only as a referenced
+  parent of a validated legacy child, record it as `legacy-docker-scratch-config`,
+  and preserve the selected OCI manifest/config/diff IDs and payload during sealed
+  external `COPY --from` and `RUN --mount from=` builds. For a single-image
   hybrid archive whose OCI descriptor omits `platform`, infer linux/amd64 from
   the already matched Docker config and retain the original index digest and
   normalization decision. Revalidating an execution also normalizes the original
@@ -2426,7 +2433,8 @@ tree, executable/argument paths, target chains, and recursive tool/runtime searc
 entries anchor at the execution cwd, and symlinked directory targets are scanned
 with device/inode cycle protection without traversing virtual filesystems or
 unrelated root/home trees. Enumeration failures in directories the traced UID
-can modify fail snapshot creation with the path and OS error; missing paths,
+can modify fail snapshot creation with the path and OS error, using effective
+`os.access(W_OK)` checks on both the directory and its parent; missing paths,
 non-directory targets, and stable unmodifiable or excluded subtrees do not.
 Pathname metadata operations follow or preserve the
 final symlink according to their syscall flags; a trailing slash or `/.` forces
@@ -2457,11 +2465,15 @@ explicitly, and inherited standard I/O descriptors have recorded evidence paths.
 `CLONE_NEWNS` and `CLONE_NEWUSER`, separates cwd and descriptor state.
 `close_range` applies range closing, unshare, and
 close-on-exec behavior, while descriptor xattr and other mutations resolve
-through the same table. Successful closes related to an unfinished open are
+through the same table. `futimens` and `futimes` timestamp mutations are captured
+through their emitted `utimensat` entries and resolved through that table.
+Successful closes related to an unfinished open are
 applied when that open resumes, even for previously unknown descriptors, so a
 closed result cannot be revived for `fchdir` or descriptor mutations and later
 reuse still works. Descriptor generations prevent a resumed old close from
-removing a descriptor already reused by another thread; duplicate open and
+removing a descriptor already reused by another thread. Two successful closes
+of one generation without an intervening open are rejected, while an intervening
+open allows the later close to retire the reused generation. Duplicate open and
 replacement ambiguities still fail closed. Unfinished descriptor mutations and
 exec activity with ambiguous resume ordering fail closed. Descriptor tables are copied across
 process creation and
@@ -2496,7 +2508,8 @@ declare a positive operation
 (`native-finalize`, `wheel-build`, `install-assets`, `link-assets`, `metadata`,
 or `archive-package`) and reconcile the same actual input closure;
 link/metadata-only methods may have no file inputs. Shell command substitution
-is rejected. Only unquoted `&&` separates auxiliary commands; pipelines,
+is rejected, including `$(` forms obfuscated by backslash-newline inside double
+quotes in both producer and independent validation. Only unquoted `&&` separates auxiliary commands; pipelines,
 `||`, background/control operators, redirections, and unquoted newlines fail in
 both the producer and independent validator, while quoted operators and
 backslash-newline continuations remain valid. Installation Python must remain
@@ -2607,19 +2620,33 @@ inspection. Validation binds that identity and output, and also matches an
 explicit `--builder` argument when supplied. Build records preserve `--target`;
 provenance resolves that selected stage and its ancestor chain rather than always
 following the Dockerfile's final stage, and validation recomputes and compares
-the recorded chain. Build arguments are preserved and matched to the invocation.
-Build commands are also compared as complete ordered argv sequences. The buildx
-sequence is `docker buildx build --network=none --pull=false --output
-type=oci,dest=<archive> --tag <image> --file <definition> --provenance=false
---progress=plain [--builder <name>] [sorted --build-arg <name=value>...]
-[--target <stage>] [--platform <platform>] <context>`. The classic sequence is
-`docker build --network=none --pull=false --file <definition> --tag <image>
---iidfile <path> [sorted --build-arg <name=value>...] [--platform <platform>]
-<context>`. At most one nonempty platform value is accepted and the produced
+the recorded chain. Source build arguments are preserved separately from the sealed
+arguments used for the actual invocation. Build commands are also compared as
+complete ordered argv sequences. The buildx sequence is `docker buildx build
+--network=none --pull=false --output type=oci,dest=<archive> --tag <image>
+--file <sealed-definition> --provenance=false --progress=plain [--builder
+<name>] [sorted --build-arg <name=value>...] [--target <stage>] [--platform
+<platform>] <sealed-context>`. The classic sequence is `docker build
+--network=none --pull=false --file <sealed-definition> --tag <image> --iidfile
+<path> [sorted --build-arg <name=value>...] [--platform <platform>]
+<sealed-context>`. At most one nonempty platform value is accepted and the produced
 image remains subject to the linux/amd64 OCI checks. Every additional, missing,
 or misordered argument fails, including `--secret`, `--ssh`, `--cache-from`,
 `--cache-to`, `--build-context`, and every other unauthenticated input channel.
-Every `FROM` expansion resolves to a recorded base selection or fails. ARG
+`RUN --mount` permits only an explicit or default `bind` mount whose `from` is a
+proved external image, local stage, or the sealed build context. Persistent
+`cache`, `secret`, `ssh`, `tmpfs`, and other mount channels fail before either
+Docker build driver executes and during independent validation. Every external
+image operand in `FROM`, `COPY --from`, `RUN --mount from=`, and the active
+frontend directive is rewritten in a separately sealed definition to a local
+alias derived from its proved manifest. An authenticated `docker tag
+<config-id> <manifest-alias>` execution creates each alias between inspection
+and build, so retagging the source name cannot change the selected image. The
+original definition/context paths and identities remain bound to source
+inventory, while sealed definition/context paths, entries, and digests bind the
+actual argv. Independent validation regenerates the sealed definition and
+arguments, recomputes the external-reference census, and compares both
+source/sealed identities. Every `FROM` expansion resolves to a recorded base selection or fails. ARG
 processing is sequential and distinguishes global, stage-local, and command-line
 values, so a later stage-local default cannot retroactively change an earlier
 base. Source inventory retains the unexpanded
@@ -2690,7 +2717,10 @@ path-device census. The pre-image launch `--device <source>:<target>` sequence
 must exactly match the requested path devices and inspected `Devices`.
 `HostConfig.Tmpfs` must also be absent, null, or empty: the bounded confinement
 policy rejects every initial-empty tmpfs shadow rather than admitting an
-unmodeled writable filesystem into native closure. PID/IPC/UTS/user/cgroup modes must be private rather than host or
+unmodeled writable filesystem into native closure. Spawn-time inspection
+requires `Privileged` to be exactly false, no added capabilities, and the exact
+enabled `no-new-privileges` security token before `on_inspect` can run;
+false/prefixed variants and missing privilege evidence fail. PID/IPC/UTS/user/cgroup modes must be private rather than host or
 joined namespaces. Empty/default `UsernsMode` additionally requires a
 container `/proc/<pid>/ns/user` identity distinct from the host, authenticated
 Docker daemon user-namespace remapping, or a numeric nonzero-UID workload with
@@ -2738,11 +2768,18 @@ separately typed resolver map. Single-file downloads require matching file
 evidence; snapshot downloads and remote `from_pretrained` calls require
 recursive cache-tree manifests with per-member content and legal identities.
 Imported and assignment aliases preserve the typed Hugging Face callable,
-including bound `from_pretrained` aliases, so file downloads cannot acquire
-snapshot evidence or vice versa. Conditional repository and filename
-alternatives emit every statically known URL with independent release and
-immutable-revision requirements. The tree API URL strips model/dataset/Space
-web prefixes correctly.
+including bound `from_pretrained` aliases and direct `getattr`/factory call
+results, so file downloads cannot acquire snapshot evidence or vice versa.
+Conditional repository, filename, and subfolder alternatives emit every
+statically known URL with independent release and immutable-revision
+requirements. `subfolder` prefixes the repository-relative filename, and a
+root-level asset cannot satisfy a nested URL. Literal `**kwargs` mappings supply
+repository, filename, repository type, subfolder, and revision arguments just
+like explicit arguments. Open mappings retain unresolved possibilities;
+conflicting static/unresolved repository types or revisions fail instead of
+being replaced by defaults or resolver entries, and resolvers cannot override
+statically known values. The tree API URL strips model/dataset/Space web
+prefixes correctly.
 
 Generic HTTP discovery handles `url=`/`uri=` keywords, request-method
 positional URLs, common session/client forms, and imported requests/httpx/
@@ -2774,6 +2811,17 @@ receivers containing constructors retain compatible instances. Structured and
 Python-instance alternatives survive HTTP-marker unions, including conditional
 constructor classes. Unshadowed `getattr`, `__import__`, `list`/`tuple`
 conversion, and subscripted constructors propagate their actual static markers.
+Static `importlib.import_module` calls provide the same module markers, including
+through imported aliases. `functools.partial` snapshots its callable and bound
+positional/keyword values, composes them with invocation arguments, and therefore
+retains URLs for bound methods, unbound methods, and zero-argument invocations.
+`urllib.request.Request`, `httpx.Request`, and `requests.Request().prepare()`
+produce typed request values that survive aliases. `urlopen` and synchronous or
+asynchronous client `send` calls consume the originating URL rather than the
+request object's expression; known non-request `send` arguments remain excluded.
+A literal request URL is pinned: an equal callsite resolver entry is redundant but
+accepted, while a contradictory entry fails. Dynamic request URLs retain the
+outer call expression in their callsite-specific resolver keys.
 Mixed bound/unbound `request`/`get`/`stream` calls use receiver compatibility rather
 than arity, preserving optional arguments. Method-first handling applies to
 `request` and proven HTTPX `stream` receivers, while URL-first wrappers retain
