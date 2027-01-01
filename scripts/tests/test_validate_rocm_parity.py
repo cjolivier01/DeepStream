@@ -4921,7 +4921,7 @@ def test_activity_trace_propagates_cwd_across_fork_and_clone_fs(tmp_path):
 def _read_execution_activity(execution, cwd):
     invocation = json.loads(Path(execution["invocation_path"]).read_text())
     activity = invocation["activity_trace"]
-    return read_activity_trace(Path(activity["path"]), cwd, initial_symlinks=activity["symlinks"], initial_symlink_inodes=activity["symlink_inodes"], initial_non_symlinks=activity["non_symlinks"])
+    return read_activity_trace(Path(activity["path"]), cwd, initial_symlinks=activity["symlinks"], initial_symlink_inodes=activity["symlink_inodes"], initial_non_symlinks=activity["non_symlinks"], initial_descriptors=activity["inherited_descriptors"])
 
 
 @pytest.mark.parametrize("mode", ["parent", "replacement", "hardlink"])
@@ -5309,6 +5309,48 @@ def test_trailing_dot_openat2_follows_directory_link(tmp_path):
     with pytest.raises(ValueError, match="wrote outside its declared root"):
         run_production(manifest_path)
     assert (outside_root / "victim").read_text() == ""
+
+
+def test_fchdir_and_fchmod_are_tracked(tmp_path):
+    manifest, manifest_path = _compile_production_fixture(tmp_path)
+    method = manifest["methods"][0]
+    method_root = Path(method["root"])
+    outside = tmp_path / "outside"
+    source_path, source_digest = next(iter(method["source_inputs"].items()))
+    script = (
+        "import ctypes,os; from pathlib import Path; "
+        f"Path({str(source_path)!r}).read_bytes(); os.makedirs({str(outside)!r},exist_ok=True); "
+        "libc = ctypes.CDLL(None, use_errno=True); "
+        f"descriptor = os.open({str(outside)!r}, os.O_RDONLY | os.O_DIRECTORY); "
+        "assert libc.fchdir(descriptor) == 0, ctypes.get_errno(); "
+        "Path('escaped').write_text('payload'); "
+        "victim = os.open('escaped', os.O_RDONLY); "
+        "assert libc.fchmod(victim, 0o600) == 0, ctypes.get_errno(); "
+        "os.close(victim); os.close(descriptor)"
+    )
+    method.update({
+        "id": "build-amd-fchdir-outside", "method_type": "auxiliary", "operation": "install-assets",
+        "cwd": str(method_root), "argv": ["/bin/sh", "-c", shlex.join(["/usr/bin/python3", "-c", script])],
+        "source_inputs": {source_path: source_digest}, "outputs": {},
+    })
+    method.pop("dependency_file")
+    method.pop("link_inputs")
+    manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+    with pytest.raises(ValueError, match="wrote outside its declared root"):
+        run_production(manifest_path)
+    assert (outside / "escaped").is_file()
+
+
+def test_renameat_quoted_comma_preserves_dirfd(tmp_path):
+    method = tmp_path / "method"
+    outside = tmp_path / "outside"
+    method.mkdir()
+    outside.mkdir()
+    source = method / "a, 4, b"
+    trace = tmp_path / "quoted-comma.strace"
+    trace.write_text(f'123 renameat(AT_FDCWD, "{source}", AT_FDCWD, "dest") = 0\n')
+    result = read_activity_trace(trace, outside, initial_symlinks={}, initial_symlink_inodes={})
+    assert result["mutations"] == [str(source), str(outside / "dest")]
 
 
 def test_directory_rename_preserves_symlink_cwd_and_dirfd_state(tmp_path):
@@ -10930,6 +10972,17 @@ def test_docker_syntax_preserves_token_and_stage_identity():
     declaration_time = "ARG B=debian:12\nARG A=$$$B\nARG B=scratch\nFROM $A\n"
     assert docker_stages(declaration_time, require_resolved=True)[0]["image"] == "debian:12"
     assert docker_external_image_references(declaration_time) == ["debian:12"]
+    assert docker_external_image_references("FROM scratch\nARG UNUSED=$MISSING\n") == []
+    assert docker_stages("ARG A=$UNSET\nFROM ${A:-scratch}\n", require_resolved=True)[0]["image"] == "scratch"
+    assert docker_stages("ARG A\nFROM ${A:+scratch}\n", {"A": "$UNSET"}, require_resolved=True)[0]["image"] == "scratch"
+    stage_scope = "ARG BASE=scratch\nFROM scratch\nARG FINAL=${BASE:-fallback}\nENV RESULT=$FINAL\n"
+    assert docker_stages(stage_scope)[0]["final_arguments"]["FINAL"] == "fallback"
+    assert docker_stages(stage_scope, {"BASE": "scratch"})[0]["final_arguments"]["FINAL"] == "fallback"
+    redeclared = stage_scope.replace("ARG FINAL", "ARG BASE\nARG FINAL")
+    assert docker_stages(redeclared)[0]["final_arguments"]["FINAL"] == "scratch"
+    operand_scope = "FROM scratch\nARG EXT=debian:12\nCOPY --from=$EXT /a /b\nARG EXT=alpine:3.20\n"
+    assert docker_external_image_references(operand_scope) == ["debian:12"]
+    assert docker_stages("ARG BASE=scratch\nFROM ${BASE:-{}\n", require_resolved=True)[0]["image"] == "scratch"
     assert docker_stages("FROM $$busybox\n", require_resolved=True)[0]["image"] == "busybox"
     assert docker_external_image_references("FROM scratch\nCOPY --from=$$busybox /a /b\n") == ["busybox"]
     nested = "ARG OTHER=debian:12\nARG BASE=\nFROM ${BASE:-$OTHER}\n"
@@ -13374,6 +13427,42 @@ def test_http_conditional_receivers_submodules_and_method_unions():
     )
     _, downloads = _python_dynamic_inventory("method_union.py", methods)
     assert [(download["url"], download["expression"]) for download in downloads] == [(None, "PAYLOAD_URL")]
+
+
+def test_http_submodule_aliases_and_mixed_request_signatures():
+    aliased = (
+        "import requests.sessions\n"
+        "sessions = requests.sessions\n"
+        "S = sessions.Session\n"
+        "s = S()\n"
+        "s.get('https://example.invalid/payload.bin')\n"
+    )
+    _, downloads = _python_dynamic_inventory("submodule_alias.py", aliased)
+    assert [download["url"] for download in downloads] == ["https://example.invalid/payload.bin"]
+    conditional = (
+        "import requests\n"
+        "modules = requests.api if flag else requests.sessions\n"
+        "S = modules.Session\n"
+        "s = S()\n"
+        "s.get('https://example.invalid/conditional-module.bin')\n"
+    )
+    _, downloads = _python_dynamic_inventory("conditional_module_alias.py", conditional)
+    assert [download["url"] for download in downloads] == ["https://example.invalid/conditional-module.bin"]
+    mixed = (
+        "import requests.sessions\n"
+        "s = requests.sessions.Session()\n"
+        "fetch = requests.request if flag else requests.sessions.Session.request\n"
+        "if flag:\n"
+        "    fetch('GET', 'https://example.invalid/bound.bin')\n"
+        "else:\n"
+        "    fetch(s, 'GET', 'https://example.invalid/unbound.bin')\n"
+    )
+    _, downloads = _python_dynamic_inventory("mixed_signatures.py", mixed)
+    assert {download["url"] for download in downloads} == {
+        "https://example.invalid/bound.bin",
+        "https://example.invalid/unbound.bin",
+    }
+    assert len(downloads) == 2
 
 
 def test_http_aliases_reanalyze_module_and_converge_competing_writers():

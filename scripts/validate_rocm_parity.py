@@ -5114,7 +5114,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         methods = {"get", "post", "put", "patch", "delete", "head", "options", "request", "download", "urlretrieve", "urlopen"}
         interpretations = set()
         for marker in http_attribute(node.func, constants):
-            api = marker[2] or syntactic_api
+            api = marker[2].rsplit(".", 1)[-1] if marker[2] else syntactic_api
             offset = 1 if marker[0] == "http-unbound-method" else 0
             if api in methods:
                 interpretations.add((api, offset))
@@ -5208,13 +5208,9 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             constructors = http_constructor_attribute(node, constants)
             if constructors:
                 return reaching_values(*constructors)
-            if node.attr in {"get", "post", "put", "patch", "delete", "head", "options", "request", "download", "urlretrieve", "urlopen"}:
-                markers = set()
-                for marker in http_attribute(node.value, constants):
-                    kind = "http-unbound-method" if marker[0] == "http-constructor" else "http-alias"
-                    markers.add((kind, marker[1], node.attr))
-                if markers:
-                    return reaching_values(*markers)
+            markers = http_attribute(node, constants)
+            if markers:
+                return reaching_values(*markers)
         return _python_expression(node, constants)[0]
 
     def possible_expression_values(node: python_ast.AST, constants: ScopeState) -> set[Any]:
@@ -5246,6 +5242,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             if method_values and all(isinstance(method, str) and method.upper() in methods for method in method_values):
                 positional_requests.add(receiver_offset)
         for http_api, receiver_offset in sorted(http_apis):
+            if http_api == "request" and positional_requests and receiver_offset not in positional_requests:
+                continue
             if http_api != "request" and receiver_offset in positional_requests:
                 continue
             argument_node = next((keyword.value for keyword in node.keywords if keyword.arg in {"url", "uri"}), None)
@@ -6611,9 +6609,9 @@ def _check_independent_source_input(source_path: str, digest: str, data: dict[st
     _fail(False, f"production source input is outside tracked/sealed sources for {source_path}")
 
 
-def _production_activity_inputs(trace_path: Path, cwd: Path, argv: list[str], preexisting_paths: set[str] | None = None, initial_symlinks: dict[str, str] | None = None, initial_symlink_inodes: dict[str, list[int]] | None = None, initial_non_symlinks: list[str] | None = None) -> tuple[dict[str, list[str]], set[str], set[str]]:
+def _production_activity_inputs(trace_path: Path, cwd: Path, argv: list[str], preexisting_paths: set[str] | None = None, initial_symlinks: dict[str, str] | None = None, initial_symlink_inodes: dict[str, list[int]] | None = None, initial_non_symlinks: list[str] | None = None, initial_descriptors: dict[str, dict[str, Any]] | None = None) -> tuple[dict[str, list[str]], set[str], set[str]]:
     try:
-        closure = read_activity_trace(trace_path, cwd, preexisting_paths, initial_symlinks, initial_symlink_inodes, initial_non_symlinks)
+        closure = read_activity_trace(trace_path, cwd, preexisting_paths, initial_symlinks, initial_symlink_inodes, initial_non_symlinks, initial_descriptors)
     except (OSError, ValueError) as error:
         raise ParityError(f"invalid production activity trace: {error}") from error
     trusted_roots = ("/bin", "/sbin", "/lib", "/lib64", "/usr", "/etc", "/proc", "/sys", "/dev")
@@ -6649,7 +6647,7 @@ def _check_production_source_closure(record: dict[str, Any], method: dict[str, A
     invocation = evidence["invocation"]
     preexisting_paths = {str(Path(record["root"]) / entry["path"]) for entry in record["before_entries"]}
     activity = invocation["activity_trace"]
-    closure, activity_inputs, activity_metadata_inputs = _production_activity_inputs(Path(activity["path"]), Path(invocation["cwd"]), invocation["argv"], preexisting_paths, activity["symlinks"], activity["symlink_inodes"], activity["non_symlinks"])
+    closure, activity_inputs, activity_metadata_inputs = _production_activity_inputs(Path(activity["path"]), Path(invocation["cwd"]), invocation["argv"], preexisting_paths, activity["symlinks"], activity["symlink_inodes"], activity["non_symlinks"], activity["inherited_descriptors"])
     root = Path(os.path.normpath(record["root"]))
     declared_dependency_file = record.get("dependency_file")
     dependency_file_lexical = None if declared_dependency_file is None else Path(os.path.normpath(declared_dependency_file))

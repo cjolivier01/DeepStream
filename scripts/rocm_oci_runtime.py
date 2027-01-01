@@ -549,12 +549,12 @@ def _docker_argument(declaration: str, current: dict[str, str | None], inherited
         value = current[name]
     else:
         value = inherited.get(name)
-    if value is not None and (separator or name in build_args):
-        value = _docker_expand(value, {**inherited, **current, **build_args}, True, "ARG")
+    if value is not None and separator:
+        value = _docker_expand(value, current, False, "ARG", unset_value="")
     return name, value
 
 
-def _docker_expand(value: str, arguments: Mapping[str, str | None], require_resolved: bool, label: str, depth: int = 0) -> str:
+def _docker_expand(value: str, arguments: Mapping[str, str | None], require_resolved: bool, label: str, depth: int = 0, unset_value: str | None = None) -> str:
     def evaluate(name: str, operator: str | None, word: str | None, original: str) -> str:
         if re.fullmatch(r"[A-Za-z_]\w*", name) is None:
             raise ValueError(f"invalid {label} expansion: {original}")
@@ -569,20 +569,25 @@ def _docker_expand(value: str, arguments: Mapping[str, str | None], require_reso
             return arguments[name]
         if require_resolved:
             raise ValueError(f"unresolved {label} expansion for {original}")
-        return original
+        return original if unset_value is None else unset_value
 
     def parameter(expression: str) -> tuple[str, str | None, str | None]:
         level = 0
-        for index, character in enumerate(expression):
-            if character == "{":
+        index = 0
+        while index < len(expression):
+            if expression.startswith("${", index):
                 level += 1
-            elif character == "}":
+                index += 2
+                continue
+            character = expression[index]
+            if character == "}":
                 level -= 1
             elif level == 0:
                 if expression.startswith((":-", ":+"), index):
                     return expression[:index], expression[index:index + 2], expression[index + 2:]
                 if character in "-+":
                     return expression[:index], character, expression[index + 1:]
+            index += 1
         return expression, None, None
 
     expanded = []
@@ -595,9 +600,11 @@ def _docker_expand(value: str, arguments: Mapping[str, str | None], require_reso
             end = index + 2
             level = 1
             while end < len(value) and level:
-                if value[end] == "{":
+                if value.startswith("${", end):
                     level += 1
-                elif value[end] == "}":
+                    end += 2
+                    continue
+                if value[end] == "}":
                     level -= 1
                 end += 1
             if level:
@@ -618,7 +625,7 @@ def _docker_expand(value: str, arguments: Mapping[str, str | None], require_reso
     if require_resolved and re.search(r"\$\{?[A-Za-z_]", expanded):
         if depth >= 32:
             raise ValueError(f"cyclic {label} expansion for {value}")
-        return _docker_expand(expanded, arguments, require_resolved, label, depth + 1)
+        return _docker_expand(expanded, arguments, require_resolved, label, depth + 1, unset_value)
     return expanded
 
 
@@ -652,7 +659,7 @@ def docker_stages(text: str, build_args: Mapping[str, str] | None = None, requir
         if not tokens:
             raise ValueError(f"missing FROM image at offset {offset}")
 
-        arguments = {**global_arguments, **build_args}
+        arguments = dict(global_arguments)
         image = _docker_expand(tokens[0], arguments, require_resolved, "FROM")
         alias = tokens[2] if len(tokens) >= 3 and tokens[1].upper() == "AS" else None
         base = aliases.get(image.lower())
@@ -698,14 +705,13 @@ def docker_external_image_references(text: str, build_args: Mapping[str, str] | 
                     raise ValueError(f"missing {flag} value at offset {offset}")
                 value = tokens[index]
             if instruction == "COPY" and flag == "--from":
-                operands.append((offset, value))
+                operands.append((offset, _docker_expand(value, arguments, True, "external image")))
             if instruction == "RUN" and flag == "--mount":
                 for option in value.split(","):
                     if option.startswith("from="):
-                        operands.append((offset, option.removeprefix("from=")))
+                        operands.append((offset, _docker_expand(option.removeprefix("from="), arguments, True, "external image")))
             index += 1
-    for offset, operand in operands:
-        image = _docker_expand(operand, arguments, True, "external image")
+    for offset, image in operands:
         previous = [stage for stage in stages if stage["offset"] < offset]
         if any(stage["alias"] is not None and stage["alias"].lower() == image.lower() for stage in previous) or image == "scratch":
             continue

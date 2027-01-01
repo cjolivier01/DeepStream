@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 EXECUTION_SCHEMA_VERSION = 2
+ACTIVITY_TRACE_SYSCALLS = "%file,process,fchdir,fchmod,fchown,ftruncate,close,dup,dup2,dup3,fcntl"
 
 
 def canonical_digest(value: Any) -> str:
@@ -296,7 +297,7 @@ def execute(
         tracer = Path("/usr/bin/strace").resolve(strict=True)
         trace_path = evidence_root / f"{file_identity}.activity.strace"
         trace_arguments = [
-            str(tracer), "-f", "-qq", "-s", "4096", "-e", "trace=%file,process",
+            str(tracer), "-f", "-qq", "-s", "4096", "-e", f"trace={ACTIVITY_TRACE_SYSCALLS}",
             "-o", str(trace_path), "--", *arguments,
         ]
         snapshot_paths = [executable_path, tracer]
@@ -326,6 +327,11 @@ def execute(
             "symlinks": symlinks,
             "symlink_inodes": symlink_inodes,
             "non_symlinks": non_symlinks,
+            "inherited_descriptors": {
+                "0": {"path": "/dev/null", "directory": False, "cloexec": False},
+                "1": {"path": str(stdout_path), "directory": False, "cloexec": False},
+                "2": {"path": str(stderr_path), "directory": False, "cloexec": False},
+            },
         }
         launch_arguments = trace_arguments
         launch_executable = tracer
@@ -465,6 +471,44 @@ def _trace_string(value: str) -> str:
     return decoded
 
 
+def _trace_arguments(arguments: str) -> list[str]:
+    fields = []
+    current = []
+    quote = None
+    escaped = False
+    depth = 0
+    for character in arguments:
+        if escaped:
+            current.append(character)
+            escaped = False
+            continue
+        if character == "\\":
+            current.append(character)
+            escaped = True
+            continue
+        if quote is not None:
+            current.append(character)
+            if character == quote:
+                quote = None
+            continue
+        if character in {"'", '"'}:
+            quote = character
+            current.append(character)
+        elif character in "{[(":
+            depth += 1
+            current.append(character)
+        elif character in "}])":
+            depth -= 1
+            current.append(character)
+        elif character == "," and depth == 0:
+            fields.append("".join(current).strip())
+            current = []
+        else:
+            current.append(character)
+    fields.append("".join(current).strip())
+    return fields
+
+
 def read_activity_trace(
     path: Path,
     cwd: Path,
@@ -472,10 +516,12 @@ def read_activity_trace(
     initial_symlinks: dict[str, str] | None = None,
     initial_symlink_inodes: dict[str, Any] | None = None,
     initial_non_symlinks: Iterable[str] | None = None,
+    initial_descriptors: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, list[str]]:
     initial_cwd = Path(cwd).resolve(strict=True)
     working_directories: dict[str, dict[str, Path | None]] = {}
     descriptor_tables: dict[str, dict[int, dict[str, Any]]] = {}
+    inherited_descriptors = {int(fd): dict(entry) for fd, entry in (initial_descriptors or {}).items()}
     pending: dict[tuple[str, str], str] = {}
     reads: dict[str, int] = {}
     metadata_inputs: dict[str, int] = {}
@@ -503,6 +549,7 @@ def read_activity_trace(
     def note_pid(pid: str) -> None:
         if not working_directories:
             working_directories[pid] = {"cwd": initial_cwd}
+            descriptor_tables[pid] = {fd: dict(entry) for fd, entry in inherited_descriptors.items()}
         descriptor_tables.setdefault(pid, {})
 
     def current_symlink_target(path: Path | str) -> str | None:
@@ -752,7 +799,7 @@ def read_activity_trace(
         "close", "dup", "dup2", "dup3", "fcntl", "rename", "renameat", "renameat2",
         "link", "linkat", "symlink", "symlinkat", "unlink", "unlinkat", "rmdir",
         "mkdir", "mkdirat", "mknod", "mknodat", "fchmod", "fchown", "ftruncate",
-        "futimens", "chmod", "chown", "lchown", "truncate", "fchmodat", "fchownat",
+        "futimens", "futimes", "chmod", "chown", "lchown", "truncate", "fchmodat", "fchownat",
         "utimensat", "utimes", "utime", "setxattr", "lsetxattr", "removexattr", "lremovexattr",
         "stat", "lstat", "newfstatat", "fstatat64", "statx", "fchmodat2", *process_syscalls,
     }
@@ -810,7 +857,7 @@ def read_activity_trace(
             descriptor_tables[child] = descriptor_tables[pid] if "CLONE_FILES" in arguments else dict(descriptor_tables[pid])
             continue
         if syscall in {"execve", "execveat"} and strings:
-            dirfd = arguments.split(",", 1)[0].strip() if syscall == "execveat" else "AT_FDCWD"
+            dirfd = _trace_arguments(arguments)[0].strip() if syscall == "execveat" else "AT_FDCWD"
             executable = resolve(pid, _trace_string(strings[0]), dirfd)
             descriptor_tables[pid] = dict(descriptor_tables[pid])
             for number, entry in list(descriptor_tables[pid].items()):
@@ -822,7 +869,14 @@ def read_activity_trace(
             continue
         if syscall in {"chdir", "fchdir"}:
             if syscall == "fchdir":
-                raise ValueError("fchdir is not supported in production activity traces")
+                fields = _trace_arguments(arguments)
+                if not fields or not fields[0].isdigit():
+                    raise ValueError(f"unresolved fchdir descriptor for PID {pid}: {arguments}")
+                entry = descriptor_tables[pid].get(int(fields[0]))
+                if entry is None or entry["path"] is None or not entry.get("directory", False):
+                    raise ValueError(f"unresolved fchdir descriptor for PID {pid}: {arguments}")
+                working_directories[pid] = {"cwd": Path(entry["path"])}
+                continue
             if strings:
                 target = _trace_string(strings[0])
                 resolved = Path(resolve(pid, target))
@@ -832,7 +886,7 @@ def read_activity_trace(
                     working_directories[pid] = {"cwd": resolved}
             continue
         if syscall in {"rename", "renameat", "renameat2", "link", "linkat"} and strings:
-            fields = arguments.split(",")
+            fields = _trace_arguments(arguments)
             flags = arguments[arguments.rfind('"') + 1:]
             follow_source = syscall == "linkat" and "AT_SYMLINK_FOLLOW" in flags
             resolved = []
@@ -855,16 +909,21 @@ def read_activity_trace(
                     path_identities[destination] = identity
             continue
         if syscall in {"symlink", "symlinkat"} and strings:
-            dirfd = arguments.split(",")[1].strip() if syscall == "symlinkat" else "AT_FDCWD"
+            dirfd = _trace_arguments(arguments)[1].strip() if syscall == "symlinkat" else "AT_FDCWD"
             link_path = mutate(pid, _trace_string(strings[-1]), dirfd)
             path_state[link_path] = _trace_string(strings[0])
             path_identities[link_path] = object()
             continue
-        if syscall in {"fchmod", "fchown", "ftruncate", "futimens"}:
-            mutate_descriptor(pid, arguments.split(",", 1)[0].strip())
+        if syscall in {"fchmod", "fchown", "ftruncate", "futimens", "futimes"}:
+            mutate_descriptor(pid, _trace_arguments(arguments)[0].strip())
             continue
+        if syscall == "utimensat":
+            fields = _trace_arguments(arguments)
+            if fields and fields[0].isdigit() and len(fields) > 1 and fields[1] == "NULL":
+                mutate_descriptor(pid, fields[0])
+                continue
         if syscall in {"chmod", "chown", "lchown", "truncate", "fchmodat", "fchmodat2", "fchownat", "utimensat", "utimes", "utime", "unlink", "unlinkat", "rmdir", "mkdir", "mkdirat", "mknod", "mknodat", "setxattr", "lsetxattr", "removexattr", "lremovexattr"} and strings:
-            dirfd = arguments.split(",", 1)[0].strip() if syscall in {"fchmodat", "fchmodat2", "fchownat", "utimensat", "unlinkat", "mkdirat", "mknodat"} else "AT_FDCWD"
+            dirfd = _trace_arguments(arguments)[0].strip() if syscall in {"fchmodat", "fchmodat2", "fchownat", "utimensat", "unlinkat", "mkdirat", "mknodat"} else "AT_FDCWD"
             flags = arguments[arguments.rfind('"') + 1:]
             follow_final = syscall in {"chmod", "chown", "truncate", "utime", "utimes", "setxattr", "removexattr"} or (syscall in {"fchmodat", "fchmodat2", "fchownat", "utimensat"} and "AT_SYMLINK_NOFOLLOW" not in flags)
             filename = mutate(pid, _trace_string(strings[0]), dirfd, follow_final=follow_final)
@@ -880,7 +939,7 @@ def read_activity_trace(
                 directories.add(filename)
             continue
         if syscall in {"stat", "lstat", "newfstatat", "fstatat64", "statx"} and strings:
-            dirfd = arguments.split(",", 1)[0].strip() if syscall in {"newfstatat", "fstatat64", "statx"} else "AT_FDCWD"
+            dirfd = _trace_arguments(arguments)[0].strip() if syscall in {"newfstatat", "fstatat64", "statx"} else "AT_FDCWD"
             flags = arguments[arguments.rfind('"') + 1:]
             filename = resolve(pid, _trace_string(strings[0]), dirfd, preserve_final=syscall == "lstat" or "AT_SYMLINK_NOFOLLOW" in flags)
             if filename not in reads and filename not in directories and not Path(filename).is_dir():
@@ -888,7 +947,7 @@ def read_activity_trace(
                 ordinal += 1
             continue
         if syscall in {"dup", "dup2", "dup3"}:
-            fields = arguments.split(",")
+            fields = _trace_arguments(arguments)
             source_match = re.match(r"\s*(\d+)", fields[0])
             if source_match is None:
                 raise ValueError(f"unresolved descriptor duplication for PID {pid}: {arguments}")
@@ -903,7 +962,7 @@ def read_activity_trace(
             }
             continue
         if syscall == "fcntl":
-            fields = arguments.split(",")
+            fields = _trace_arguments(arguments)
             command = fields[1].strip() if len(fields) > 1 else ""
             if command not in {"F_DUPFD", "F_DUPFD_CLOEXEC", "F_SETFD"}:
                 continue
@@ -930,7 +989,7 @@ def read_activity_trace(
         if syscall not in {"open", "openat", "openat2", "creat"} or not strings:
             continue
         path_index = 0
-        dirfd = arguments.split(",", 1)[0].strip() if syscall in {"openat", "openat2"} else "AT_FDCWD"
+        dirfd = _trace_arguments(arguments)[0].strip() if syscall in {"openat", "openat2"} else "AT_FDCWD"
         flags = "O_WRONLY|O_CREAT|O_TRUNC" if syscall == "creat" else arguments[arguments.rfind('"') + 1:]
         filename = resolve(
             pid, _trace_string(strings[path_index]), dirfd, preserve_final="O_NOFOLLOW" in flags,
@@ -1304,7 +1363,7 @@ def validate_execution_record(
             raise ValueError(f"activity tracer identity mismatch for {execution_id}")
         trace_path = mapped_path(trace["path"])
         expected_trace_argv = [
-            str(tracer), "-f", "-qq", "-s", "4096", "-e", "trace=%file,process",
+            str(tracer), "-f", "-qq", "-s", "4096", "-e", f"trace={ACTIVITY_TRACE_SYSCALLS}",
             "-o", str(trace_path), "--", *invocation["argv"],
         ]
         if trace.get("argv") != expected_trace_argv:
