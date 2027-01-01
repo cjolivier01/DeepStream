@@ -31,7 +31,7 @@ from scripts.rocm_execution import (
     resolve_executable,
     validate_execution_record,
 )
-from scripts.rocm_oci_evidence import _BlobStore, _scan_layer, inspect_oci_layout
+from scripts.rocm_oci_evidence import _BlobStore, _resolved_link, _scan_layer, inspect_oci_layout
 
 __all__ = ["build_image", "run_container", "run_host_driver_confinement"]
 
@@ -224,9 +224,7 @@ def _runtime_identity(
     return identity, executions
 
 
-def _tree_identity(root: Path) -> tuple[str, list[dict[str, Any]]]:
-    snapshot = snapshot_tree(root)
-
+def _tree_identity(root: Path, *, image_root: bool = False) -> tuple[str, list[dict[str, Any]]]:
     def metadata(path: Path) -> dict[str, Any]:
         details = path.lstat()
         return {
@@ -238,9 +236,35 @@ def _tree_identity(root: Path) -> tuple[str, list[dict[str, Any]]]:
         }
 
     entries = []
-    for entry in snapshot["entries"]:
-        path = root.joinpath(*entry["path"].split("/"))
-        entries.append({**entry, **metadata(path)})
+    if image_root:
+        def walk(directory: Path, prefix: str) -> None:
+            for child in sorted(os.scandir(directory), key=lambda item: item.name):
+                path = Path(child.path)
+                relative = prefix + child.name
+                if "\\" in relative:
+                    raise ValueError(f"unsafe materialized OCI path: {relative!r}")
+                details = path.lstat()
+                if stat.S_ISDIR(details.st_mode):
+                    entry = {"path": relative, "type": "directory"}
+                    entries.append({**entry, **metadata(path)})
+                    walk(path, relative + "/")
+                elif stat.S_ISREG(details.st_mode):
+                    entry = {"path": relative, "type": "file", "digest": file_digest(path)}
+                    entries.append({**entry, **metadata(path)})
+                elif stat.S_ISLNK(details.st_mode):
+                    target = os.readlink(path)
+                    _resolved_link(relative, target, "symlink", "materialized OCI rootfs")
+                    entry = {"path": relative, "type": "symlink", "target": target}
+                    entries.append({**entry, **metadata(path)})
+                else:
+                    raise ValueError(f"special file is not allowed in materialized OCI rootfs: {relative}")
+
+        walk(root, "")
+        entries.sort(key=lambda entry: entry["path"])
+    else:
+        for entry in snapshot_tree(root)["entries"]:
+            path = root.joinpath(*entry["path"].split("/"))
+            entries.append({**entry, **metadata(path)})
     identity = {"root": metadata(root), "entries": entries}
     return canonical_digest(identity), entries
 
@@ -1119,32 +1143,80 @@ def _seal_build_context(context: Path, evidence_root: Path, execution_id: str) -
 def _materialize_oci_rootfs(layout: Path, inspection: Mapping[str, Any], destination: Path) -> None:
     destination.mkdir(parents=True, exist_ok=False)
     store = _BlobStore(layout)
+    attributes: dict[str, Mapping[str, Any]] = {}
 
     def candidate(path: str) -> Path:
-        resolved = (destination / path).resolve(strict=False)
-        if not resolved.is_relative_to(destination):
-            raise ValueError(f"materialized OCI path escapes its rootfs: {path}")
-        return resolved
+        pending = list(PurePosixPath(path).parts)
+        resolved: list[str] = []
+        followed = 0
+        while pending:
+            part = pending.pop(0)
+            if part in {"", "/", "."}:
+                continue
+            if part == "..":
+                if not resolved:
+                    raise ValueError(f"materialized OCI path escapes its rootfs: {path}")
+                resolved.pop()
+                continue
+            target = destination.joinpath(*resolved, part)
+            if not pending:
+                return target
+            try:
+                details = target.lstat()
+            except FileNotFoundError:
+                resolved.append(part)
+                continue
+            if stat.S_ISLNK(details.st_mode):
+                followed += 1
+                if followed > 40:
+                    raise ValueError(f"materialized OCI symlink cycle while resolving: {path}")
+                link = PurePosixPath(os.readlink(target))
+                if link.is_absolute():
+                    resolved = []
+                pending = [*link.parts, *pending]
+                continue
+            if not stat.S_ISDIR(details.st_mode):
+                raise ValueError(f"materialized OCI path has a nondirectory parent: {path}")
+            resolved.append(part)
+        return destination.joinpath(*resolved)
+
+    def forget(path: str) -> None:
+        prefix = path + "/"
+        for existing in list(attributes):
+            if existing == path or existing.startswith(prefix):
+                del attributes[existing]
+
+    def remove_target(target: Path) -> None:
+        try:
+            details = target.lstat()
+        except FileNotFoundError:
+            return
+        if stat.S_ISDIR(details.st_mode):
+            shutil.rmtree(target)
+        else:
+            target.unlink()
 
     def remove(path: str, children_only: bool = False) -> None:
         target = candidate(path)
-        if children_only and target.is_dir() and not target.is_symlink():
-            for child in target.iterdir():
-                remove(str(child.relative_to(destination)))
-        elif target.is_symlink() or target.is_file():
-            target.unlink()
-        elif target.is_dir():
-            shutil.rmtree(target)
+        try:
+            details = target.lstat()
+        except FileNotFoundError:
+            details = None
+        if children_only and details is not None and stat.S_ISDIR(details.st_mode):
+            for child in list(target.iterdir()):
+                remove(child.relative_to(destination).as_posix())
+            return
+        forget(path)
+        remove_target(target)
 
-    modes = {}
     for index, (descriptor, diff_id) in enumerate(zip(inspection["layer_descriptors"], inspection["diff_ids"], strict=True)):
         layer = {"descriptor": descriptor, "diff_id": diff_id, "index": index}
-        operations, _ = _scan_layer(store, layer, index)
+        operations, _ = _scan_layer(store, layer, index, materialization=True)
         wanted = {
             operation["_content"]["member"]: {"digest": operation["digest"], "size": operation["size"]}
             for operation in operations if operation["type"] == "file"
         }
-        _, retrieved = _scan_layer(store, layer, index, wanted)
+        _, retrieved = _scan_layer(store, layer, index, wanted, materialization=True)
         for operation in operations:
             if operation["type"] == "whiteout":
                 remove(operation["path"])
@@ -1158,30 +1230,56 @@ def _materialize_oci_rootfs(layout: Path, inspection: Mapping[str, Any], destina
             target = candidate(path)
             target.parent.mkdir(parents=True, exist_ok=True)
             if kind == "directory":
-                target.mkdir(exist_ok=True)
-            elif kind == "file":
-                content = retrieved[operation["_content"]["member"]]
-                if content is None:
-                    raise ValueError(f"missing materialized file content for {path}")
-                if target.is_symlink():
-                    target.unlink()
-                target.write_bytes(content)
-            elif kind == "symlink":
-                if target.exists() or target.is_symlink():
+                try:
+                    details = target.lstat()
+                except FileNotFoundError:
+                    details = None
+                if details is None or not stat.S_ISDIR(details.st_mode):
                     remove(path)
-                target.symlink_to("/" + operation["target"])
-            elif kind == "hardlink":
-                source = candidate(operation["target"])
-                if not source.is_file():
-                    raise ValueError(f"materialized hardlink target is not a regular file: {operation['target']}")
-                if target.exists() or target.is_symlink():
-                    remove(path)
-                os.link(source, target)
+                    target.mkdir()
             else:
-                raise ValueError(f"unsupported materialized OCI entry type: {kind}")
-            modes[path] = operation["mode"]
-    for path in sorted(modes, key=lambda value: len(PurePosixPath(value).parts), reverse=True):
-        os.chmod(candidate(path), modes[path], follow_symlinks=False)
+                remove(path)
+                if kind == "file":
+                    content = retrieved[operation["_content"]["member"]]
+                    if content is None:
+                        raise ValueError(f"missing materialized file content for {path}")
+                    with target.open("xb") as output:
+                        output.write(content)
+                elif kind == "symlink":
+                    target.symlink_to(operation["_materialize_target"])
+                elif kind == "hardlink":
+                    source = candidate(operation["target"])
+                    if not stat.S_ISREG(source.lstat().st_mode):
+                        raise ValueError(f"materialized hardlink target is not a regular file: {operation['target']}")
+                    source_path = source.relative_to(destination).as_posix()
+                    source_operation = attributes.get(source_path)
+                    if source_operation is None or any(source_operation[key] != operation[key] for key in ("uid", "gid")):
+                        raise ValueError(f"cannot preserve materialized hardlink ownership for {path}: source and link uid/gid differ")
+                    os.link(source, target)
+                else:
+                    raise ValueError(f"unsupported materialized OCI entry type: {kind}")
+            attributes[path] = operation
+
+    ordered = sorted(attributes, key=lambda value: len(PurePosixPath(value).parts), reverse=True)
+    for path in ordered:
+        operation = attributes[path]
+        target = candidate(path)
+        uid, gid = operation["uid"], operation["gid"]
+        try:
+            details = target.lstat()
+            if uid < 0 or gid < 0:
+                raise ValueError("negative uid/gid")
+            if (details.st_uid, details.st_gid) != (uid, gid):
+                os.chown(target, uid, gid, follow_symlinks=False)
+            details = target.lstat()
+        except (OSError, OverflowError, ValueError) as error:
+            raise ValueError(f"cannot preserve materialized OCI ownership for {path} ({uid}:{gid}): {error}") from error
+        if (details.st_uid, details.st_gid) != (uid, gid):
+            raise ValueError(f"cannot preserve materialized OCI ownership for {path}: found {details.st_uid}:{details.st_gid}, expected {uid}:{gid}")
+    for path in ordered:
+        operation = attributes[path]
+        if operation["type"] != "symlink":
+            os.chmod(candidate(path), operation["mode"], follow_symlinks=False)
 
 
 def _docker_config_instructions(config: Mapping[str, Any]) -> list[str]:
@@ -1219,34 +1317,15 @@ def _docker_config_instructions(config: Mapping[str, Any]) -> list[str]:
     for declaration in runtime.get("OnBuild") or []:
         if "\n" in declaration or "\r" in declaration:
             raise ValueError("unsupported multiline ONBUILD declaration in OCI config")
-        instructions.append(f"ONBUILD {declaration}")
+        tokens = declaration.lstrip().split(None, 1)
+        if not tokens or tokens[0].upper() in {"FROM", "ONBUILD"}:
+            raise ValueError(f"unsupported inherited ONBUILD declaration in OCI config: {declaration}")
+        instructions.append(declaration)
     if runtime.get("Entrypoint") is not None:
         instructions.append("ENTRYPOINT " + json.dumps(runtime["Entrypoint"], separators=(",", ":")))
     if runtime.get("Cmd") is not None:
         instructions.append("CMD " + json.dumps(runtime["Cmd"], separators=(",", ":")))
     return instructions
-
-
-def _prepare_frontend_rootfs(rootfs: Path, config: Mapping[str, Any]) -> None:
-    runtime = config.get("config") or {}
-    entrypoint = runtime.get("Entrypoint")
-    command = runtime.get("Cmd")
-    if entrypoint is not None and len(entrypoint) != 1 or command:
-        if entrypoint is not None and len(entrypoint) == 1 and not command:
-            target = entrypoint[0]
-        elif entrypoint is None and command and len(command) == 1:
-            target = command[0]
-        else:
-            raise ValueError("frontend Entrypoint/Cmd cannot be represented by an immutable local context")
-        if not target.startswith("/"):
-            raise ValueError("frontend executable must be an absolute image path")
-        link = rootfs / "bin" / "dockerfile-frontend"
-        if link.exists() or link.is_symlink():
-            if str(link) == target or link.is_symlink() and os.readlink(link) == target:
-                return
-            raise ValueError("frontend already has a dockerfile-frontend entrypoint with a conflicting OCI config")
-        link.parent.mkdir(parents=True, exist_ok=True)
-        link.symlink_to(target)
 
 
 def _prove_local_base_layouts(
@@ -1307,10 +1386,12 @@ def _prove_local_base_layouts(
             raise ValueError(f"local Docker base identity mismatch for {reference}")
         build_reference = _docker_manifest_build_reference(inspection["manifest_digest"], execution_id)
         build_rootfs = sealed_root / f"base-{index}-rootfs"
-        _materialize_oci_rootfs(layout, inspection, build_rootfs)
         is_frontend = index < len(syntax_references)
-        if is_frontend:
-            _prepare_frontend_rootfs(build_rootfs, inspection["config"])
+        if not is_frontend:
+            _materialize_oci_rootfs(layout, inspection, build_rootfs)
+            build_rootfs_digest, build_rootfs_entries = _tree_identity(build_rootfs, image_root=True)
+        else:
+            build_rootfs_digest, build_rootfs_entries = None, None
             frontend_pin_execution, _, _, _ = _invoke(
                 [docker, "tag", inspection["config_digest"], build_reference],
                 cwd=cwd,
@@ -1325,7 +1406,6 @@ def _prove_local_base_layouts(
                 require_success=True,
             )
             executions[f"base_frontend_pin_{index}"] = frontend_pin_execution
-        build_rootfs_digest, build_rootfs_entries = _tree_identity(build_rootfs)
         loader_cache = inspection.get("loader_cache")
         if loader_cache is not None:
             executions[f"base_loader_cache_{index}"] = loader_cache["execution"]
@@ -1334,7 +1414,7 @@ def _prove_local_base_layouts(
             "reference": reference,
             "build_reference": build_reference,
             "build_context": None if is_frontend else f"{build_reference}={build_rootfs}",
-            "build_rootfs_path": str(build_rootfs),
+            "build_rootfs_path": None if is_frontend else str(build_rootfs),
             "build_rootfs_digest": build_rootfs_digest,
             "build_rootfs_entries": build_rootfs_entries,
             "frontend": is_frontend,
@@ -1648,7 +1728,7 @@ def build_image(
             f"stderr is bound by {build_execution['terminal_path']}: {build_stderr.decode('utf-8', errors='replace')[-4000:]}"
         )
     for index, entry in enumerate(local_base_inputs):
-        if _tree_identity(Path(entry["build_rootfs_path"]))[0] != entry["build_rootfs_digest"]:
+        if not entry["frontend"] and _tree_identity(Path(entry["build_rootfs_path"]), image_root=True)[0] != entry["build_rootfs_digest"]:
             raise ValueError(f"sealed build rootfs changed during the build: {entry['build_rootfs_path']}")
         if entry["frontend"]:
             entry["frontend_inspection"] = _inspect_frontend_alias(
@@ -1866,8 +1946,11 @@ def _assert_mounts_unchanged(mounts: Iterable[Mapping[str, Any]]) -> None:
         if current != mount["source_digest"]:
             raise ValueError(f"bind mount source changed during container execution: {source}")
         original = mount.get("original_source")
-        if mount["source_type"] == "file" and original is not None and file_digest(Path(original)) != mount["original_source_digest"]:
-            raise ValueError(f"original bind mount file changed during container execution: {original}")
+        if original is not None:
+            original_path = Path(original)
+            original_identity = file_digest(original_path) if mount["source_type"] == "file" else _tree_identity(original_path)[0]
+            if original_identity != mount["original_source_digest"]:
+                raise ValueError(f"original bind mount {mount['source_type']} changed during container execution: {original}")
 
 
 def _device_evidence(name: str, backend: str) -> dict[str, Any]:
@@ -3480,7 +3563,7 @@ def build_image_classic(
     if build_execution["exit_code"] != 0:
         raise RuntimeError(f"classic Docker build failed: {build_stderr.decode('utf-8', errors='replace')[-4000:]}")
     for index, entry in enumerate(local_base_inputs):
-        if _tree_identity(Path(entry["build_rootfs_path"]))[0] != entry["build_rootfs_digest"]:
+        if not entry["frontend"] and _tree_identity(Path(entry["build_rootfs_path"]), image_root=True)[0] != entry["build_rootfs_digest"]:
             raise ValueError(f"sealed build rootfs changed during the build: {entry['build_rootfs_path']}")
         if entry["frontend"]:
             entry["frontend_inspection"] = _inspect_frontend_alias(

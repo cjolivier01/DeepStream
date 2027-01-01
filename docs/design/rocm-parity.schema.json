@@ -759,7 +759,7 @@
         },
         "resolved_urls": {
           "type": "object",
-          "description": "Resolved HTTP(S) URLs. Residual dynamic Python HTTP calls use the inventory resolution_key <path>:http:<line>:<column>:<expression>. A legacy <path>:<expression> key is accepted only when exactly one unresolved Python HTTP callsite uses that expression; colliding legacy keys are rejected. Shell, Hugging Face, Git, and wheelhouse resolvers retain their component-specific key forms.",
+          "description": "Resolved HTTP(S) URLs. Residual dynamic Python HTTP calls use the inventory resolution_key <path>:http:<line>:<column>:<expression>. Hugging Face dynamic repositories and direct data_files likewise use their inventory resolution_key. A legacy <path>:<expression> key is accepted only when exactly one unresolved callsite of the same kind uses that expression; colliding legacy keys and contradictory static/resolver values are rejected. Shell, Git, and wheelhouse resolvers retain their component-specific key forms.",
           "additionalProperties": { "type": "string", "pattern": "^https?://" }
         },
         "resolved_revisions": {

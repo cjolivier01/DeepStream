@@ -2461,7 +2461,9 @@ intermediate symlink before applying `..`, and same-inode symlink hard-link
 renames preserve both names. Process creation carries cwd
 ancestry across `fork`/`vfork`/`clone`/`clone3`; `CLONE_FS` shares subsequent
 cwd changes, other children receive a copy, and unknown relative ancestry fails
-closed. Unambiguous pending process creation captures inheritance, with immutable
+closed. Actual `exit`/`exit_group` marks retirement without changing earlier
+state; a later clone-based PID reuse resets executable, cwd, and descriptor state
+and inherits it from the new parent. Unambiguous pending process creation captures inheritance, with immutable
 snapshots for non-sharing children that are rebased across directory renames.
 An interleaved mutation of a cwd or descriptor table that a pending non-sharing
 process creation may copy fails closed when the mutating process shares that
@@ -2481,7 +2483,9 @@ through their emitted `utimensat` entries and resolved through that table.
 `access`/`faccessat`/`faccessat2` record metadata dependencies on followed targets
 unless `AT_SYMLINK_NOFOLLOW` is present, while `readlink`/`readlinkat` preserve the
 final link and use their supplied dirfd. Empty-path `readlinkat` instead charges
-the returned target relative to the link's parent. Executable procfs links follow
+the returned target relative to the link's parent, including directory targets.
+`execveat` with an empty path executes the descriptor's file and rejects unknown
+or directory descriptors. Executable procfs links follow
 exec history at their exact trace position and validate returned targets against
 that state; access/stat without known history fails closed. Unknown successful
 pathname operations fail closed; `getcwd` only reports the already tracked process cwd.
@@ -2664,13 +2668,25 @@ consume values, so multiple-source ADDs cannot hide a remote second source.
 External `FROM`, `COPY --from`, and `RUN --mount from=` operands use
 manifest-named, execution-scoped local rootfs contexts materialized from the
 proved OCI layout, with generated OCI runtime config replayed after each
-external `FROM`. No Docker tag participates in these inputs. Sealed rootfs
-identities and the exact ordered `--build-context` census are recomputed
-independently, and a post-build absence proof rejects any image using the
-context name. Frontend aliases are execution-scoped and authenticated by an
-initial tag, a post-build identity proof, and a JSON Docker event history
-anchored at the initial pin: exactly that initial tag is allowed, while every
-subsequent tag for the alias, including a B-then-A retag-and-restore, fails.
+external `FROM`. Inherited `OnBuild` `COPY`/`RUN` declarations are emitted as
+ordinary instructions at that same child-build position, before subsequent
+child instructions; they are never re-registered as child `ONBUILD` triggers.
+No Docker tag participates in these inputs. Materialization preserves raw
+relative and absolute symlink targets, resolves absolute targets from the image
+root, and never follows a final symlink during whiteout or type replacement.
+Directory/file/symlink/hardlink conflicts remove the old entry and any obsolete
+subtree before creating the new entry. Explicit file, directory, and hardlink
+UID/GID metadata must match the OCI layers; failure to establish faithful
+ownership fails the build rather than authenticating runner-owned substitutes.
+Sealed rootfs identities and the exact ordered `--build-context` census are
+recomputed independently, including a fresh from-layout materialization and
+comparison of content, type, links, modes, and ownership. A post-build absence
+proof rejects any image using the context name. Frontend aliases are
+execution-scoped and authenticated by an initial tag, a post-build identity
+proof, and a JSON Docker event history anchored at the initial pin: exactly
+that initial tag is allowed, while every subsequent tag for the alias,
+including a B-then-A retag-and-restore, fails. Frontends use that authenticated
+alias directly and do not materialize an unused runner-owned rootfs.
 The
 original definition/context paths and identities remain bound to source
 inventory, while sealed definition/context paths, entries, and digests bind the
@@ -2735,8 +2751,10 @@ directory-shadowing semantics before closure resolution. Read-only regular-file
 mounts are also sealed before launch, recording the original path and digest
 alongside the snapshot path and digest. Initial sealing requires the original
 file digest or directory tree identity to equal the sealed identity, catching
-copy-time mutation even when content is restored; post-run checks cover both identities,
-so a replace-and-restore writer cannot expose transient content. Every mounted ELF,
+copy-time mutation even when content is restored. Post-run and independent
+validation recompute both the sealed snapshot and the original file or complete
+original directory tree, covering permanent changes and mutations observed
+before a later restore. Every mounted ELF,
 including disconnected and cross-mount cycles, is inspected at its target-relative path; native inputs must be read-only and stale, shadowed, mutated, or unrecorded providers fail.
 Every `run.oci_runtime.execution` equals `run.execution`, and the confined
 driver execution equals `driver_confinement.driver.execution`. OCI launches join
@@ -2813,15 +2831,23 @@ repository, filename, repository type, subfolder, and revision arguments just
 like explicit arguments. Open mappings retain unresolved possibilities;
 conflicting static/unresolved repository types or revisions fail instead of
 being replaced by defaults or resolver entries, and resolvers cannot override
-statically known values. `datasets.load_dataset` requires an immutable revision
-and dataset snapshot evidence for Hub repositories, while direct `data_files`
-URLs independently require file evidence and packaged builders such as `csv`
-acquire no fabricated Hub provenance. OpenCLIP `create_model_from_pretrained`
-`hf-hub:` repositories require config, safetensors, and default-weight file
-evidence; built-in `ViT-B-32`/`openai` resolution requires both weight
-alternatives. Its `revision` argument is absorbed into model kwargs and is not a
-Hub pin, so only an independently resolved immutable commit can seal those file
-URLs and their fallbacks. File URLs follow `hf_hub_url` identity:
+statically known values. Dynamic Hugging Face repositories use their
+callsite-specific `resolution_key` for URL resolution with static/resolver
+contradiction checks; a shared legacy `path:REPO` entry is valid only for one
+unresolved callsite and cannot bind independent repositories or filenames.
+`datasets.load_dataset` requires an immutable revision and dataset snapshot
+evidence for Hub repositories, while direct `data_files` URLs independently
+require file evidence and reject contradictory resolver entries. Packaged
+builders such as `csv` acquire no fabricated Hub provenance. Canonical
+`hf://datasets/...`, `hf://models/...`, default-model, Space, and kernel data
+file URIs produce immutable revision-bound file URLs; missing revisions require
+typed resolution and mutable revisions fail. OpenCLIP `create_model`,
+`create_model_and_transforms`, and `create_model_from_pretrained` share the same
+official `hf-hub:` config, safetensors, and default-weight file evidence;
+built-in `ViT-B-32`/`openai` resolution requires both weight alternatives. Its
+`revision` argument is absorbed into model kwargs and is not a Hub pin, so only
+an independently resolved immutable commit can seal those file URLs and their
+fallbacks. File URLs follow `hf_hub_url` identity:
 filename/subfolder paths and revisions are percent-encoded, explicit endpoint
 mirrors are preserved, and unencoded assets cannot satisfy encoded URLs.
 `functools.partial` retains the underlying API and evidence kind even when
@@ -2864,9 +2890,14 @@ Python-instance alternatives survive HTTP-marker unions, including conditional
 constructor classes. Unshadowed `getattr`, `__import__`, `list`/`tuple`
 conversion, and subscripted constructors propagate their actual static markers.
 Static `importlib.import_module` calls provide the same module markers, including
-through imported aliases. `functools.partial` snapshots its callable and bound
-positional/keyword values, composes them with invocation arguments, and therefore
-retains URLs for bound methods, unbound methods, and zero-argument invocations.
+through imported aliases and `functools`; `__import__('functools',
+fromlist=['partial'])` is equivalent. `functools.partial` snapshots its callable
+and bound positional/keyword values, composes them with invocation arguments,
+and retains URLs for bound methods, unbound methods, and zero-argument
+invocations. Invocation keywords override matching partial-bound keywords.
+Unknown `**kwargs` alternatives retain both the bound and resolved possibilities
+without treating either as stale, and resolver entries apply to unresolved
+alternatives while static alternatives remain independently pinned.
 `urllib.request.Request`, `httpx.Request`, and `requests.Request().prepare()`
 produce typed request values that survive aliases. `urlopen` and synchronous or
 asynchronous client `send` calls consume the originating URL rather than the
@@ -2882,9 +2913,9 @@ accept literal, dynamic, or `Request` inputs and the `fullurl=` keyword.
 Constructor-identified and annotated `queue.Queue` values are non-HTTP across
 method scopes, including tracked `_input_queue` attributes and `.put`/`.get`/
 `.send`. This exclusion is reaching-value sensitive: later or conditional client
-assignments and bare annotations cannot permanently suppress genuine
-`self.session`/`self.client` downloads, while receivers still known to be queues
-remain excluded.
+assignments cannot permanently suppress genuine `self.session`/`self.client`
+downloads, while receivers still known to be queues remain excluded. Bare
+annotations are non-mutating and never clear an already assigned client.
 Requests and HTTPX `params` participate in offline resource identity for direct
 calls, request constructors, and prepare/build/send flows. Static dictionaries
 and lists/tuples of pairs preserve insertion order, repeated keys, scalar types,
@@ -2892,10 +2923,22 @@ and encoding. Requests appends encoded parameters to an existing query; HTTPX
 replaces it, including with an empty parameter set. Dynamic parameters require a
 typed full-URL resolver entry instead of dropping the query, and base-only
 evidence or contradictory resolver entries cannot satisfy a parameterized URL.
+`httpx.Client(params=...)` and `requests.Session.params` defaults join the same
+identity calculation. Mapping parameters override matching default keys without
+changing their insertion position; Requests pair lists replace Session defaults,
+while HTTPX merges pair lists by key. Repeated and list values survive, and
+`params[...]` writes and `params.update(...)` retain reaching order and values.
+Release member IDs include the query when present so query-distinct resources at
+one path cannot collide. Raw URLs are normalized like the corresponding client:
+Requests decodes unreserved path escapes, preserves reserved path escapes, and
+re-encodes existing query escapes, while HTTPX preserves valid and invalid escape
+triplets. Both use IDNA for Unicode hosts and percent-encode raw Unicode and
+spaces, with raw query spaces using `%20` and encoded `params` using form encoding.
 Assigning `full_url` on urllib requests or `url` on Requests/HTTPX requests,
 including through `httpx.URL`, replaces the request marker's previous identity.
-Aliases and branch unions retain every current URL, dynamic assignments require
-full-URL resolution, and constructor URLs cannot leave stale evidence behind.
+Aliases in either direction and branch unions retain every current URL, dynamic
+assignments require full-URL resolution, and constructor URLs cannot leave stale
+evidence behind.
 Mixed bound/unbound `request`/`get`/`stream` calls use receiver compatibility rather
 than arity, preserving optional arguments. Method-first handling applies to
 `request` and proven HTTPX `stream` receivers, while URL-first wrappers retain

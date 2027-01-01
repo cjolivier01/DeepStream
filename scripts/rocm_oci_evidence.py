@@ -470,6 +470,7 @@ def _scan_layer(
     layer_index: int,
     wanted_members: dict[int, dict[str, Any]] | None = None,
     loader_content: set[tuple[int, int]] | None = None,
+    materialization: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[int, bytes | None]]:
     descriptor = layer["descriptor"]
     digest = descriptor["digest"]
@@ -559,6 +560,11 @@ def _scan_layer(
                                 operation["_content"] = None
                         else:
                             raise ValueError(f"special or unsupported tar member in {member_label}")
+                        if materialization:
+                            operation["uid"] = member.uid
+                            operation["gid"] = member.gid
+                            if operation["type"] == "symlink":
+                                operation["_materialize_target"] = member.linkname
                         operations.append(operation)
                 uncompressed.drain()
                 _fail(

@@ -25,7 +25,7 @@ import zipfile
 from email.parser import Parser
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
-from urllib.parse import quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit, urlunsplit
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -44,7 +44,7 @@ from scripts.rocm_execution import auxiliary_shell_commands, compiler_argument_i
 from scripts.rocm_numerical import compute_metric, normalized_elementwise_error, validate_tensor_datatype
 from scripts.rocm_loader import DEFAULT_LIBRARY_PATHS, loader_dependencies, resolve_library
 from scripts.rocm_oci_evidence import _canonical_container_working_dir, inspect_oci_layout
-from scripts.rocm_oci_runtime import _denial_observed, _docker_container_not_found, _docker_manifest_build_reference, _docker_userns_remapping, _prepare_oci_archive_layout, _probe_events, _tree_identity, _validate_docker_oci_equivalence, _verify_userns_confinement, docker_external_image_references, docker_logical_instructions, docker_pin_build_definition, docker_stages, docker_syntax_references, docker_target_stage
+from scripts.rocm_oci_runtime import _denial_observed, _docker_container_not_found, _docker_manifest_build_reference, _docker_userns_remapping, _materialize_oci_rootfs, _prepare_oci_archive_layout, _probe_events, _tree_identity, _validate_docker_oci_equivalence, _verify_userns_confinement, docker_external_image_references, docker_logical_instructions, docker_pin_build_definition, docker_stages, docker_syntax_references, docker_target_stage
 from scripts.rocm_results import validate_class_scopes, validate_coverage, validate_result_manifest
 
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "docs/design/rocm-parity.schema.json"
@@ -1719,6 +1719,21 @@ def _check_oci_launch_state(runtime: dict[str, Any], invocation: dict[str, Any],
     _fail(invocation.get("devices") == runtime.get("devices"), "OCI launch/outer requested device mismatch")
 
 
+def _check_oci_mount_identities(runtime: dict[str, Any]) -> None:
+    for mount in runtime.get("requested_mounts", []):
+        if mount.get("read_only") is not True:
+            continue
+        source = Path(mount["source"])
+        identity = _file_digest(source) if mount["source_type"] == "file" else _tree_identity(source)[0]
+        _fail(identity == mount["source_digest"], f"OCI sealed mount identity mismatch for {source}")
+        original = mount.get("original_source")
+        if original is None:
+            continue
+        original_path = Path(original)
+        original_identity = _file_digest(original_path) if mount["source_type"] == "file" else _tree_identity(original_path)[0]
+        _fail(original_identity == mount["original_source_digest"], f"OCI original mount identity mismatch for {original_path}")
+
+
 def _authenticated_docker_info(runtime: dict[str, Any], acceptance_run_id: str) -> dict[str, Any]:
     identity = runtime.get("runtime_identity") or {}
     execution = (runtime.get("runtime_executions") or {}).get("info")
@@ -1855,6 +1870,7 @@ def _check_oci_runtime_evidence(runtime: dict[str, Any], acceptance_run_id: str,
         requested = requested_mounts.get(mount.get("Destination"))
         _fail(requested is not None and requested["source"] == mount.get("Source") and requested["read_only"] != mount.get("RW"), "OCI inspected mount mismatch")
     _fail(len(requested_mounts) == len(inspection.get("Mounts") or []), "OCI unexpected mount entries")
+    _check_oci_mount_identities(runtime)
     actual_devices = host.get("Devices") or []
     _fail(runtime.get("actual_devices") == actual_devices, "OCI device evidence mismatch")
     requested_devices = {device["source"]: device["target"] for device in runtime.get("devices", [])}
@@ -5189,6 +5205,42 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         def __repr__(self):
             return f"LiteralValue({self.value!r})"
 
+    class ParamsInput:
+        def __init__(self, kind, pairs):
+            self.kind = kind
+            self.pairs = pairs
+
+        def __eq__(self, other):
+            return isinstance(other, ParamsInput) and self.kind == other.kind and self.pairs == other.pairs
+
+        def __hash__(self):
+            return hash((self.kind, repr(self.pairs)))
+
+        def __repr__(self):
+            return f"ParamsInput({self.kind!r}, {self.pairs!r})"
+
+    class ClientValue(tuple):
+        def __new__(cls, constructor, params=None):
+            value = super().__new__(cls, ("http-alias", constructor, ""))
+            value.params = params
+            return value
+
+        def __eq__(self, other):
+            return isinstance(other, ClientValue) and tuple(self) == tuple(other) and self.params == other.params
+
+        def __hash__(self):
+            return hash((tuple(self), self.params))
+
+        def __repr__(self):
+            return f"ClientValue({tuple(self)!r}, params={self.params!r})"
+
+    class RequestURL(str):
+        def __new__(cls, url, base_url, params=None):
+            value = super().__new__(cls, url)
+            value.base_url = base_url
+            value.params = params
+            return value
+
     class MappingValue:
         def __init__(self, entries, open=False, open_keys=()):
             self.entries = tuple(sorted(entries, key=lambda entry: (repr(entry[0]), repr(entry[1]), entry[2])))
@@ -5706,9 +5758,14 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return
         parent = abstract_location(scope, name, path[:-1])
         operation, key = path[-1]
+        if operation == "attribute":
+            return
         found, current = read_location_values({parent}, constants)
         if not found:
             current = None
+            if isinstance(target, python_ast.Subscript) and isinstance(target.value, python_ast.Attribute) and target.value.attr == "params":
+                if any(isinstance(candidate, ClientValue) and candidate[1] in {"requests.Session", "requests.sessions.Session"} for candidate in possible_expression_values(target.value.value, constants)):
+                    current = MappingValue([])
         updated = []
         for candidate in value_possibilities(current):
             if operation == "subscript" and isinstance(candidate, SequenceValue) and isinstance(key, int) and not candidate.open:
@@ -5720,9 +5777,13 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 else:
                     updated.append(None)
             elif operation == "subscript" and isinstance(candidate, MappingValue):
-                entries = {entry_key: (entry_value, expression) for entry_key, entry_value, expression in candidate.entries}
-                entries[key] = (value, python_ast.unparse(target))
-                updated.append(MappingValue([(entry_key, *entry) for entry_key, entry in entries.items()], candidate.open, candidate.open_keys))
+                entries = list(candidate.ordered_entries)
+                index = next((index for index, (entry_key, _, _) in enumerate(entries) if entry_key == key), None)
+                if index is None:
+                    entries.append((key, value, python_ast.unparse(target)))
+                else:
+                    entries[index] = (key, value, python_ast.unparse(target))
+                updated.append(MappingValue(entries, candidate.open, candidate.open_keys))
             else:
                 updated.append(None)
         updated_value = reaching_values(*updated)
@@ -5734,25 +5795,41 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return
         scope, name, path = location
         parent = abstract_location(scope, name, path[:-1])
-        found, current = read_location_values({parent}, constants)
-        if not found:
-            return
-        updated = []
-        for candidate in value_possibilities(current):
-            if not python_value_marker(candidate, "http-request"):
-                updated.append(candidate)
+        parents = {parent}
+        for values in constants.values.values():
+            for key, marker in values.items():
+                if not isinstance(key, tuple) or len(key) != 2 or key[0] != "abstract-alias":
+                    continue
+                alias_root = key[1]
+                locations = {candidate for candidate in value_possibilities(marker) if is_abstract_location(candidate)}
+                if parent in locations or alias_root == parent:
+                    parents.add(alias_root)
+                    parents.update(locations)
+        for parent in parents:
+            found, current = read_location_values({parent}, constants)
+            if not found:
                 continue
-            constructor = candidate[1]
-            compatible = (
-                target.attr == "full_url" and constructor == "urllib.request.Request"
-                or target.attr == "url" and constructor in {"requests.Request", "httpx.Request"}
-            )
-            if not compatible:
-                updated.append(candidate)
-                continue
-            for url in value_possibilities(value):
-                updated.append(("http-request", constructor, url if isinstance(url, str) else None))
-        store_location(parent, reaching_values(*updated), constants)
+            updated = []
+            for candidate in value_possibilities(current):
+                if not python_value_marker(candidate, "http-request"):
+                    updated.append(candidate)
+                    continue
+                constructor = candidate[1]
+                compatible = (
+                    target.attr == "full_url" and constructor == "urllib.request.Request"
+                    or target.attr == "url" and constructor in {"requests.Request", "httpx.Request"}
+                )
+                if not compatible:
+                    updated.append(candidate)
+                    continue
+                for url in value_possibilities(value):
+                    if isinstance(url, str):
+                        style = "requests" if constructor == "requests.Request" else "httpx" if constructor == "httpx.Request" else ""
+                        normalized = normalize_http_url(url, style) if known_http_url(url) else url
+                        updated.append(("http-request", constructor, RequestURL(normalized, normalized)))
+                    else:
+                        updated.append(("http-request", constructor, None))
+            store_location(parent, reaching_values(*updated), constants)
 
     def assign_location(target, value, constants):
         locations = location_for(target, constants)
@@ -5934,13 +6011,14 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         kinds = {"http-alias", "http-constructor", "http-request-constructor", "http-unbound-method", "non-http-alias", "non-http-constructor"}
         return {candidate for candidate in candidates if isinstance(candidate, tuple) and len(candidate) == 3 and candidate[0] in kinds}
 
-    huggingface_apis = {"hf_hub_download", "snapshot_download", "from_pretrained", "load_dataset", "create_model_from_pretrained"}
+    openclip_apis = {"create_model", "create_model_and_transforms", "create_model_from_pretrained"}
+    huggingface_apis = {"hf_hub_download", "snapshot_download", "from_pretrained", "load_dataset", *openclip_apis}
     huggingface_namespaces = {"huggingface_hub", "huggingface_hub.file_download", "datasets", "open_clip"}
     huggingface_star_exports = {
         "huggingface_hub": {"hf_hub_download", "snapshot_download"},
         "huggingface_hub.file_download": {"hf_hub_download", "snapshot_download"},
         "datasets": {"load_dataset"},
-        "open_clip": {"create_model_from_pretrained"},
+        "open_clip": {"create_model", "create_model_and_transforms", "create_model_from_pretrained"},
     }
 
     def huggingface_value_markers(value):
@@ -6214,6 +6292,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
     method_first_apis = {"request", "stream"}
     url_first_stream_api = "stream-url-first"
     http_namespaces = {"requests", "requests.api", "requests.sessions", "httpx", "httpx._api", "urllib", "urllib.request"}
+    http_import_namespaces = {*http_namespaces, "functools"}
     http_value_namespaces = {
         *http_namespaces, "functools.partial", "importlib.import_module",
         "urllib.request.build_opener", "requests.Session.prepare_request", "requests.sessions.Session.prepare_request",
@@ -6279,7 +6358,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 if candidate.open or candidate.open_keys:
                     alternatives.append(dynamic_params)
                     continue
-                alternatives.extend(param_pair_alternatives((key, value) for key, value, _ in candidate.ordered_entries))
+                alternatives.extend(ParamsInput("mapping", pairs) for pairs in param_pair_alternatives((key, value) for key, value, _ in candidate.ordered_entries))
             elif isinstance(candidate, SequenceValue):
                 if candidate.open or not candidate.ordered:
                     alternatives.append(dynamic_params)
@@ -6291,17 +6370,25 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                         valid = False
                         break
                     pairs.append((element.elements[0], element.elements[1]))
-                alternatives.extend(param_pair_alternatives(pairs) if valid else [dynamic_params])
+                if valid:
+                    alternatives.extend(ParamsInput("sequence", pairs) for pairs in param_pair_alternatives(pairs))
+                else:
+                    alternatives.append(dynamic_params)
             else:
                 alternatives.append(dynamic_params)
         return list({repr(value): value for value in alternatives}.values())
 
     def parameter_argument(node, constants):
-        for keyword in node.keywords:
-            if keyword.arg == "params":
-                return True, params_alternatives(http_value(keyword.value, constants))
         present = False
         alternatives = []
+        explicit = False
+        for keyword in node.keywords:
+            if keyword.arg == "params":
+                present = explicit = True
+                alternatives.extend(params_alternatives(http_value(keyword.value, constants)))
+                break
+        if explicit and not getattr(node, "partial_invocation", False):
+            return True, alternatives
         for keyword in node.keywords:
             if keyword.arg is not None:
                 continue
@@ -6333,10 +6420,11 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
     def apply_query_params(url, params, style):
         if params is None:
             return url
+        raw_pairs = params.pairs if isinstance(params, ParamsInput) else params
         if style == "httpx":
-            pairs = [(httpx_param_value(key), httpx_param_value(value)) for key, value in params]
+            pairs = [(httpx_param_value(key), httpx_param_value(value)) for key, value in raw_pairs]
         else:
-            pairs = [(key, value) for key, value in params if value is not None]
+            pairs = [(key, value) for key, value in raw_pairs if value is not None]
         query = urlencode(pairs, doseq=True)
         parts = urlsplit(url)
         if style == "httpx":
@@ -6344,16 +6432,106 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         query = parts.query + "&" + query if parts.query and query else parts.query or query
         return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
 
-    def urls_with_params(arguments, present, alternatives, styles):
-        if not present:
+    def requests_requote(value):
+        if re.search(r"%(?![0-9A-Fa-f]{2})", value):
+            return quote(value, safe="!#$&'()*+,/:;=?@[]~")
+        parts = value.split("%")
+        unreserved = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+        for index in range(1, len(parts)):
+            token = parts[index][:2]
+            character = chr(int(token, 16))
+            if character in unreserved:
+                parts[index] = character + parts[index][2:]
+            else:
+                parts[index] = "%" + parts[index]
+        return quote("".join(parts), safe="!#$%&'()*+,/:;=?@[]~")
+
+    def normalized_netloc(parts):
+        hostname = parts.hostname or ""
+        try:
+            hostname = hostname.encode("idna").decode("ascii")
+        except UnicodeError:
+            pass
+        if ":" in hostname:
+            hostname = f"[{hostname}]"
+        userinfo = parts.netloc.rsplit("@", 1)[0] + "@" if "@" in parts.netloc else ""
+        return f"{userinfo}{hostname}:{parts.port}" if parts.port is not None else f"{userinfo}{hostname}"
+
+    def requests_normalize_url(url):
+        parts = urlsplit(url)
+        return urlunsplit((
+            parts.scheme, normalized_netloc(parts), requests_requote(parts.path),
+            quote(parts.query, safe="!#$&'()*+,/:;=?@[]~"), requests_requote(parts.fragment),
+        ))
+
+    def normalize_http_url(url, style):
+        if style == "requests":
+            return requests_normalize_url(url)
+        if style == "httpx":
+            parts = urlsplit(url)
+            safe = "!#$%&'()*+,/:;=?@[]~"
+            return urlunsplit((
+                parts.scheme, normalized_netloc(parts), quote(parts.path, safe=safe),
+                quote(parts.query, safe=safe), quote(parts.fragment, safe=safe),
+            ))
+        return url
+
+    def merge_param_inputs(default, call, style):
+        if default is dynamic_params or call is dynamic_params:
+            return dynamic_params
+        if default is None:
+            return call
+        if call is None:
+            return default
+        if style == "requests" and (default.kind == "sequence" or call.kind == "sequence"):
+            return call
+        call_keys = {key for key, _ in call.pairs}
+        default_keys = {key for key, _ in default.pairs}
+        merged = []
+        inserted = set()
+        for key, value in default.pairs:
+            if key in call_keys:
+                if key not in inserted:
+                    merged.extend((call_key, call_value) for call_key, call_value in call.pairs if call_key == key)
+                    inserted.add(key)
+            else:
+                merged.append((key, value))
+        merged.extend((key, value) for key, value in call.pairs if key not in default_keys)
+        return ParamsInput(call.kind, merged)
+
+    def urls_with_params(arguments, present, alternatives, styles, defaults=None):
+        defaults = defaults or {}
+        if not styles and not present:
             return arguments
+        call_alternatives = alternatives if present else [None]
         result = []
         for value, expression in arguments:
             for style in styles:
-                for params in alternatives:
-                    resolved = apply_query_params(value, params, style) if isinstance(value, str) and params is not dynamic_params else None
-                    result.append((resolved, expression))
+                base = normalize_http_url(value, style) if isinstance(value, str) and known_http_url(value) else value
+                default_present, default_alternatives = defaults.get(style, (False, [None]))
+                for call in call_alternatives:
+                    for default in default_alternatives if default_present else [None]:
+                        if call is dynamic_params or default is dynamic_params:
+                            params = dynamic_params
+                        elif not present and not default_present:
+                            params = None
+                        elif not default_present:
+                            params = call
+                        elif not present:
+                            params = default
+                        else:
+                            params = merge_param_inputs(default, call, style)
+                        resolved = apply_query_params(base, params, style) if isinstance(base, str) and params is not dynamic_params else None
+                        result.append((resolved, expression))
         return list(dict.fromkeys(result))
+
+    def client_value(constructor, node, constants):
+        if constructor in {"httpx.Client", "httpx.AsyncClient"}:
+            present, alternatives = parameter_argument(node, constants)
+            return ClientValue(constructor, (present, tuple(alternatives)) if present else None)
+        if constructor in {"requests.Session", "requests.sessions.Session"}:
+            return ClientValue(constructor)
+        return ("http-alias", constructor, "")
 
     def request_values(constructor, node, constants):
         arguments, unknown_arguments = expanded_keyword_arguments(node, constants, {"url"})
@@ -6367,8 +6545,13 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             arguments = [(None, "")]
         present, alternatives = parameter_argument(node, constants)
         styles = {"requests"} if constructor == "requests.Request" else {"httpx"} if constructor == "httpx.Request" else set()
-        arguments = urls_with_params(arguments, present, alternatives, styles) if styles else arguments
-        return {("http-request", constructor, value) for value, _ in arguments}
+        requests = set()
+        for value, expression in arguments:
+            resolved_arguments = urls_with_params([(value, expression)], present, alternatives, list(styles)) if styles else [(value, expression)]
+            for resolved, resolved_expression in resolved_arguments:
+                request_url = RequestURL(resolved, value, (present, tuple(alternatives)) if present else None) if isinstance(resolved, str) else resolved
+                requests.add(("http-request", constructor, request_url))
+        return requests
 
     def http_constructor(node: python_ast.AST, constants: ScopeState) -> set[tuple[str, str, str]]:
         if not isinstance(node, python_ast.Call):
@@ -6382,13 +6565,13 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return set() if known_non_http_expression(receiver, constants) else {("http-alias", opener_factories[name], "")}
         if name in supported_constructors:
             receiver = node.func.value if isinstance(node.func, python_ast.Attribute) else node.func
-            return set() if known_non_http_expression(receiver, constants) else {("http-alias", name, "")}
+            return set() if known_non_http_expression(receiver, constants) else {client_value(name, node, constants)}
         if name in non_http_constructors:
             return {non_http_value}
         instances = set()
         for marker in http_constructor_references(node.func, constants):
             if marker[0] == "http-constructor":
-                instances.add(("http-alias", marker[1], ""))
+                instances.add(client_value(marker[1], node, constants))
             elif marker[0] == "http-request-constructor":
                 instances.update(request_values(marker[1], node, constants))
             elif marker[0] == "non-http-constructor":
@@ -6735,9 +6918,27 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     arguments = expression_arguments(node.args[index], constants, request_objects)
                 else:
                     arguments = unknown_arguments
-            if constructor == "httpx.Request":
+            if constructor == "requests.Request":
+                defaults = http_receiver_parameter_defaults(node, index, constants).get("requests", (False, [None]))
+                if defaults[0]:
+                    prepared_arguments = []
+                    for value, expression in arguments:
+                        if isinstance(value, RequestURL):
+                            base = value.base_url
+                            call_present, call_alternatives = value.params or (False, [None])
+                        else:
+                            base = value
+                            call_present, call_alternatives = False, [None]
+                        resolved_arguments = urls_with_params(
+                            [(base, expression)], call_present, list(call_alternatives), ["requests"], {"requests": defaults},
+                        )
+                        for resolved, resolved_expression in resolved_arguments:
+                            prepared_arguments.append((RequestURL(resolved, resolved) if isinstance(resolved, str) else resolved, resolved_expression))
+                    arguments = prepared_arguments
+            elif constructor == "httpx.Request":
                 present, alternatives = parameter_argument(node, constants)
-                arguments = urls_with_params(arguments, present, alternatives, {"httpx"})
+                defaults = http_receiver_parameter_defaults(node, index - 1, constants)
+                arguments = urls_with_params(arguments, present, alternatives, ["httpx"], defaults)
             built_requests.extend(("http-request", constructor, value) for value, _ in arguments)
         return True, reaching_values(*built_requests) if built_requests else non_http_value
 
@@ -6760,7 +6961,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         ):
             return False, None
         module, _ = _python_expression(node.args[0], constants)
-        if module not in http_namespaces:
+        if module not in http_import_namespaces:
             return False, None
         keywords = {keyword.arg: keyword.value for keyword in node.keywords if keyword.arg is not None}
         level_node = node.args[4] if len(node.args) > 4 else keywords.get("level")
@@ -6793,7 +6994,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if not any(marker[0] == "http-alias" and marker[1] == "importlib" and marker[2] == "import_module" for marker in markers):
             return False, None
         module, _ = _python_expression(node.args[0], constants)
-        if module not in http_namespaces:
+        if module not in http_import_namespaces:
             return True, None
         return True, ("http-alias", module, "")
 
@@ -7045,10 +7246,34 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             else:
                 unknown.extend(candidate_unknown)
         if explicit:
+            if getattr(node, "partial_invocation", False):
+                return list(dict.fromkeys([*explicit, *expanded, *unknown])), []
             return list(dict.fromkeys(explicit)), []
         if expanded:
             return list(dict.fromkeys(expanded)), []
         return [], list(dict.fromkeys(unknown))
+
+    def http_receiver_parameter_defaults(node, receiver_offset, constants):
+        if receiver_offset and node.args:
+            receiver = node.args[0]
+        elif isinstance(node.func, python_ast.Attribute):
+            receiver = node.func.value
+        else:
+            return {}
+        states = {}
+        for candidate in possible_expression_values(receiver, constants):
+            if not isinstance(candidate, ClientValue):
+                continue
+            style = "httpx" if candidate[1] in {"httpx.Client", "httpx.AsyncClient"} else "requests"
+            present, alternatives = candidate.params or (False, [None])
+            previous_present, previous_alternatives = states.get(style, (False, []))
+            states[style] = (previous_present or present, [*previous_alternatives, *alternatives])
+        if isinstance(receiver, python_ast.AST):
+            params_node = python_ast.Attribute(value=receiver, attr="params", ctx=python_ast.Load())
+            found, stored = read_location_values(location_for(params_node, constants), constants)
+            if found:
+                states["requests"] = (True, params_alternatives(stored))
+        return states
 
     def http_parameter_styles(node, constants):
         styles = set()
@@ -7107,15 +7332,23 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     continue
                 function = EvaluatedExpression(partial.function, partial.function_expression, partial.function_origin)
                 arguments = [EvaluatedExpression(value, expression, origin) for value, expression, origin in partial.arguments]
+                invocation_keyword_names = {keyword.arg for keyword in node.keywords if keyword.arg is not None}
+                for keyword in node.keywords:
+                    if keyword.arg is not None:
+                        continue
+                    for candidate in value_possibilities(http_value(keyword.value, constants)):
+                        if isinstance(candidate, MappingValue):
+                            invocation_keyword_names.update(key for key, _, _ in candidate.entries if isinstance(key, str))
                 keywords = [
                     python_ast.keyword(arg=name, value=EvaluatedExpression(value, expression, origin))
-                    for name, value, expression, origin in partial.keywords
+                    for name, value, expression, origin in partial.keywords if name not in invocation_keyword_names
                 ]
                 synthetic = python_ast.Call(
                     func=function,
                     args=[*arguments, *node.args],
                     keywords=[*keywords, *node.keywords],
                 )
+                synthetic.partial_invocation = True
                 emit_call(synthetic, constants, target, partial_depth + 1)
             if len(partials) == len(value_possibilities(function_value)):
                 return
@@ -7193,7 +7426,10 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 arguments = [(value, expression) for value, expression in arguments if not valid_http_method(value)]
             if not request_objects:
                 present, alternatives = parameter_argument(node, constants)
-                arguments = urls_with_params(arguments, present, alternatives, http_parameter_styles(node, constants))
+                arguments = urls_with_params(
+                    arguments, present, alternatives, list(http_parameter_styles(node, constants)),
+                    http_receiver_parameter_defaults(node, receiver_offset, constants),
+                )
             for value, expression in arguments:
                 resolution_key = f"{path}:http:{target.lineno}:{target.col_offset}:{expression}"
                 download_results[(target, "http", expression, value)] = {
@@ -7284,6 +7520,25 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                         values.append((None, expression))
             return values or [(None, "")]
 
+        def hf_data_file_identity(value, expression, resolution_key):
+            location = value.removeprefix("hf://")
+            prefix = ""
+            first, separator, remainder = location.partition("/")
+            if separator and first in {"datasets", "models", "spaces", "kernels"}:
+                location = remainder
+                prefix = {"datasets": "datasets/", "models": "", "spaces": "spaces/", "kernels": "kernels/"}[first]
+            _fail(not location.startswith("buckets/"), f"unsupported Hugging Face bucket data-file URI for {path}:{expression}")
+            parts = location.split("/", 2)
+            _fail(len(parts) == 3 and all(parts), f"invalid Hugging Face data-file URI for {path}:{expression}")
+            namespace, repository, path_in_repo = parts
+            repository, separator, revision = repository.partition("@")
+            revision = unquote(revision) if separator else None
+            resolved_revision = revision or (resolved_revisions or {}).get(resolution_key)
+            url = None
+            if resolved_revision:
+                url = f"https://huggingface.co/{prefix}{namespace}/{repository}/resolve/{quote(resolved_revision, safe='')}/{quote(path_in_repo)}"
+            return url, resolved_revision
+
         def emit_data_files():
             values = structured_argument({"data_files"}, -1)
             pending = list(values)
@@ -7291,9 +7546,19 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 value, expression = pending.pop(0)
                 for candidate in value_possibilities(value):
                     if isinstance(candidate, str):
-                        if known_http_url(candidate):
+                        if candidate.startswith("hf://"):
+                            expression = candidate
                             resolution_key = f"{path}:load_dataset-data-file:{target.lineno}:{target.col_offset}:{expression}"
-                            url = (resolved_urls or {}).get(resolution_key, candidate)
+                            url, resolved_revision = hf_data_file_identity(candidate, expression, resolution_key)
+                            download_results[(target, "huggingface-data-file", expression, url, resolved_revision)] = {
+                                "url": url, "expression": expression, "offset": (target.lineno, target.col_offset),
+                                "revision": resolved_revision, "revision_expression": "",
+                                "resolution_key": resolution_key, "kind": "file", "api": "load_dataset", "data_file": True,
+                            }
+                        elif known_http_url(candidate):
+                            expression = candidate
+                            resolution_key = f"{path}:load_dataset-data-file:{target.lineno}:{target.col_offset}:{expression}"
+                            url = candidate
                             download_results[(target, "huggingface-data-file", expression, url)] = {
                                 "url": url, "expression": expression, "offset": (target.lineno, target.col_offset),
                                 "resolution_key": resolution_key, "kind": "file", "api": "load_dataset", "data_file": True,
@@ -7316,7 +7581,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         for api in sorted(hf_apis):
             repository_names = {
                 "load_dataset": {"path", "repo_id"},
-                "create_model_from_pretrained": {"model_name"},
+                **{name: {"model_name"} for name in openclip_apis},
             }.get(api, {"repo_id", "model_id", "pretrained_model_name_or_path"})
             repositories = alternative_argument(repository_names, 0, class_attributes=True)
             if api == "load_dataset":
@@ -7333,7 +7598,16 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             endpoints = [(endpoint, expression) if expression else ("https://huggingface.co", expression) for endpoint, expression in endpoints]
             if any(endpoint is None and expression for endpoint, expression in endpoints):
                 endpoints.insert(0, ("https://huggingface.co", ""))
-            if api == "create_model_from_pretrained":
+            if api in openclip_apis:
+                load_weights = True
+                load_weights_node = explicit_argument({"load_weights"}, 2)
+                if api != "create_model_from_pretrained" and load_weights_node is not None:
+                    try:
+                        candidate = python_ast.literal_eval(load_weights_node)
+                        if isinstance(candidate, bool):
+                            load_weights = candidate
+                    except (ValueError, TypeError, SyntaxError):
+                        pass
                 pretrained_sources = alternative_argument({"pretrained"}, 1)
                 for repository, expression in repositories:
                     if repository and repository.startswith(("local-dir:", ".", "/")):
@@ -7361,8 +7635,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                             continue
                     filenames = [
                         *(("open_clip_config.json",) if include_config else ()),
-                        "open_clip_model.safetensors",
-                        "open_clip_pytorch_model.bin",
+                        *(("open_clip_model.safetensors", "open_clip_pytorch_model.bin") if load_weights else ()),
                     ]
                     resolution_key = f"{path}:{api}:{target.lineno}:{target.col_offset}:{expression}:"
                     resolved_revision = (resolved_revisions or {}).get(resolution_key)
@@ -7413,6 +7686,37 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                                 "api": api,
                             }
 
+    def update_session_params(node, constants):
+        if not (
+            isinstance(node, python_ast.Call) and isinstance(node.func, python_ast.Attribute)
+            and node.func.attr == "update" and len(node.args) == 1 and not node.keywords
+            and isinstance(node.func.value, python_ast.Attribute) and node.func.value.attr == "params"
+        ):
+            return
+        receiver = node.func.value.value
+        if not any(isinstance(candidate, ClientValue) and candidate[1] in {"requests.Session", "requests.sessions.Session"} for candidate in possible_expression_values(receiver, constants)):
+            return
+        update = http_value(node.args[0], constants)
+        for location in location_for(node.func.value, constants):
+            found, current = read_location_values({location}, constants)
+            if not found:
+                current = MappingValue([])
+            merged = []
+            for existing in value_possibilities(current):
+                for update_candidate in value_possibilities(update):
+                    if not isinstance(existing, MappingValue) or not isinstance(update_candidate, MappingValue) or existing.open or update_candidate.open:
+                        merged.append(None)
+                        continue
+                    entries = list(existing.ordered_entries)
+                    for key, value, expression in update_candidate.ordered_entries:
+                        index = next((index for index, (existing_key, _, _) in enumerate(entries) if existing_key == key), None)
+                        if index is None:
+                            entries.append((key, value, expression))
+                        else:
+                            entries[index] = (key, value, expression)
+                    merged.append(MappingValue(entries, existing.open, existing.open_keys))
+            store_location(location, reaching_values(*merged), constants)
+
     def visit_expression(node: python_ast.AST, constants: ScopeState) -> None:
         if isinstance(node, python_ast.Call):
             visit_expression(node.func, constants)
@@ -7420,6 +7724,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 visit_expression(argument, constants)
             for keyword in node.keywords:
                 visit_expression(keyword.value, constants)
+            update_session_params(node, constants)
             local_call_value(node, constants)
             emit_call(node, constants)
             return
@@ -7750,7 +8055,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 else:
                     value = non_http_value if non_http_annotation else None
                 visit_target(node.target, constants)
-                if node.value is not None or non_http_annotation:
+                if node.value is not None:
                     assign(node.target, value, constants, source=node.value)
                 if not postponed_annotations and constants.scope.kind in {"module", "class"}:
                     visit_expression(node.annotation, constants)
@@ -7923,7 +8228,8 @@ def _release_inventory(url: str, asset: dict[str, Any]) -> list[dict[str, Any]]:
                 elf = inspect_elf_bytes(content, f"{url}:{member_path}")
                 exports, needed = elf["exported_symbols"], elf["needed"]
             _fail(declaration["exports"] == exports and declaration["dynamic"] == needed, f"release ELF metadata mismatch for {url}:{member_path}")
-            record_id = f"{id_prefix}/{member_path}"
+            query_identity = urlsplit(url).query
+            record_id = f"{id_prefix}/{member_path}{'?' + query_identity if query_identity else ''}"
             origin = f"{origin_prefix}:{url}:{member_path}"
             records.append({"id": record_id, "category": "release", "origin": origin, "digest": digest})
             if posixpath.basename(member_path).startswith("source4_") and member_path.endswith(".txt"):
@@ -8514,26 +8820,36 @@ def _source_inventory(
                         emit_release(url, asset)
                         emitted_release_urls.add(url)
             legacy_http_callsites = {}
+            legacy_huggingface_callsites = {}
             for download in python_downloads:
-                if "revision" not in download and not download["url"]:
+                if not download["url"]:
                     legacy_key = f"{path}:{download['expression']}"
-                    legacy_http_callsites.setdefault(legacy_key, set()).add(download["resolution_key"])
+                    callsites = legacy_huggingface_callsites if "revision" in download else legacy_http_callsites
+                    callsites.setdefault(legacy_key, set()).add(download["resolution_key"])
+            dynamic_http_resolution_keys = {
+                download["resolution_key"] for download in python_downloads
+                if "revision" not in download and not download["url"]
+            }
             for download in python_downloads:
                 expression = download["expression"]
                 legacy_key = f"{path}:{expression}"
-                if "revision" in download:
+                huggingface = "revision" in download
+                if huggingface:
                     _fail(re.fullmatch(r"[0-9a-f]{40}", download.get("revision") or "") is not None, f"mutable or unresolved Hugging Face revision for {path}:{expression}")
-                    url = download["url"] or (resolved_urls or {}).get(legacy_key)
-                else:
-                    resolved_url = (resolved_urls or {}).get(download["resolution_key"])
-                    _fail(
-                        not download["url"] or resolved_url is None or resolved_url == download["url"],
-                        f"contradictory Python download URL resolver for {download['resolution_key']}: static={download['url']} resolved={resolved_url}",
-                    )
-                    url = download["url"] or resolved_url
-                    if not url and legacy_key in (resolved_urls or {}):
+                resolved_url = (resolved_urls or {}).get(download["resolution_key"])
+                _fail(
+                    not download["url"] or download["resolution_key"] in dynamic_http_resolution_keys or resolved_url is None or resolved_url == download["url"],
+                    f"contradictory Python download URL resolver for {download['resolution_key']}: static={download['url']} resolved={resolved_url}",
+                )
+                if (huggingface or download.get("data_file")) and download["url"] and legacy_key in (resolved_urls or {}):
+                    _fail((resolved_urls or {})[legacy_key] == download["url"], f"contradictory legacy Python download URL resolver for {legacy_key}")
+                url = download["url"] or resolved_url
+                if not url and legacy_key in (resolved_urls or {}):
+                    if huggingface:
+                        _fail(len(legacy_huggingface_callsites[legacy_key]) == 1, f"legacy Hugging Face download URL resolver is ambiguous for {legacy_key}; use callsite-specific resolution keys")
+                    else:
                         _fail(len(legacy_http_callsites[legacy_key]) == 1, f"legacy Python download URL resolver is ambiguous for {legacy_key}; use callsite-specific resolution keys")
-                        url = (resolved_urls or {})[legacy_key]
+                    url = (resolved_urls or {})[legacy_key]
                 _fail(bool(url), f"unresolved Python download URL for {path}:{expression}")
                 _fail(urlsplit(url).scheme in {"http", "https"}, f"unsupported Python download URL for {path}:{url}")
                 download_identity = hashlib.sha256(f"{download['offset']}:{expression}:{url}".encode()).hexdigest()
@@ -9040,6 +9356,17 @@ def _production_activity_inputs(trace_path: Path, cwd: Path, argv: list[str], pr
     return closure, inputs, metadata_inputs
 
 
+def _uses_chmod_reference(argv: list[str]) -> bool:
+    if len(argv) != 3 or argv[:2] != ["/bin/sh", "-c"]:
+        return False
+    commands = auxiliary_shell_commands(argv[2])
+    return any(
+        command and command[0] == "/bin/chmod"
+        and any(argument == "--reference" or argument.startswith("--reference=") for argument in command[1:])
+        for command in commands
+    )
+
+
 def _check_production_source_closure(record: dict[str, Any], method: dict[str, Any], data: dict[str, Any], evidence: dict[str, Any], prior_outputs: dict[str, str]) -> None:
     method_id = record["id"]
     _fail(record.get("method_type") == method.get("method_type"), f"acceptance method type mismatch for {method_id}")
@@ -9088,7 +9415,9 @@ def _check_production_source_closure(record: dict[str, Any], method: dict[str, A
     _fail(record.get("root_metadata_before") == record.get("root_metadata_after") == current_metadata, f"production root-directory metadata changed for {method_id}")
     declared = set(record["source_inputs"])
     if record["method_type"] != "compilation":
-        actual_inputs = activity_inputs | activity_metadata_inputs if method.get("operation") in {"metadata", "link-assets"} else activity_inputs
+        operation = method.get("operation")
+        metadata_required = operation in {"metadata", "link-assets"} or operation in {"install-assets", "native-finalize"} and _uses_chmod_reference(invocation["argv"])
+        actual_inputs = activity_inputs | activity_metadata_inputs if metadata_required else activity_inputs
         _fail(actual_inputs == declared, f"auxiliary actual/declared input closure mismatch for {method_id}")
         return
     _fail(record.get("dependency_file") == method.get("dependency_file") and record.get("link_inputs", []) == method.get("link_inputs", []), f"acceptance compiler evidence identity mismatch for {method_id}")
@@ -9153,6 +9482,7 @@ def _check_container_base_inputs(build: dict[str, Any], build_execution: dict[st
         _fail(entry.get("build_reference") == expected_build_reference, f"local base build reference mismatch for {entry['reference']}")
         if entry.get("frontend"):
             _fail(entry.get("build_context") is None, f"frontend must use its execution-scoped alias rather than a local rootfs context for {entry['reference']}")
+            _fail(all(entry.get(key) is None for key in ("build_rootfs_path", "build_rootfs_digest", "build_rootfs_entries")), f"frontend unexpectedly records an unused materialized rootfs for {entry['reference']}")
             frontend_pin = entry.get("frontend_pin_execution")
             _fail(isinstance(frontend_pin, dict) and build["runtime_executions"].get(f"base_frontend_pin_{index}") == frontend_pin, f"frontend pin census mismatch for {entry['reference']}")
             frontend_pin_evidence = _check_execution(
@@ -9209,8 +9539,20 @@ def _check_container_base_inputs(build: dict[str, Any], build_execution: dict[st
             _fail(matching_events == frontend_events["events"] and len(matching_events) == 1 and matching_events[0].get("Action") == "tag" and (matching_events[0].get("Actor") or {}).get("ID") == entry["image_config_digest"], f"generated frontend alias was retagged during the build: {expected_build_reference}")
         else:
             build_rootfs = Path(entry["build_rootfs_path"])
-            build_rootfs_identity, build_rootfs_entries = _tree_identity(build_rootfs)
+            build_rootfs_identity, build_rootfs_entries = _tree_identity(build_rootfs, image_root=True)
             _fail(build_rootfs_identity == entry["build_rootfs_digest"] and build_rootfs_entries == entry["build_rootfs_entries"], f"local base sealed rootfs identity mismatch for {entry['reference']}")
+            try:
+                with tempfile.TemporaryDirectory(prefix="rocm-base-materialization-") as temporary:
+                    recomputed_rootfs = Path(temporary) / "rootfs"
+                    _materialize_oci_rootfs(layout, inspection, recomputed_rootfs)
+                    _, recomputed_entries = _tree_identity(recomputed_rootfs, image_root=True)
+            except (OSError, ValueError) as error:
+                raise ParityError(f"cannot independently materialize local base {entry['reference']}: {error}") from error
+
+            def stable_identity(entries):
+                return [{key: value for key, value in item.items() if key != "mtime_ns"} for item in entries]
+
+            _fail(stable_identity(build_rootfs_entries) == stable_identity(entry["build_rootfs_entries"]) == stable_identity(recomputed_entries), f"local base materialized rootfs identity mismatch for {entry['reference']}")
             _fail(entry.get("build_context") == f"{expected_build_reference}={build_rootfs}", f"local base build context mismatch for {entry['reference']}")
             absence_record = entry.get("context_absence_execution")
             _fail(isinstance(absence_record, dict) and build["runtime_executions"].get(f"base_context_absence_{index}") == absence_record, f"local base context-absence census mismatch for {entry['reference']}")

@@ -656,12 +656,38 @@ def read_activity_trace(
     ordinal = 0
     pending_inheritance = {}
     proc_exec_inheritance = {}
+    exited_pids = set()
     exec_unshared = set()
     cwd_unshared = set()
     unshared_tables = {}
     unshared_previous = {}
 
+    def reset_reused_pid(pid: str) -> None:
+        exited_pids.discard(pid)
+        working_directories.pop(pid, None)
+        descriptor_tables.pop(pid, None)
+        proc_exec_state.pop(pid, None)
+        cwd_unshared.discard(pid)
+        exec_unshared.discard(pid)
+        unshared_tables.pop(pid, None)
+        unshared_previous.pop(pid, None)
+        pending_inheritance.pop(pid, None)
+        for key in list(pending):
+            if key[0] == pid:
+                pending.pop(key)
+        for key in list(pending_close_generations):
+            if key[0] == pid:
+                pending_close_generations.pop(key)
+        for key in list(satisfied_closes):
+            if key[0] == pid:
+                satisfied_closes.discard(key)
+        closed_pending_opens.pop(pid, None)
+
     def note_pid(pid: str) -> None:
+        if pid in exited_pids:
+            if not pending_inheritance:
+                raise ValueError(f"PID {pid} was reused without process creation evidence")
+            reset_reused_pid(pid)
         if not working_directories:
             working_directories[pid] = {"cwd": initial_cwd}
             descriptor_tables[pid] = {fd: dict(entry) for fd, entry in inherited_descriptors.items()}
@@ -757,6 +783,17 @@ def read_activity_trace(
             finally:
                 active.remove(str(path))
         return confined(str(current))
+
+    def traced_descriptor_path(pid: str, dirfd: str) -> str:
+        descriptor_match = re.fullmatch(r"(\d+)(?:<([^>]+)>)?", dirfd)
+        if descriptor_match is None:
+            raise ValueError(f"unresolved empty-path descriptor for PID {pid}: {dirfd}")
+        entry = descriptor_tables[pid].get(int(descriptor_match.group(1)))
+        if entry is not None and entry["path"] is not None:
+            return entry["path"]
+        if descriptor_match.group(2):
+            return descriptor_match.group(2)
+        raise ValueError(f"unresolved empty-path descriptor for PID {pid}: {dirfd}")
 
     def resolve(pid: str, value: str, dirfd: str = "AT_FDCWD", preserve_final: bool = False, in_root: bool = False, beneath: bool = False, no_symlinks: bool = False, no_magiclinks: bool = False, no_xdev: bool = False) -> str:
         if in_root and beneath:
@@ -1069,6 +1106,9 @@ def read_activity_trace(
                 continue
             pid, syscall, arguments, result = complete.groups()
             note_pid(pid)
+        if syscall in {"exit", "exit_group"}:
+            exited_pids.add(pid)
+            continue
         closed_during_open = closed_pending_opens.pop((pid, syscall), set()) if syscall in descriptor_opens else set()
         close_generation = pending_close_generations.pop((pid, syscall), None) if syscall == "close" else None
         if result.startswith("-") or not result[:1].isdigit():
@@ -1095,6 +1135,8 @@ def read_activity_trace(
             child = result.split()[0]
             if not child.isdigit() or int(child) <= 0:
                 raise ValueError(f"invalid child PID in activity trace: {line}")
+            if child in exited_pids:
+                reset_reused_pid(child)
             inherited_target = proc_exec_inheritance.pop(pid, proc_exec_state.get(pid))
             if inherited_target is not None and child not in proc_exec_state:
                 proc_exec_state[child] = inherited_target
@@ -1113,7 +1155,20 @@ def read_activity_trace(
             continue
         if syscall in {"execve", "execveat"} and strings:
             dirfd = _trace_arguments(arguments)[0].strip() if syscall == "execveat" else "AT_FDCWD"
-            executable = resolve(pid, _trace_string(strings[0]), dirfd)
+            if syscall == "execveat" and not _trace_string(strings[0]):
+                if "AT_EMPTY_PATH" not in arguments:
+                    raise ValueError("empty execveat path without AT_EMPTY_PATH")
+                descriptor_path = traced_descriptor_path(pid, dirfd)
+                if not Path(descriptor_path).is_absolute():
+                    raise ValueError(f"noncanonical execveat descriptor path for PID {pid}: {descriptor_path}")
+                entry = descriptor_tables[pid].get(int(dirfd.split("<", 1)[0]))
+                if (entry is not None and entry.get("directory", False)) or descriptor_path in directories or Path(descriptor_path).is_dir():
+                    raise ValueError(f"cannot execute a directory or unresolved execveat descriptor for PID {pid}: {dirfd}")
+                executable = resolve(pid, descriptor_path)
+            else:
+                executable = resolve(pid, _trace_string(strings[0]), dirfd)
+            if executable in directories or Path(executable).is_dir():
+                raise ValueError(f"cannot execute a directory for PID {pid}: {executable}")
             proc_exec_state[pid] = executable
             exec_unshared.add(pid)
             unshared_previous.pop(pid, None)
@@ -1205,7 +1260,11 @@ def read_activity_trace(
         if syscall == "readlinkat" and strings and not strings[0]:
             if len(strings) < 2 or not strings[1]:
                 raise ValueError("unresolved empty-path readlinkat target in activity trace")
-            filename = resolve(pid, _trace_string(strings[1]), _trace_arguments(arguments)[0].strip())
+            link_path = traced_descriptor_path(pid, _trace_arguments(arguments)[0].strip())
+            returned_target = _trace_string(strings[1])
+            if not Path(link_path).is_absolute():
+                raise ValueError(f"noncanonical readlinkat descriptor path for PID {pid}: {link_path}")
+            filename = resolve(pid, returned_target if Path(returned_target).is_absolute() else str(Path(link_path).parent / returned_target))
             if filename not in reads and filename not in directories and not Path(filename).is_dir():
                 metadata_inputs[filename] = ordinal
                 ordinal += 1
