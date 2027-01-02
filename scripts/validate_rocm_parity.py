@@ -5803,6 +5803,64 @@ def _shell_logical_text(text: str) -> str:
     return re.sub(r"\\\r?\n", " ", text)
 
 
+_OPENCLIP_3_2_0_MODEL_CONFIGS = {
+    "ViT-B-16-SigLIP": {
+        "embed_dim": 768,
+        "init_logit_bias": -10,
+        "custom_text": True,
+        "vision_cfg": {
+            "image_size": 224,
+            "timm_model_name": "vit_base_patch16_siglip_224",
+            "timm_model_pretrained": False,
+            "timm_pool": "map",
+            "timm_proj": "none",
+        },
+        "text_cfg": {
+            "context_length": 64,
+            "vocab_size": 32000,
+            "hf_tokenizer_name": "timm/ViT-B-16-SigLIP",
+            "tokenizer_kwargs": {"clean": "canonicalize"},
+            "width": 768,
+            "heads": 12,
+            "layers": 12,
+            "no_causal_mask": True,
+            "proj_bias": True,
+            "pool_type": "last",
+            "norm_kwargs": {"eps": 1e-6},
+        },
+    },
+    "ViT-B-32": {
+        "embed_dim": 512,
+        "vision_cfg": {"image_size": 224, "layers": 12, "width": 768, "patch_size": 32},
+        "text_cfg": {"context_length": 77, "vocab_size": 49408, "width": 512, "heads": 8, "layers": 12},
+    },
+    "ViT-H-14": {
+        "embed_dim": 1024,
+        "vision_cfg": {"image_size": 224, "layers": 32, "width": 1280, "head_width": 80, "patch_size": 14},
+        "text_cfg": {"context_length": 77, "vocab_size": 49408, "width": 1024, "heads": 16, "layers": 24},
+    },
+    "roberta-ViT-B-32": {
+        "embed_dim": 512,
+        "quick_gelu": True,
+        "vision_cfg": {"image_size": 224, "layers": 12, "width": 768, "patch_size": 32},
+        "text_cfg": {
+            "hf_model_name": "roberta-base",
+            "hf_tokenizer_name": "roberta-base",
+            "hf_pooler_type": "mean_pooler",
+        },
+    },
+    "xlm-roberta-base-ViT-B-32": {
+        "embed_dim": 512,
+        "vision_cfg": {"image_size": 224, "layers": 12, "width": 768, "patch_size": 32},
+        "text_cfg": {
+            "hf_model_name": "xlm-roberta-base",
+            "hf_tokenizer_name": "xlm-roberta-base",
+            "hf_pooler_type": "mean_pooler",
+        },
+    },
+}
+
+
 def _valid_openclip_model_config(document):
     return (
         isinstance(document, dict)
@@ -5851,6 +5909,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             openclip_registration_paths.append(registration)
 
     openclip_model_configs = {}
+    openclip_model_config_locations = {}
 
     def read_openclip_model_config(location, require_wrapper=False):
         try:
@@ -5888,7 +5947,11 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             for location in dict.fromkeys(locations):
                 config = read_openclip_model_config(location)
                 if config is not None:
+                    openclip_model_config_locations[model_name] = location
                     break
+        if config is None and model_name in _OPENCLIP_3_2_0_MODEL_CONFIGS:
+            config = _OPENCLIP_3_2_0_MODEL_CONFIGS[model_name]
+            openclip_model_config_locations[model_name] = f"open_clip@3.2.0/src/open_clip/model_configs/{model_name}.json"
         openclip_model_configs[model_name] = config
         return config
 
@@ -5899,7 +5962,10 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return openclip_model_configs[repository]
         directory = repository.removeprefix("local-dir:")
         location = directory if posixpath.isabs(directory) else posixpath.join(posixpath.dirname(path), directory)
-        config = read_openclip_model_config(posixpath.join(posixpath.normpath(location), "open_clip_config.json"), require_wrapper=True)
+        config_location = posixpath.join(posixpath.normpath(location), "open_clip_config.json")
+        config = read_openclip_model_config(config_location, require_wrapper=True)
+        if config is not None:
+            openclip_model_config_locations[repository] = config_location
         openclip_model_configs[repository] = config
         return config
 
@@ -8747,9 +8813,38 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 }
 
             if api == "get_tokenizer":
+                def openclip_non_string_revision_constructor(expression):
+                    if isinstance(expression, EvaluatedExpression):
+                        expression = expression.origin if isinstance(expression.origin, python_ast.AST) else expression.expression
+                    if isinstance(expression, str):
+                        if not expression:
+                            return False
+                        try:
+                            expression = python_ast.parse(expression, mode="eval").body
+                        except SyntaxError:
+                            return False
+                    if isinstance(expression, python_ast.NamedExpr):
+                        return openclip_non_string_revision_constructor(expression.value)
+                    if isinstance(expression, python_ast.IfExp):
+                        return any(openclip_non_string_revision_constructor(item) for item in (expression.body, expression.orelse))
+                    if isinstance(expression, python_ast.BoolOp):
+                        return any(openclip_non_string_revision_constructor(item) for item in expression.values)
+                    if not (
+                        isinstance(expression, python_ast.Call) and isinstance(expression.func, python_ast.Name)
+                        and expression.func.id in {"object", "type"}
+                        and not potentially_shadowed_builtin(expression.func.id, constants)
+                        and not expression.keywords
+                    ):
+                        return False
+                    if expression.func.id == "object":
+                        return not expression.args
+                    return len(expression.args) == 1 and isinstance(expression.args[0], python_ast.Constant) and expression.args[0].value is None
+
                 def openclip_caller_revision():
                     explicit = explicit_argument({"revision", "commit_hash", "commit"}, -1)
                     if explicit is not None:
+                        if openclip_non_string_revision_constructor(explicit):
+                            return None, expression_text(explicit), False
                         for candidate in possible_expression_values(explicit, constants):
                             if candidate == non_http_value or isinstance(candidate, (MappingValue, SequenceValue)) or isinstance(candidate, LiteralValue) and (not isinstance(candidate.value, str) or not candidate.value):
                                 return None, expression_text(explicit), False
@@ -8760,12 +8855,66 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                         for mapping in value_possibilities(expanded):
                             if not isinstance(mapping, MappingValue):
                                 continue
-                            matches = [value for key, value, _ in mapping.entries if key in {"revision", "commit_hash", "commit"}]
-                            for candidate in value_possibilities(live_value(reaching_values(*matches), constants)):
+                            matches = [(value, value_expression) for key, value, value_expression in mapping.entries if key in {"revision", "commit_hash", "commit"}]
+                            if any(openclip_non_string_revision_constructor(value_expression) for _, value_expression in matches):
+                                return None, "**" + expression_text(keyword.value), False
+                            for candidate in value_possibilities(live_value(reaching_values(*(value for value, _ in matches)), constants)):
                                 if candidate == non_http_value or isinstance(candidate, (MappingValue, SequenceValue)) or isinstance(candidate, LiteralValue) and (not isinstance(candidate.value, str) or not candidate.value):
                                     return None, "**" + expression_text(keyword.value), False
                     revision, expression = scalar_argument({"revision", "commit_hash", "commit"}, -1, "revision")
                     return revision, expression, revision is None or bool(revision)
+
+                def openclip_tokenizer_settings(config, repository, expression):
+                    text_config = config.get("text_cfg", {})
+                    tokenizer_source = text_config.get("hf_tokenizer_name")
+                    if tokenizer_source is not None and not isinstance(tokenizer_source, str):
+                        location = openclip_model_config_locations.get(repository, repository)
+                        raise ParityError(f"invalid OpenCLIP tokenizer source for {path}:{expression} in {location}")
+                    tokenizer_kwargs = text_config.get("tokenizer_kwargs", {})
+                    config_revision_present = isinstance(tokenizer_kwargs, dict) and "revision" in tokenizer_kwargs
+                    config_revision = tokenizer_kwargs.get("revision") if config_revision_present else None
+                    return tokenizer_source, tokenizer_kwargs, config_revision_present, config_revision
+
+                def emit_openclip_revision_validation(
+                    expression, resolution_key, tokenizer_key, caller_revision, caller_revision_expression,
+                    caller_revision_valid, config_revision_present, config_revision, tokenizer_kwargs,
+                ):
+                    if not caller_revision_valid:
+                        tokenizer_revision = None
+                    elif caller_revision:
+                        tokenizer_revision = caller_revision
+                    elif caller_revision_expression:
+                        tokenizer_revision = (resolved_revisions or {}).get(tokenizer_key)
+                    elif config_revision_present:
+                        tokenizer_revision = config_revision
+                    else:
+                        tokenizer_revision = (resolved_revisions or {}).get(tokenizer_key)
+                    download_results[(target, "huggingface", api, expression, "tokenizer", resolution_key, tokenizer_revision, None)] = {
+                        "url": None, "expression": expression, "offset": (target.lineno, target.col_offset),
+                        "revision": tokenizer_revision, "revision_expression": caller_revision_expression,
+                        "resolution_key": tokenizer_key, "kind": "local-tokenizer-revision", "api": "AutoTokenizer.from_pretrained",
+                        "repo_type": "model", "filename": None, "endpoint": None,
+                        "repository_identity": None, "tokenizer": True, "local_tokenizer": True,
+                        "config_resolution_key": resolution_key,
+                        "openclip_local_config": True, "openclip_caller_revision_valid": caller_revision_valid,
+                        "openclip_tokenizer_revision": config_revision,
+                        "openclip_tokenizer_revision_present": config_revision_present,
+                        "openclip_tokenizer_kwargs_valid": isinstance(tokenizer_kwargs, dict),
+                    }
+
+                def emit_openclip_siglip_vocab(expression, resolution_key, tokenizer_key, repository):
+                    variant = "gemma" if "siglip2" in repository.lower() else "mc4" if "i18n" in repository.lower() else "c4-en"
+                    vocab_url = {
+                        "c4-en": "http://storage.googleapis.com/t5-data/vocabs/cc_en.32000/sentencepiece.model",
+                        "mc4": "http://storage.googleapis.com/t5-data/vocabs/mc4.250000.100extra/sentencepiece.model",
+                        "gemma": "https://storage.googleapis.com/big_vision/gemma_tokenizer.model",
+                    }[variant]
+                    download_results[(target, "siglip-tokenizer", api, expression, resolution_key, vocab_url)] = {
+                        "url": vocab_url, "expression": expression, "offset": (target.lineno, target.col_offset),
+                        "resolution_key": tokenizer_key + ":siglip-vocab", "kind": "file", "api": "SigLipTokenizer",
+                        "filename": posixpath.basename(vocab_url), "openclip_local_config": True,
+                        "config_resolution_key": resolution_key,
+                    }
 
                 for repository, expression in repositories:
                     resolution_key = f"{path}:{api}:{target.lineno}:{target.col_offset}:{expression}:"
@@ -8776,17 +8925,14 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                         if local_config is None:
                             emit_unresolved_openclip_model(expression, resolution_key)
                         else:
-                            tokenizer_revision = caller_revision if caller_revision_valid and caller_revision else None if not caller_revision_valid else (resolved_revisions or {}).get(tokenizer_key)
-                            if caller_revision_expression or not caller_revision_valid:
-                                download_results[(target, "huggingface", api, expression, "tokenizer", resolution_key, tokenizer_revision, None)] = {
-                                    "url": None, "expression": expression, "offset": (target.lineno, target.col_offset),
-                                    "revision": tokenizer_revision, "revision_expression": caller_revision_expression,
-                                    "resolution_key": tokenizer_key, "kind": "local-tokenizer-revision", "api": "AutoTokenizer.from_pretrained",
-                                    "repo_type": "model", "filename": None, "endpoint": None,
-                                    "repository_identity": None, "tokenizer": True, "local_tokenizer": True,
-                                    "config_resolution_key": resolution_key,
-                                    "openclip_local_config": True, "openclip_caller_revision_valid": caller_revision_valid,
-                                }
+                            _, tokenizer_kwargs, config_revision_present, config_revision = openclip_tokenizer_settings(
+                                local_config, repository, expression,
+                            )
+                            if caller_revision_expression or config_revision_present or not caller_revision_valid:
+                                emit_openclip_revision_validation(
+                                    expression, resolution_key, tokenizer_key, caller_revision, caller_revision_expression,
+                                    caller_revision_valid, config_revision_present, config_revision, tokenizer_kwargs,
+                                )
                         continue
                     if repository and repository.startswith((".", "/")):
                         continue
@@ -8795,10 +8941,9 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                         if local_config is not None:
                             resolution_key = resolution_key + "local:" + quote(repository, safe="") + ":"
                             tokenizer_key = resolution_key + ":tokenizer"
-                            tokenizer_source = local_config.get("text_cfg", {}).get("hf_tokenizer_name")
-                            tokenizer_kwargs = local_config.get("text_cfg", {}).get("tokenizer_kwargs", {})
-                            config_revision_present = isinstance(tokenizer_kwargs, dict) and "revision" in tokenizer_kwargs
-                            config_revision = tokenizer_kwargs.get("revision") if config_revision_present else None
+                            tokenizer_source, tokenizer_kwargs, config_revision_present, config_revision = openclip_tokenizer_settings(
+                                local_config, repository, expression,
+                            )
                             if tokenizer_source and not tokenizer_source.startswith((".", "/")):
                                 if not caller_revision_valid:
                                     tokenizer_revision = None
@@ -8826,10 +8971,14 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                                     "openclip_tokenizer_kwargs_valid": isinstance(tokenizer_kwargs, dict),
                                     "openclip_caller_revision_valid": caller_revision_valid,
                                 }
-                            continue
-                        if repository in {"ViT-B-32", "ViT-H-14"}:
-                            continue
-                        if not has_openclip_registration:
+                            else:
+                                if caller_revision_expression or config_revision_present or not caller_revision_valid:
+                                    emit_openclip_revision_validation(
+                                        expression, resolution_key, tokenizer_key, caller_revision, caller_revision_expression,
+                                        caller_revision_valid, config_revision_present, config_revision, tokenizer_kwargs,
+                                    )
+                                if not tokenizer_source and "siglip" in repository.lower():
+                                    emit_openclip_siglip_vocab(expression, resolution_key, tokenizer_key, repository)
                             continue
                         emit_unresolved_openclip_model(expression, resolution_key)
                         continue
@@ -8859,7 +9008,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                         "tokenizer": True, "config_resolution_key": resolution_key,
                         "openclip_caller_revision_valid": caller_revision_valid,
                     }
-                    if repository is None and not (config_url and tokenizer_url):
+                    if repository is None and not config_url:
                         emit_unresolved_openclip_model(expression, resolution_key)
                 continue
             if api in openclip_apis:
@@ -10466,7 +10615,8 @@ def _source_inventory(
                         download = {**download, "simple_tokenizer": True}
                 _fail(not download.get("collection_open"), f"dynamic data_files collection requires per-element evidence for {path}:{expression}")
                 _fail(not download.get("openclip_unresolved"), f"unresolved OpenCLIP local model for {path}:{expression}")
-                if huggingface and not download.get("simple_tokenizer") and (not download.get("local_tokenizer") or download.get("revision_expression")):
+                revision_validation_only = download.get("kind") == "local-tokenizer-revision"
+                if huggingface and not download.get("simple_tokenizer") and (revision_validation_only or not download.get("local_tokenizer") or download.get("revision_expression")):
                     _fail(re.fullmatch(r"[0-9a-f]{40}", download.get("revision") or "") is not None, f"mutable or unresolved Hugging Face revision for {path}:{expression}")
                 if download.get("simple_tokenizer"):
                     continue

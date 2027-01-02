@@ -3199,11 +3199,12 @@ local JSON from the pinned source tree; `local-dir:` and HF create-model configs
 require an outer `model_cfg` containing positive-integer `embed_dim` and mapping
 `text_cfg`/`vision_cfg` values. Registered model files require those same fields
 at the top level; a `model_cfg` wrapper is not a registration and fails closed.
-Local-dir tokenizers validate that wrapper and every supplied caller revision:
-static revisions must be immutable, dynamic expressions require the callsite
-resolver, and successful validation adds no Hub downloads. Local checkpoints and
-directories do not invent Hub config or
-weight assets.
+Local-dir tokenizers validate that wrapper and every supplied caller or config
+revision: static revisions must be immutable, dynamic expressions require the
+callsite resolver, and successful validation adds no Hub downloads. Registered
+and built-in non-Hub tokenizers receive the same revision-only validation when
+caller or config revision input is present. Local checkpoints and directories do
+not invent Hub config or weight assets.
 `local-dir:` checkpoint discovery follows
 OpenCLIP's preferred filenames and suffix/lexical fallback while requiring sealed
 regular-file content digests. A discovered checkpoint suppresses default HF text
@@ -3229,7 +3230,18 @@ the CLIP config revision. OpenCLIP's
 an independently resolved immutable commit can seal those file URLs and their
 fallbacks. The `endpoint`
 argument likewise belongs to model kwargs and cannot invent mirror provenance;
-OpenCLIP evidence uses the official default Hub endpoint. `get_tokenizer` on an
+OpenCLIP evidence uses the official default Hub endpoint. Unscoped built-ins
+resolve through sealed OpenCLIP 3.2.0 model configs, with registered configs
+taking precedence. `ViT-B-16-SigLIP`, `xlm-roberta-base-ViT-B-32`, and
+`roberta-ViT-B-32` select `timm/ViT-B-16-SigLIP`, `xlm-roberta-base`, and
+`roberta-base` respectively and require immutable `AutoTokenizer` snapshots
+without inventing Hub `open_clip_config.json` downloads. `ViT-B-32` and
+`ViT-H-14` select `SimpleTokenizer`; an unscoped name whose config is unavailable
+retains a typed unresolved disposition. A dynamic `get_tokenizer` name needs only
+its resolved sealed config to clear the provisional unresolved-local marker:
+the config then determines whether no tokenizer URL is needed for
+`SimpleTokenizer` or an independent immutable revision and snapshot are needed
+for a Hub tokenizer. Missing config evidence still fails. `get_tokenizer` on an
 `hf-hub:` model additionally requires the Hub config and, when a Hub tokenizer is
 selected, `AutoTokenizer.from_pretrained` snapshot evidence; a locally registered
 model uses its pinned JSON config without a Hub config download. Sealed
@@ -3237,20 +3249,30 @@ model uses its pinned JSON config without a Hub config download. Sealed
 a truthy outer `model_cfg`. A truthy outer config with a missing, empty, or null
 tokenizer name selects `SimpleTokenizer`: sealed config evidence remains
 mandatory, while tokenizer snapshot and tokenizer revision evidence are not
-required. Only an absent or false outer `model_cfg` falls back to the model
-repository. Config-selected relative or absolute tokenizer paths stay local and
-never create Hub snapshots. A truthy non-mapping outer `model_cfg`, a non-mapping
-selected `text_cfg`, or a present non-string tokenizer source fails with a
-contextual `ParityError` naming the config URL or tokenizer callsite. Sealed
-`tokenizer_kwargs` merge with caller kwargs using caller precedence. A
+required when no caller or config revision input is present. Only an absent or
+false outer `model_cfg` falls back to the model repository. Config-selected
+relative or absolute tokenizer paths stay local and never create Hub snapshots.
+Unscoped registered SigLIP names without an HF source instead require the exact
+file selected by OpenCLIP's naming rule: `custom-siglip` uses
+`http://storage.googleapis.com/t5-data/vocabs/cc_en.32000/sentencepiece.model`,
+`custom-siglip2` uses
+`https://storage.googleapis.com/big_vision/gemma_tokenizer.model`, and
+`custom-siglip-i18n` uses
+`http://storage.googleapis.com/t5-data/vocabs/mc4.250000.100extra/sentencepiece.model`.
+A non-SigLIP empty config remains `SimpleTokenizer` with no download. A truthy
+non-mapping outer `model_cfg`, a non-mapping selected `text_cfg`, or a present
+non-string tokenizer source fails with a contextual `ParityError`; registered
+and local-dir source errors name both the tokenizer callsite and config location.
+Sealed `tokenizer_kwargs` merge with caller kwargs using caller precedence. A
 static config `tokenizer_kwargs.revision` is used only when the caller omits a
 revision and takes precedence over resolver entries; a dynamic caller requires
 its own resolution. Explicit `None`, empty strings, and non-string or container
 literal revisions fail before resolver lookup, while genuine unresolved
 expressions keep typed resolution. Constructor-valued `set()`, `frozenset()`,
-and `dict()` revisions fail in direct and closed-`**` forms even when valid
-resolver evidence is available. Closed `**` mappings receive the same
-presence/type checks; genuinely dynamic mappings retain resolver behavior.
+`dict()`, `object()`, and `type(None)` revisions fail in direct and closed-`**`
+forms even when valid resolver evidence is available. Closed `**` mappings
+receive the same presence/type checks; genuinely dynamic mappings and shadowed
+builtins retain resolver behavior.
 Effective revision type and immutability are validated before accepting tokenizer assets, and derived
 repositories never inherit the CLIP config revision. Tokenizer and text-tower
 repository identities and URLs are rewritten to their final config-selected
