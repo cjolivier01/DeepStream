@@ -25581,3 +25581,20 @@ def test_per_plane_per_pixel_requires_element_keys():
     plane_only = {**computed, "scope_values": {record["id"]: 0.0 for record in sample["records"]}}
     with pytest.raises(ValueError, match="scope-value key-set mismatch"):
         validate_coverage(sample, oracle["coverage"], "image", "pixel-max-abs-error", "per-plane-per-pixel", plane_only)
+
+
+def test_none_initialized_mapping_receiver_is_not_http():
+    source = (
+        "import requests\n"
+        "class Example:\n"
+        "    def __init__(self):\n"
+        "        self.handoff_observation = None\n"
+        "        self.session = None\n"
+        "    def finish(self):\n"
+        "        self.handoff_observation = {'completed': True}\n"
+        "        self.session = requests.Session()\n"
+        "        return self.handoff_observation.get('completed'), self.session.get('https://example.invalid/asset')\n"
+    )
+    _, downloads = _python_dynamic_inventory("probe.py", source)
+    assert not any(download.get("url") == "completed" for download in downloads)
+    assert any(download.get("url") == "https://example.invalid/asset" for download in downloads)

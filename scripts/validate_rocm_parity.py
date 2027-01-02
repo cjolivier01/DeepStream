@@ -5800,7 +5800,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         return any(isinstance(candidate, (MappingValue, SequenceValue)) for candidate in value_possibilities(value))
 
     def known_non_http_value(value):
-        return isinstance(value, (str, LiteralValue, MappingValue, SequenceValue)) or value == non_http_value
+        return value is None or isinstance(value, (str, LiteralValue, MappingValue, SequenceValue)) or value == non_http_value
 
     def known_http_url(value):
         if not isinstance(value, str):
