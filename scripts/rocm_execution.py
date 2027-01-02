@@ -3502,6 +3502,100 @@ def _historical_image_reference(image: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _sealed_execution_mounts(invocation: dict[str, Any]) -> list[dict[str, Any]]:
+    if invocation["execution_backend"] != "oci":
+        return []
+    records = invocation.get("mounts")
+    if records is None:
+        return []
+    if not isinstance(records, list):
+        raise ValueError("invalid OCI execution mount census")
+    mounts = []
+    targets = set()
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError("invalid OCI execution mount record")
+        if record.get("sealed") is not True:
+            continue
+        if record.get("read_only") is not True:
+            raise ValueError("sealed execution mounts must be read-only")
+        target = record.get("target")
+        if not isinstance(target, str) or target.startswith("//") or not Path(target).is_absolute() or target == "/" or Path(target).as_posix() != target or any(part in {"", ".", ".."} for part in Path(target).parts):
+            raise ValueError(f"invalid sealed execution mount target: {target!r}")
+        if target in targets:
+            raise ValueError(f"duplicate sealed execution mount target: {target}")
+        source = record.get("source")
+        if not isinstance(source, str) or not Path(source).is_absolute() or Path(source).as_posix() != source or ".." in Path(source).parts:
+            raise ValueError(f"invalid sealed execution mount source: {source!r}")
+        source_type = record.get("source_type")
+        if source_type not in {"file", "directory"}:
+            raise ValueError(f"invalid sealed execution mount source type: {source_type!r}")
+        _evidence_digest(record.get("source_digest"), "sealed mount source digest")
+        targets.add(target)
+        mounts.append(record)
+    return mounts
+
+
+def _validated_sealed_mount_source(mount: dict[str, Any]) -> Path:
+    source = Path(mount["source"]).resolve(strict=True)
+    if str(source) != mount["source"]:
+        raise ValueError(f"non-canonical sealed mount source root: {mount['source']}")
+    if mount["source_type"] == "file":
+        if not source.is_file():
+            raise ValueError(f"sealed mount file source is not regular: {source}")
+        identity = file_digest(source)
+    else:
+        if not source.is_dir():
+            raise ValueError(f"sealed mount directory source is not a directory: {source}")
+        from scripts.rocm_oci_runtime import _tree_identity
+        identity = _tree_identity(source)[0]
+    if identity != mount["source_digest"]:
+        raise ValueError(f"sealed mount source identity mismatch: {source}")
+    return source
+
+
+def _mount_aware_execution_paths(invocation: dict[str, Any], path_mappings: dict[str, str] | None, fallback: Callable[[str], Path]) -> Callable[[str], Path]:
+    mounts = _sealed_execution_mounts(invocation)
+    if not mounts:
+        return fallback
+    mount_sources = set()
+    validated_sources = {}
+
+    def resolve(value: str) -> Path:
+        explicit = None
+        for prefix, target in sorted((path_mappings or {}).items(), key=lambda item: len(item[0]), reverse=True):
+            if value == prefix or value.startswith(prefix.rstrip("/") + "/"):
+                explicit = (prefix, Path(target) / value.removeprefix(prefix).lstrip("/"))
+                break
+        candidates = []
+        for mount in mounts:
+            target = mount["target"]
+            if mount["source_type"] == "file" and value == target:
+                candidates.append(mount)
+            elif mount["source_type"] == "directory" and (value == target or value.startswith(target.rstrip("/") + "/")):
+                candidates.append(mount)
+        if candidates:
+            mount = max(candidates, key=lambda record: len(record["target"]))
+            if explicit is None or len(mount["target"]) > len(explicit[0]):
+                identity = id(mount)
+                if identity not in validated_sources:
+                    validated_sources[identity] = _validated_sealed_mount_source(mount)
+                source = validated_sources[identity]
+                if mount["source_type"] == "file":
+                    physical = source
+                else:
+                    relative = value.removeprefix(mount["target"]).lstrip("/")
+                    physical = (source / relative).resolve(strict=False)
+                    if physical != source and source not in physical.parents:
+                        raise ValueError(f"sealed mount source resolution escapes its root: {value}")
+                mount_sources.add(value)
+                return physical
+        return explicit[1] if explicit is not None else Path(value)
+
+    resolve.sealed_mount_sources = mount_sources
+    return resolve
+
+
 def _validate_sealed_image(image: dict[str, Any], mapped_path: Callable[[str], Path], label: str, expected_role: str, expected_kind: str | None = None) -> dict[str, Any]:
     if not isinstance(image, dict) or image.get("role") != expected_role or image.get("kind") not in {"elf", "shebang"}:
         raise ValueError(f"invalid {label} role or kind")
@@ -3549,7 +3643,8 @@ def _validate_sealed_image(image: dict[str, Any], mapped_path: Callable[[str], P
     details = physical.stat()
     if details.st_size != source_size:
         raise ValueError(f"{label} source size changed: {source_path}")
-    if str(physical) == source_path and (
+    mount_validated = source_path in getattr(mapped_path, "sealed_mount_sources", set())
+    if (str(physical) == source_path or mount_validated) and (
         (details.st_dev, details.st_ino) != (source["device"], source["inode"])
         or stat.S_IMODE(details.st_mode) != source["mode"]
     ):
@@ -4058,6 +4153,7 @@ def validate_execution_record(
         raise ValueError(f"host execution carries OCI identities for {execution_id}")
     if invocation["execution_backend"] == "host" and any(name in {*invocation["environment"], *invocation["launch_environment"]} for name in ("LD_PRELOAD", "LD_AUDIT")):
         raise ValueError(f"host execution uses a loader hook for {execution_id}")
+    mapped_path = _mount_aware_execution_paths(invocation, path_mappings, mapped_path)
     runner_path = mapped_path(invocation["runner_path"])
     if file_digest(runner_path) != invocation["runner_digest"]:
         raise ValueError(f"execution runner digest mismatch for {execution_id}")

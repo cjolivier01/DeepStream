@@ -18082,6 +18082,157 @@ def _rewrite_execution_envelopes(record, invocation_mutator=None, terminal_mutat
     return record
 
 
+def _file_mount(source, target, original_source=None):
+    original = Path(original_source or source)
+    return {
+        "source": str(Path(source).resolve()), "target": target, "read_only": True,
+        "source_type": "file", "source_digest": profiler_file_digest(source), "sealed": True,
+        "original_source": str(original.resolve()), "original_source_digest": profiler_file_digest(original),
+    }
+
+
+def _directory_mount(source, target, original_source=None):
+    original = Path(original_source or source)
+    return {
+        "source": str(Path(source).resolve()), "target": target, "read_only": True,
+        "source_type": "directory", "source_digest": oci_runtime_module._tree_identity(Path(source))[0], "sealed": True,
+        "original_source": str(original.resolve()), "original_source_digest": oci_runtime_module._tree_identity(original)[0],
+    }
+
+
+def _simulate_mounted_execution(record, target):
+    def mutate(document):
+        document["argv"][0] = target
+        document["command"] = shlex.join(document["argv"])
+        document["container_argv"] = list(document["argv"])
+        document["container_command"] = document["command"]
+        document["executable_path"] = target
+        document["launch_argv"][0] = target
+        image = document["execution_image"]
+        assert not image["shebang_chain"] and not image["loader"]["origin_rewritten"]
+        image["logical_argv"][0] = target
+        image["logical_argv0"] = target
+        image["actual_argv"][0] = target
+        image["actual_argv0"] = target
+        image["images"][0]["source"]["path"] = target
+        image["images"][0]["source"]["exec_path"] = target
+        image["final_process_image"]["source_path"] = target
+        image["final_process_image"]["exec_path"] = target
+        image["loader"]["origin"] = str(Path(target).parent)
+        observation = document.get("process_image_observation")
+        if observation is not None:
+            observation["expected"]["source_path"] = target
+            observation["expected"]["exec_path"] = target
+
+    return _rewrite_execution_envelopes(record, common_mutator=mutate)
+
+
+def test_oci_sealed_file_mount_resolves_physical_source_identity(tmp_path):
+    mounted = tmp_path / "sealed-shell"
+    shutil.copy2("/bin/sh", mounted)
+    assert mounted.stat().st_ino != Path("/bin/sh").stat().st_ino
+    mount = _file_mount(mounted, "/bin/sh", Path("/bin/sh").resolve())
+    record = execute(
+        [str(mounted), "-c", "printf mounted-ok"], cwd=tmp_path, evidence_root=tmp_path,
+        execution_id="mounted-shell", acceptance_run_id="acceptance", parent_execution_id="driver",
+        environment={"PATH": "/usr/bin:/bin"}, execution_backend="oci",
+        image_manifest_digest="sha256:" + "1" * 64, image_config_digest="sha256:" + "2" * 64,
+        mounts=[mount],
+    )
+    record = _simulate_mounted_execution(record, "/bin/sh")
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    physical = evidence["invocation"]["execution_image"]["images"][0]["source"]
+    assert physical["path"] == "/bin/sh" and physical["device"] == mounted.stat().st_dev and physical["inode"] == mounted.stat().st_ino
+
+
+def test_oci_sealed_directory_mount_resolves_physical_source_identity(tmp_path):
+    original = tmp_path / "original"
+    sealed = tmp_path / "sealed"
+    original.mkdir()
+    shutil.copy2("/bin/sh", original / "sh")
+    shutil.copytree(original, sealed, copy_function=shutil.copy2)
+    mount = _directory_mount(sealed, "/bin", original)
+    record = execute(
+        [str(sealed / "sh"), "-c", "printf mounted-directory-ok"], cwd=tmp_path, evidence_root=tmp_path,
+        execution_id="mounted-directory-shell", acceptance_run_id="acceptance", parent_execution_id="driver",
+        environment={"PATH": "/usr/bin:/bin"}, execution_backend="oci",
+        image_manifest_digest="sha256:" + "1" * 64, image_config_digest="sha256:" + "2" * 64,
+        mounts=[mount],
+    )
+    record = _simulate_mounted_execution(record, "/bin/sh")
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    source = evidence["invocation"]["execution_image"]["images"][0]["source"]
+    assert source["device"] == (sealed / "sh").stat().st_dev and source["inode"] == (sealed / "sh").stat().st_ino
+
+
+def test_oci_mount_resolution_uses_longest_canonical_target(tmp_path):
+    directory = tmp_path / "directory"
+    directory.mkdir()
+    shutil.copy2("/bin/sh", directory / "sh")
+    mounted = tmp_path / "sealed-shell"
+    shutil.copy2("/bin/sh", mounted)
+    mounts = [
+        _directory_mount(directory, "/bin"),
+        _file_mount(mounted, "/bin/sh", Path("/bin/sh").resolve()),
+    ]
+    record = execute(
+        [str(mounted), "-c", "printf longest-mount-ok"], cwd=tmp_path, evidence_root=tmp_path,
+        execution_id="longest-mounted-shell", acceptance_run_id="acceptance", parent_execution_id="driver",
+        environment={"PATH": "/usr/bin:/bin"}, execution_backend="oci",
+        image_manifest_digest="sha256:" + "1" * 64, image_config_digest="sha256:" + "2" * 64,
+        mounts=mounts,
+    )
+    record = _simulate_mounted_execution(record, "/bin/sh")
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    source = evidence["invocation"]["execution_image"]["images"][0]["source"]
+    assert source["inode"] == mounted.stat().st_ino and source["inode"] != (directory / "sh").stat().st_ino
+
+
+@pytest.mark.parametrize("consistent_wrong_digest", [False, True], ids=["stale-digest", "wrong-root-digest"])
+def test_oci_mount_resolution_rejects_tampered_mount_root(tmp_path, consistent_wrong_digest):
+    mounted = tmp_path / "sealed-shell"
+    wrong = tmp_path / "wrong-shell"
+    shutil.copy2("/bin/sh", mounted)
+    shutil.copy2("/usr/bin/false", wrong)
+    mount = _file_mount(mounted, "/bin/sh", Path("/bin/sh").resolve())
+    record = execute(
+        [str(mounted), "-c", "printf tampered-mount-ok"], cwd=tmp_path, evidence_root=tmp_path,
+        execution_id="tampered-mounted-shell", acceptance_run_id="acceptance", parent_execution_id="driver",
+        environment={"PATH": "/usr/bin:/bin"}, execution_backend="oci",
+        image_manifest_digest="sha256:" + "1" * 64, image_config_digest="sha256:" + "2" * 64,
+        mounts=[mount],
+    )
+    record = _simulate_mounted_execution(record, "/bin/sh")
+    for kind in ("invocation", "terminal"):
+        path = Path(record[f"{kind}_path"])
+        document = json.loads(path.read_text())
+        document["mounts"][0]["source"] = str(wrong)
+        if consistent_wrong_digest:
+            document["mounts"][0]["source_digest"] = profiler_file_digest(wrong)
+        document["record_digest"] = canonical_digest({key: value for key, value in document.items() if key != "record_digest"})
+        path.write_text(json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n")
+        record[f"{kind}_digest"] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    expected = "resolved executable identity mismatch" if consistent_wrong_digest else "sealed mount source identity mismatch"
+    with pytest.raises(ValueError, match=expected):
+        validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+
+
+def test_oci_mount_resolution_does_not_use_unsealed_mount_root(tmp_path):
+    mounted = tmp_path / "sealed-shell"
+    shutil.copy2("/bin/sh", mounted)
+    mount = {**_file_mount(mounted, "/bin/sh", Path("/bin/sh").resolve()), "sealed": False}
+    record = execute(
+        [str(mounted), "-c", "printf unsealed-mount-ok"], cwd=tmp_path, evidence_root=tmp_path,
+        execution_id="unsealed-mounted-shell", acceptance_run_id="acceptance", parent_execution_id="driver",
+        environment={"PATH": "/usr/bin:/bin"}, execution_backend="oci",
+        image_manifest_digest="sha256:" + "1" * 64, image_config_digest="sha256:" + "2" * 64,
+        mounts=[mount],
+    )
+    record = _simulate_mounted_execution(record, "/bin/sh")
+    with pytest.raises(ValueError, match="sealed execution image 0 source filesystem identity mismatch"):
+        validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+
+
 @pytest.mark.parametrize("activity_trace", [False, True], ids=["direct", "traced"])
 def test_sealed_execution_survives_executable_replacement_and_restoration(tmp_path, monkeypatch, activity_trace):
     target = tmp_path / "target"

@@ -2719,9 +2719,17 @@ lookup. Activity-v2 evidence uses the same sealed
 tracer, `--argv0`, and a successful initial sealed `execve`. Validation
 independently reparses digest-verified shebangs and checks source and memfd
 identities, launch and inherited-descriptor mappings, execution supervisor redirects,
-original-path restoration, and the final activity identity. Descriptor paths
-are historical evidence and are never
-reopened after execution. Unfinished/resumed open and readlink records are
+original-path restoration, and the final activity identity. OCI source paths
+are resolved through the invocation's normalized read-only sealed mounts. File
+mounts match only their exact target; directory mounts cover descendants, and
+the longest canonical target wins over broader mount or explicit path mappings.
+A selected mount root is independently rehashed using its file or directory
+identity evidence before use, and mount-backed physical copies retain full
+source digest, size, device, inode, and mode checks. Explicit mappings such as
+`/workspace` retain precedence on equal targets, unsealed roots are not used,
+and host execution resolution is unchanged. Descriptor paths are historical
+evidence and are never reopened after execution. Unfinished/resumed open and
+readlink records are
 paired by PID and syscall, with the entry pathname bound to the resumed result.
 Dup, dup2, dup3, and `F_DUPFD*` copy the complete sealed-descriptor entry,
 including digest, device, inode, descriptor path, and proc link, overriding only
