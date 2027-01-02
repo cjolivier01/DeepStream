@@ -85,7 +85,9 @@ from scripts.validate_rocm_parity import (
     _check_oci_mount_identities,
     _check_mount_delivery,
     _check_mount_delivery_timestamps,
+    _check_mount_import_platform,
     _mount_image_config_matches,
+    _mount_image_platform,
     _check_host_driver_confinement_record,
     _probe_execution_events,
     _check_dynamic_inventory_coverage,
@@ -3525,7 +3527,17 @@ def _refresh_asset_documents(data):
 
 def _prepare_host_tools(data):
     root = _evidence_root(data) / "host-tools"
+    seccomp_soname = Path("/usr/lib/x86_64-linux-gnu/libseccomp.so.2")
+    seccomp_target = seccomp_soname.resolve(strict=True)
+
+    def validate_seccomp():
+        for source in (seccomp_soname, seccomp_target):
+            sealed = root / source.relative_to("/")
+            if not sealed.is_file() or sealed.read_bytes() != source.read_bytes():
+                raise RuntimeError(f"sealed host tools are missing the pinned libseccomp soname or target: {source}")
+
     if root.is_dir():
+        validate_seccomp()
         return root
     root.parent.chmod(0o755)
     for directory in ("bin", "usr/bin", "lib", "lib64", "usr/lib/python3.12", "usr/lib/x86_64-linux-gnu", "usr/lib/gcc", "usr/libexec/gcc"):
@@ -3541,7 +3553,7 @@ def _prepare_host_tools(data):
         str(path) for base in [*gcc_directories, Path("/usr/lib/python3.12")] for path in base.rglob("*")
         if path.is_file() and (path.stat().st_mode & 0o111 or ".so" in path.name) and not {"32", "x32"}.intersection(path.parts)
     ]
-    for binary in ("/bin/bash", "/bin/sh", "/usr/bin/python3", "/usr/bin/make", "/bin/cp", "/usr/bin/strip", "/bin/chmod", "/usr/bin/cc", "/usr/bin/strace", "/usr/bin/as", "/usr/bin/ld", *native_tool_inputs):
+    for binary in ("/bin/bash", "/bin/sh", "/usr/bin/python3", "/usr/bin/make", "/bin/cp", "/usr/bin/strip", "/bin/chmod", "/usr/bin/cc", "/usr/bin/strace", "/usr/bin/as", "/usr/bin/ld", str(seccomp_soname), *native_tool_inputs):
         result = subprocess.run(["ldd", binary], check=False, capture_output=True, text=True)
         if result.returncode != 0:
             continue
@@ -3555,6 +3567,7 @@ def _prepare_host_tools(data):
                 destination = root / Path(logical).relative_to("/")
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(resolved, destination)
+    validate_seccomp()
     shutil.copytree("/usr/lib/python3.12", root / "usr/lib/python3.12", dirs_exist_ok=True)
     for base in gcc_directories:
         shutil.copytree(base, root / base.relative_to("/"), dirs_exist_ok=True, ignore=shutil.ignore_patterns("32", "x32"))
@@ -8789,6 +8802,46 @@ def test_acceptance_driver_tools_image_binds_original_and_derived_identities(tmp
     invocation_mismatch["image_config_digest"] = build["image_config_digest"]
     with pytest.raises(ParityError, match="acceptance driver tools image mismatch"):
         _check_acceptance_driver_tools_image(acceptance, invocation_mismatch)
+
+
+def test_host_tools_seal_libseccomp_soname_target_and_loader_closure():
+    data = ledger()
+    root = _prepare_host_tools(data)
+    soname = Path("/usr/lib/x86_64-linux-gnu/libseccomp.so.2")
+    target = soname.resolve(strict=True)
+    for source in (soname, target):
+        sealed = root / source.relative_to("/")
+        assert sealed.is_file()
+        assert sealed.read_bytes() == source.read_bytes()
+        assert str(source) in HOST_RUNTIME_INPUTS
+    repository = Path(__file__).resolve().parents[2]
+    source = (
+        "import json,sys\n"
+        f"sys.path.insert(0,{str(repository)!r})\n"
+        "from scripts.rocm_execution import _prepare_seccomp_policy\n"
+        "policy=_prepare_seccomp_policy()\n"
+        "try:\n"
+        "    print(json.dumps(policy.evidence,sort_keys=True,separators=(',',':')))\n"
+        "finally:\n"
+        "    policy.release()\n"
+    )
+    environment = {
+        "PATH": f"{root}/usr/bin:{root}/bin",
+        "PYTHONHOME": str(root / "usr"),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "LD_LIBRARY_PATH": f"{root}/usr/lib/x86_64-linux-gnu:{root}/lib/x86_64-linux-gnu:{root}/lib64",
+    }
+    completed = subprocess.run(
+        [str(root / "usr/bin/python3"), "-S", "-c", source],
+        check=False, capture_output=True, text=True, env=environment,
+    )
+    assert completed.returncode == 0, completed.stderr
+    evidence = json.loads(completed.stdout)
+    assert evidence["backend"] == "libseccomp"
+    assert set(evidence["denied_syscalls"]) == {"io_uring_setup", "io_uring_enter", "io_uring_register"}
+    library = evidence["library"]
+    assert Path(library["path"]) == root / soname.relative_to("/")
+    assert library["digest"] == "sha256:" + hashlib.sha256(target.read_bytes()).hexdigest()
 
 
 def test_public_full_parity_rejects_fixture_evidence():
@@ -14911,6 +14964,76 @@ def test_derived_mount_image_preserves_healthcheck_semantics(tmp_path, form):
     _check_oci_runtime_evidence(result, "acceptance", {result["runtime_identity"]["docker_cli_path"]})
 
 
+def test_mount_delivery_preserves_original_platform_through_import_and_config_archive(tmp_path):
+    rootfs = tmp_path / "rootfs.tar"
+    with tarfile.open(rootfs, "w"):
+        pass
+    identity = hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16]
+    original_reference = f"parity-platform-original:{identity}"
+    imported_reference = f"parity-platform-imported:{identity}"
+    amd_reference = f"parity-platform-amd:{identity}"
+    derived_reference = f"parity-platform-derived:{identity}"
+    references = [original_reference, imported_reference, amd_reference, derived_reference]
+
+    def inspect(reference):
+        return json.loads(subprocess.run(
+            ["/usr/bin/docker", "image", "inspect", "--format", "{{json .}}", reference],
+            check=True, capture_output=True, text=True,
+        ).stdout)
+
+    try:
+        subprocess.run([
+            "/usr/bin/docker", "import", "--platform", "linux/arm64/v8", str(rootfs), original_reference,
+        ], check=True, capture_output=True)
+        original = inspect(original_reference)
+        assert original["Architecture"] == "arm64" and original["Os"] == "linux" and original["Variant"] == "v8"
+        subprocess.run([
+            "/usr/bin/docker", "import", *oci_runtime_module._docker_import_platform(original), str(rootfs), imported_reference,
+        ], check=True, capture_output=True)
+        imported = inspect(imported_reference)
+        oci_runtime_module._validate_mount_import_platform(original, imported)
+        _check_mount_import_platform(original, imported)
+
+        subprocess.run(["/usr/bin/docker", "import", "--platform", "linux/amd64", str(rootfs), amd_reference], check=True, capture_output=True)
+        amd_intermediate = inspect(amd_reference)
+        with pytest.raises(ValueError, match="platform mismatch: architecture 'arm64' != 'amd64'"):
+            oci_runtime_module._validate_mount_import_platform(original, amd_intermediate)
+        with pytest.raises(ParityError, match="imported platform mismatch: architecture 'arm64' != 'amd64'"):
+            _check_mount_import_platform(original, amd_intermediate)
+        with pytest.raises(ValueError, match="platform mismatch: architecture 'arm64' != 'amd64'"):
+            oci_runtime_module._write_mount_config_image_archive(
+                rootfs, derived_reference, amd_intermediate, original, original.get("Config") or {}, tmp_path / "mismatch.tar",
+            )
+
+        original_with_os_fields = {
+            **original,
+            "OSVersion": "review-os-version",
+            "OSFeatures": ["feature-a", "feature-b"],
+        }
+        os_fields_path = tmp_path / "platform-os-fields.tar"
+        oci_runtime_module._write_mount_config_image_archive(
+            rootfs, derived_reference + "-os-fields", imported, original_with_os_fields, original.get("Config") or {}, os_fields_path,
+        )
+        with tarfile.open(os_fields_path, "r:*") as config_archive:
+            manifest = json.loads(config_archive.extractfile("manifest.json").read())
+            document = json.loads(config_archive.extractfile(manifest[0]["Config"]).read())
+        for key, value in oci_runtime_module._mount_image_platform(original_with_os_fields).items():
+            assert document[key] == value, key
+
+        archive_path = tmp_path / "platform-image.tar"
+        archive = oci_runtime_module._write_mount_config_image_archive(
+            rootfs, derived_reference, imported, original, original.get("Config") or {}, archive_path,
+        )
+        subprocess.run(["/usr/bin/docker", "load", "--input", str(archive_path)], check=True, capture_output=True)
+        derived = inspect(archive["config_digest"])
+        assert _mount_image_platform(derived) == _mount_image_platform(original)
+        assert derived["Config"] == original["Config"]
+        assert derived["RootFS"]["Layers"] == imported["RootFS"]["Layers"] == [oci_runtime_module.file_digest(rootfs)]
+    finally:
+        for reference in references:
+            subprocess.run(["/usr/bin/docker", "image", "rm", reference], check=False, capture_output=True)
+
+
 def test_mount_image_config_comparison_only_omits_container_stop_timeout():
     original = {
         "Env": ["PATH=/usr/bin:/bin", "REVIEW=value with spaces"],
@@ -15012,7 +15135,7 @@ def test_derived_mount_image_preserves_complete_config_and_container_stop_timeou
     stop_archive_path = tmp_path / "complete-config-stop-timeout.tar"
     stop_archive = oci_runtime_module._write_mount_config_image_archive(
         Path(delivery["derived_rootfs_path"]), delivery["derived_reference"] + "-stop-timeout",
-        delivery["imported_image_inspection"], {**original_config, "StopTimeout": 17}, stop_archive_path,
+        delivery["imported_image_inspection"], result["image_inspection"], {**original_config, "StopTimeout": 17}, stop_archive_path,
     )
     with tarfile.open(stop_archive_path, "r:*") as archive:
         manifest = json.loads(archive.extractfile("manifest.json").read())
@@ -15035,12 +15158,32 @@ def test_derived_mount_image_preserves_complete_config_and_container_stop_timeou
         stop_index = document["argv"].index("--stop-timeout")
         document["argv"][stop_index + 1] = "18"
         document["command"] = shlex.join(document["argv"])
+        if document.get("launch_argv") is not None:
+            document["launch_argv"] = list(document["argv"])
+        if document.get("execution_image") is not None:
+            document["execution_image"]["logical_argv"] = list(document["argv"])
+            document["execution_image"]["actual_argv"] = list(document["argv"])
         document["record_digest"] = _digest({key: value for key, value in document.items() if key != "record_digest"})
         path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
         result["execution"][f"{kind}_digest"] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
     _synchronize_oci_runtime_execution(result)
     with pytest.raises(ParityError, match="OCI launch stop-timeout argv mismatch"):
         _check_oci_runtime_evidence(result, "acceptance", {result["runtime_identity"]["docker_cli_path"]})
+
+    forged = copy.deepcopy(result)
+    forged["mount_delivery"]["image_inspection"]["Architecture"] = "arm64"
+    inspect_stdout = Path(forged["mount_delivery"]["image_inspection_stdout_path"])
+    inspect_stdout.write_text(json.dumps(forged["mount_delivery"]["image_inspection"]))
+    forged["mount_delivery"]["image_inspection_stdout_digest"] = "sha256:" + hashlib.sha256(inspect_stdout.read_bytes()).hexdigest()
+    inspect_execution = forged["mount_delivery"]["executions"]["inspect"]
+    terminal_path = Path(inspect_execution["terminal_path"])
+    terminal = json.loads(terminal_path.read_text())
+    terminal["stdout_digest"] = forged["mount_delivery"]["image_inspection_stdout_digest"]
+    terminal["record_digest"] = _digest({key: value for key, value in terminal.items() if key != "record_digest"})
+    terminal_path.write_bytes(json.dumps(terminal, sort_keys=True, separators=(",", ":")).encode())
+    inspect_execution["terminal_digest"] = "sha256:" + hashlib.sha256(terminal_path.read_bytes()).hexdigest()
+    with pytest.raises(ParityError, match="mount delivery final platform mismatch"):
+        _check_mount_delivery(forged, "acceptance")
 
 
 def test_mount_archive_preserves_original_and_mounted_hardlinks_with_exact_pax_mtime(tmp_path):
@@ -15092,6 +15235,46 @@ def test_mount_archive_preserves_original_and_mounted_hardlinks_with_exact_pax_m
         for member in (archive.getmember("mounted"), first, second):
             assert member.pax_headers["mtime"] == pax_mtime
     _check_mount_delivery_timestamps(derived, mounts, {"rootfs_entries": []})
+
+
+@pytest.mark.parametrize("mtime_ns,expected_seconds,expected_pax", [
+    (-1_500_000_000, -1, "-1.500000000"),
+    (-500_000_000, 0, "-0.500000000"),
+    (-1_000_000_000, -1, "-1"),
+    (500_000_000, 0, "0.500000000"),
+    (1_500_000_000, 1, "1.500000000"),
+    (0, 0, None),
+])
+def test_mount_archive_signed_mtime_roundtrip(tmp_path, mtime_ns, expected_seconds, expected_pax):
+    assert oci_runtime_module._pax_mount_mtime(mtime_ns) == (expected_seconds, expected_pax)
+    original = tmp_path / f"original-{mtime_ns}.tar"
+    with tarfile.open(original, "w"):
+        pass
+    source = tmp_path / f"source-{mtime_ns}"
+    content = b"signed timestamp payload\n"
+    source.write_bytes(content)
+    details = source.lstat()
+    entry = {
+        "path": "", "type": "file", "digest": "sha256:" + hashlib.sha256(content).hexdigest(),
+        "mode": details.st_mode & 0o7777, "uid": details.st_uid, "gid": details.st_gid,
+        "size": len(content), "mtime_ns": mtime_ns,
+    }
+    mounts = [{
+        "source": str(source), "target": "/payload", "source_type": "file",
+        "read_only": True, "sealed": True, "delivery_entries": [entry],
+    }]
+    derived = tmp_path / f"derived-{mtime_ns}.tar"
+    oci_runtime_module._write_mount_image_archive(original, mounts, {"rootfs_entries": []}, derived)
+    with tarfile.open(derived, "r:*") as archive:
+        member = archive.getmember("payload")
+        assert member.pax_headers.get("mtime") == expected_pax
+        if expected_pax is None:
+            assert member.mtime == expected_seconds
+    _check_mount_delivery_timestamps(derived, mounts, {"rootfs_entries": []})
+    forged = copy.deepcopy(mounts)
+    forged[0]["delivery_entries"][0]["mtime_ns"] += 1
+    with pytest.raises(ParityError, match="mounted (PAX|integral) mtime mismatch for payload"):
+        _check_mount_delivery_timestamps(derived, forged, {"rootfs_entries": []})
 
 
 def test_mount_archive_and_real_container_preserve_exact_mtime_nanoseconds(tmp_path):

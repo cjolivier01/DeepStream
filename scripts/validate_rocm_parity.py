@@ -44,7 +44,7 @@ from scripts.rocm_execution import ACTIVITY_DEVICE_SEARCH_PATHS, activity_behavi
 from scripts.rocm_numerical import compute_metric, normalized_elementwise_error, validate_tensor_datatype
 from scripts.rocm_loader import DEFAULT_LIBRARY_PATHS, loader_dependencies, resolve_library
 from scripts.rocm_oci_evidence import _canonical_container_working_dir, _logical_layer_path, inspect_oci_layout
-from scripts.rocm_oci_runtime import _denial_observed, _docker_base_inspection_matches, _docker_container_not_found, _docker_digest_reference, _docker_entry_build_reference, _docker_import_changes, _docker_onbuild_external_references, _docker_userns_remapping, _materialize_oci_rootfs, _original_directory_mount_entries_match, _prepare_oci_archive_layout, _probe_events, _sealed_context_tar_filter, _tree_identity, _validate_docker_oci_equivalence, _verify_userns_confinement, _write_mount_config_image_archive, _write_mount_image_archive, docker_external_image_references, docker_logical_instructions, docker_pin_build_definition, docker_stages, docker_syntax_references, docker_target_stage
+from scripts.rocm_oci_runtime import _denial_observed, _docker_base_inspection_matches, _docker_container_not_found, _docker_digest_reference, _docker_entry_build_reference, _docker_import_changes, _docker_import_platform, _docker_onbuild_external_references, _docker_userns_remapping, _materialize_oci_rootfs, _original_directory_mount_entries_match, _prepare_oci_archive_layout, _probe_events, _sealed_context_tar_filter, _tree_identity, _validate_docker_oci_equivalence, _verify_userns_confinement, _write_mount_config_image_archive, _write_mount_image_archive, docker_external_image_references, docker_logical_instructions, docker_pin_build_definition, docker_stages, docker_syntax_references, docker_target_stage
 from scripts.rocm_results import validate_class_scopes, validate_coverage, validate_result_manifest
 from scripts.rocm_profiler import MEMORY_PROFILER_FORMAT, MEMORY_PROFILER_PROTOCOL, memory_profiler_argv
 
@@ -1903,6 +1903,39 @@ def _check_oci_mount_identities(runtime: dict[str, Any]) -> None:
         _fail(unchanged, f"OCI original mount identity mismatch for {original_path}")
 
 
+_MOUNT_PLATFORM_FIELDS = {
+    "Architecture": "architecture",
+    "Os": "os",
+    "Variant": "variant",
+    "OSVersion": "os.version",
+    "OSFeatures": "os.features",
+}
+
+
+def _mount_image_platform(inspection: dict[str, Any]) -> dict[str, Any]:
+    return {
+        target: inspection[source]
+        for source, target in _MOUNT_PLATFORM_FIELDS.items()
+        if source in inspection
+    }
+
+
+def _check_mount_import_platform(original_inspection: dict[str, Any], imported_inspection: dict[str, Any]) -> None:
+    original = _mount_image_platform(original_inspection)
+    imported = _mount_image_platform(imported_inspection)
+    for key in ("architecture", "os", "variant"):
+        _fail(imported.get(key) == original.get(key), f"mount delivery imported platform mismatch: {key} {original.get(key)!r} != {imported.get(key)!r}")
+
+
+def _mount_pax_mtime(mtime_ns: int) -> tuple[int, str | None]:
+    seconds, nanoseconds = divmod(abs(mtime_ns), 1_000_000_000)
+    member_seconds = -seconds if mtime_ns < 0 else seconds
+    if not nanoseconds:
+        return member_seconds, str(member_seconds) if mtime_ns < 0 else None
+    sign = "-" if mtime_ns < 0 else ""
+    return member_seconds, f"{sign}{seconds}.{nanoseconds:09d}"
+
+
 def _mount_image_config_matches(original_config: dict[str, Any], derived_config: dict[str, Any]) -> bool:
     expected = dict(original_config)
     stop_timeout = expected.pop("StopTimeout", None)
@@ -1935,9 +1968,8 @@ def _check_mount_delivery_timestamps(derived_path: Path, sealed: list[dict[str, 
         _fail(member is not None, f"missing mounted archive member {path}")
         mtime_ns = entry.get("mtime_ns")
         _fail(isinstance(mtime_ns, int) and not isinstance(mtime_ns, bool), f"invalid mounted mtime_ns for {path}")
-        seconds, nanoseconds = divmod(mtime_ns, 1_000_000_000)
-        if nanoseconds:
-            expected = f"{seconds}.{nanoseconds:09d}"
+        seconds, expected = _mount_pax_mtime(mtime_ns)
+        if expected is not None:
             _fail(member.pax_headers.get("mtime") == expected, f"mounted PAX mtime mismatch for {path}")
         else:
             _fail("mtime" not in member.pax_headers and member.mtime == seconds, f"mounted integral mtime mismatch for {path}")
@@ -1978,7 +2010,7 @@ def _check_mount_delivery(runtime: dict[str, Any], acceptance_run_id: str, backe
     expected = {
         "export": [docker, "export", "--output", str(export_path), helper],
         "export-remove": [docker, "rm", "--force", helper],
-        "import": [docker, "import", *_docker_import_changes(original_config), str(derived_path), delivery["derived_reference"]],
+        "import": [docker, "import", *_docker_import_platform(runtime["image_inspection"]), *_docker_import_changes(original_config), str(derived_path), delivery["derived_reference"]],
         "import-inspect": [docker, "image", "inspect", "--format", "{{json .}}", imported_config_digest],
         "load": [docker, "load", "--input", config_archive["path"]],
         "inspect": [docker, "image", "inspect", "--format", "{{json .}}", delivery["image_config_digest"]],
@@ -1998,9 +2030,10 @@ def _check_mount_delivery(runtime: dict[str, Any], acceptance_run_id: str, backe
     _fail(imported_inspection.get("Id") == imported_config_digest, "mount delivery imported config identity mismatch")
     _fail(imported_inspection.get("RootFS", {}).get("Layers") == [delivery["derived_rootfs_digest"]], "mount delivery imported rootfs mismatch")
     _fail((imported_inspection.get("Config") or {}).get("Healthcheck") is None, "mount delivery import retained a healthcheck")
+    _check_mount_import_platform(runtime["image_inspection"], imported_inspection)
     with tempfile.TemporaryDirectory(prefix="rocm-mount-config-") as temporary:
         recomputed = _write_mount_config_image_archive(
-            derived_path, delivery["derived_reference"], imported_inspection, original_config, Path(temporary) / "image.tar",
+            derived_path, delivery["derived_reference"], imported_inspection, runtime["image_inspection"], original_config, Path(temporary) / "image.tar",
         )
     _fail(recomputed["digest"] == config_archive.get("digest") == _file_digest(Path(config_archive["path"])), "mount config archive recomputation mismatch")
     _fail(recomputed["config_digest"] == config_archive.get("config_digest") == delivery["image_config_digest"], "mount config identity mismatch")
@@ -2008,6 +2041,7 @@ def _check_mount_delivery(runtime: dict[str, Any], acceptance_run_id: str, backe
     _fail(_file_digest(inspect_stdout) == delivery["image_inspection_stdout_digest"], "mount delivery inspection output identity mismatch")
     _fail(json.loads(inspect_stdout.read_text()) == delivery["image_inspection"], "mount delivery inspection content mismatch")
     _fail(delivery["image_inspection"].get("Id") == delivery["image_config_digest"] == runtime["execution_image_config_digest"], "mount delivery config identity mismatch")
+    _fail(_mount_image_platform(delivery["image_inspection"]) == _mount_image_platform(runtime["image_inspection"]), "mount delivery final platform mismatch")
     derived_config = delivery["image_inspection"].get("Config") or {}
     _fail(_mount_image_config_matches(original_config, derived_config), "mount delivery complete image config mismatch, with only container-scoped StopTimeout omitted by Docker load")
     _fail(delivery["image_inspection"].get("RootFS", {}).get("Layers") == delivery["diff_ids"] == [delivery["derived_rootfs_digest"]], "mount delivery flattened rootfs mismatch")

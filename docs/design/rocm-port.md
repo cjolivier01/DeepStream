@@ -2906,14 +2906,22 @@ export and construction-time mount metadata and verifies the derived OCI config
 and flattened diff ID. Every imported rootfs is inspected and followed by a
 deterministic `config_image_archive` load. That archive is recomputed from the
 complete original image Config and the inspected import result, avoiding
-Dockerfile reparse ambiguity. The final loaded image Config must equal the
-complete original Config, including healthchecks, `OnBuild`, labels, working
-directory, entrypoint/cmd, environment, and every other field, with
-`StopTimeout` as the sole intended omission caused by Docker load. Healthcheck
-preservation includes `StartPeriod`, `StartInterval`, and exact
-`CMD`/`CMD-SHELL` test forms, including multiline and JSON-looking shell
-strings. Mounted file, directory, and symlink `mtime_ns` values are encoded as
-integer seconds plus a PAX decimal `mtime` string for fractional nanoseconds.
+Dockerfile reparse ambiguity. Every mount import passes the original
+`--platform os/architecture[/variant]`; the intermediate inspection must match
+those fields rather than silently substituting the daemon-native platform. The
+final archive and loaded image preserve original architecture, os, variant, and
+applicable `os.version`/`os.features` metadata, with independent intermediate
+and final comparisons. An arm64/v8 original paired with an amd64 intermediate
+fails. The final loaded image Config must equal the complete original Config,
+including healthchecks, `OnBuild`, labels, working directory, entrypoint/cmd,
+environment, and every other field, with `StopTimeout` as the sole intended
+omission caused by Docker load. Healthcheck preservation includes `StartPeriod`,
+`StartInterval`, and exact `CMD`/`CMD-SHELL` test forms, including multiline and
+JSON-looking shell strings. Mounted file, directory, and symlink `mtime_ns`
+values are encoded as integer seconds plus a PAX decimal `mtime` string for
+fractional nanoseconds. Negative timestamps apply the sign once to absolute
+seconds and fraction, so -0.5 seconds is `-0.500000000`, -1.5 seconds is
+`-1.500000000`, and integral negative seconds need no fractional PAX header.
 Independent validation compares the literal PAX string rather than converting
 through `tarfile`'s lossy float, and real-container `stat` checks exact
 nanoseconds; unaffected original archive members and nested/hardlink semantics
@@ -2981,7 +2989,12 @@ Propagate the sysroot through CMake, pkg-config,
 compiler paths,
 Python, Triton, and protoc with an explicit host allowlist and apt/pip/sudo
 failure shims. Run acceptance in a mount namespace or container exposing only
-`DEPS_ROOT` and allowlisted host tools, with network disabled. Use
+`DEPS_ROOT` and allowlisted host tools, with network disabled. Every production
+driver image and read-only tool mount that executes `rocm_execution.py` must
+supply the pinned `libseccomp.so.2` soname, its resolved target, and the complete
+transitive loader dependency closure. The acceptance tool seal includes that
+soname explicitly and verifies both paths byte-for-byte instead of relying on an
+unrelated executable's `ldd` output to include the runtime-loaded library. Use
 `--no-isolation`, no user site-packages, and an offline digest-pinned wheelhouse.
 Add a digest-verified offline input cache for models, media, source mirrors,
 parser artifacts, and OCI base images with the exact layout expected by each

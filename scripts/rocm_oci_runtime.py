@@ -2980,16 +2980,55 @@ def _docker_import_changes(runtime: Mapping[str, Any]) -> list[str]:
     return changes
 
 
-def _write_mount_config_image_archive(rootfs: Path, reference: str, imported_inspection: Mapping[str, Any], original_config: Mapping[str, Any], output: Path) -> dict[str, Any]:
+_MOUNT_PLATFORM_FIELDS = {
+    "Architecture": "architecture",
+    "Os": "os",
+    "Variant": "variant",
+    "OSVersion": "os.version",
+    "OSFeatures": "os.features",
+}
+
+
+def _mount_image_platform(inspection: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        target: copy.deepcopy(inspection[source])
+        for source, target in _MOUNT_PLATFORM_FIELDS.items()
+        if source in inspection
+    }
+
+
+def _docker_import_platform(inspection: Mapping[str, Any]) -> list[str]:
+    platform = _mount_image_platform(inspection)
+    architecture = platform.get("architecture")
+    operating_system = platform.get("os")
+    variant = platform.get("variant")
+    if not isinstance(architecture, str) or not architecture or not isinstance(operating_system, str) or not operating_system:
+        raise ValueError("original mount image requires nonempty architecture and os platform fields")
+    if variant is not None and (not isinstance(variant, str) or not variant):
+        raise ValueError("original mount image platform variant must be a nonempty string")
+    value = f"{operating_system}/{architecture}" + (f"/{variant}" if variant is not None else "")
+    return ["--platform", value]
+
+
+def _validate_mount_import_platform(original_inspection: Mapping[str, Any], imported_inspection: Mapping[str, Any]) -> None:
+    original = _mount_image_platform(original_inspection)
+    imported = _mount_image_platform(imported_inspection)
+    for key in ("architecture", "os", "variant"):
+        if imported.get(key) != original.get(key):
+            raise ValueError(f"imported mount image platform mismatch: {key} {original.get(key)!r} != {imported.get(key)!r}")
+
+
+def _write_mount_config_image_archive(rootfs: Path, reference: str, imported_inspection: Mapping[str, Any], original_inspection: Mapping[str, Any], original_config: Mapping[str, Any], output: Path) -> dict[str, Any]:
     diff_ids = imported_inspection.get("RootFS", {}).get("Layers")
     if not isinstance(diff_ids, list) or len(diff_ids) != 1 or file_digest(rootfs) != diff_ids[0]:
         raise ValueError("imported mount image rootfs identity mismatch")
+    _docker_import_platform(original_inspection)
+    _validate_mount_import_platform(original_inspection, imported_inspection)
     runtime = copy.deepcopy(dict(original_config))
     document = {
-        "architecture": imported_inspection["Architecture"],
+        **_mount_image_platform(original_inspection),
         "config": runtime,
         "created": imported_inspection["Created"],
-        "os": imported_inspection["Os"],
         "rootfs": {"type": "layers", "diff_ids": diff_ids},
     }
     config_bytes = json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
@@ -3018,10 +3057,13 @@ def _write_mount_config_image_archive(rootfs: Path, reference: str, imported_ins
     return {"path": str(output), "digest": file_digest(output), "config_digest": config_digest}
 
 
-def _write_mount_healthcheck_image_archive(rootfs: Path, reference: str, imported_inspection: Mapping[str, Any], healthcheck: Mapping[str, Any], output: Path) -> dict[str, Any]:
-    runtime = copy.deepcopy(imported_inspection.get("Config") or {})
-    runtime["Healthcheck"] = copy.deepcopy(healthcheck)
-    return _write_mount_config_image_archive(rootfs, reference, imported_inspection, runtime, output)
+def _pax_mount_mtime(mtime_ns: int) -> tuple[int, str | None]:
+    seconds, nanoseconds = divmod(abs(mtime_ns), 1_000_000_000)
+    member_seconds = -seconds if mtime_ns < 0 else seconds
+    if not nanoseconds:
+        return member_seconds, str(member_seconds) if mtime_ns < 0 else None
+    sign = "-" if mtime_ns < 0 else ""
+    return member_seconds, f"{sign}{seconds}.{nanoseconds:09d}"
 
 
 def _write_mount_image_archive(original: Path, mounts: list[dict[str, Any]], inspection: Mapping[str, Any], output: Path) -> str:
@@ -3128,10 +3170,9 @@ def _write_mount_image_archive(original: Path, mounts: list[dict[str, Any]], ins
                 member.mode = entry["mode"]
                 member.uid = entry["uid"]
                 member.gid = entry["gid"]
-                seconds, nanoseconds = divmod(entry["mtime_ns"], 1_000_000_000)
-                member.mtime = seconds
-                if nanoseconds:
-                    member.pax_headers["mtime"] = f"{seconds}.{nanoseconds:09d}"
+                member.mtime, pax_mtime = _pax_mount_mtime(entry["mtime_ns"])
+                if pax_mtime is not None:
+                    member.pax_headers["mtime"] = pax_mtime
                 if entry["type"] == "directory":
                     member.type = tarfile.DIRTYPE
                     pending[path] = (member, None, None)
@@ -3229,7 +3270,7 @@ def _deliver_mount_image(
     derived_digest = _write_mount_image_archive(export_path, mounts, archive_inspection["inspection"], derived_path)
     original_config = image_inspection.get("Config") or {}
     import_record, _, import_output, _ = invoke([
-        docker, "import", *_docker_import_changes(original_config), str(derived_path), derived_reference,
+        docker, "import", *_docker_import_platform(image_inspection), *_docker_import_changes(original_config), str(derived_path), derived_reference,
     ], "import")
     imported_config_digest = import_output.decode().strip().splitlines()[-1]
     if re.fullmatch(r"sha256:[0-9a-f]{64}", imported_config_digest) is None:
@@ -3244,7 +3285,7 @@ def _deliver_mount_image(
         raise ValueError("imported mount image does not have the authenticated flattened rootfs")
     config_path = _require_new_output(evidence_root / f"{identity}.mount-config-image.tar", "mount config image archive")
     config_archive = _write_mount_config_image_archive(
-        derived_path, derived_reference, imported_inspection, original_config, config_path,
+        derived_path, derived_reference, imported_inspection, image_inspection, original_config, config_path,
     )
     derived_config_digest = config_archive["config_digest"]
     invoke([docker, "load", "--input", str(config_path)], "load")
@@ -3256,6 +3297,8 @@ def _deliver_mount_image(
         raise ValueError("derived mount image identity mismatch")
     if derived_inspection.get("RootFS", {}).get("Layers") != [derived_digest]:
         raise ValueError("derived mount image does not have the authenticated flattened rootfs")
+    if _mount_image_platform(derived_inspection) != _mount_image_platform(image_inspection):
+        raise ValueError("derived mount image platform mismatch")
     derived_config = derived_inspection.get("Config") or {}
     expected_config = copy.deepcopy(original_config)
     stop_timeout = expected_config.pop("StopTimeout", None)
