@@ -5721,10 +5721,17 @@ def test_real_multi_exec_history_preserves_first_executable(tmp_path):
     assert set(result["executions"]).issubset(result["metadata_inputs"])
 
 
+def test_statfs_is_an_activity_metadata_input(tmp_path):
+    trace = tmp_path / "statfs.strace"
+    trace.write_text('123 statfs("/tmp", {f_type=0x1234}) = 0\n')
+    result = read_activity_trace(trace, tmp_path)
+    assert "/tmp" in result["metadata_inputs"]
+
+
 def test_unknown_successful_pathname_syscall_fails_closed(tmp_path):
     trace = tmp_path / "unknown-path-operation.strace"
-    trace.write_text('123 statfs("/tmp", {f_type=0x1234}) = 0\n')
-    with pytest.raises(ValueError, match="unsupported successful pathname syscall in activity trace: statfs"):
+    trace.write_text('123 mount("/tmp/source", "/tmp/target", "ext4", 0, NULL) = 0\n')
+    with pytest.raises(ValueError, match="unsupported successful pathname syscall in activity trace: mount"):
         read_activity_trace(trace, tmp_path)
 
 
@@ -17895,6 +17902,57 @@ def test_execution_supervision_normal_shell_script(tmp_path, activity_trace):
     assert Path(evidence["terminal"]["stdout_path"]).read_text() == "normal-shell"
 
 
+@pytest.mark.parametrize("activity_trace", [False, True], ids=["direct", "traced"])
+def test_short_lived_printf_script_completion(tmp_path, activity_trace):
+    script = tmp_path / "short-printf"
+    payload = '{"kind":"short-lived","ok":true}'
+    script.write_text(f'#!/bin/sh\nprintf \'%s\' \'{payload}\'\n')
+    script.chmod(0o755)
+    record = _run_sealed_execution(tmp_path, [str(script)], f"script-short-printf-{activity_trace}", activity_trace)
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    assert Path(evidence["terminal"]["stdout_path"]).read_text() == payload
+    handoff = evidence["terminal"]["execution_supervision_observation"]["handoff"]
+    assert handoff["attached"] in {True, False}
+
+
+@pytest.mark.parametrize("activity_trace", [False, True], ids=["direct", "traced"])
+def test_short_lived_printf_original_tracer_completion(tmp_path, monkeypatch, activity_trace):
+    script = tmp_path / "short-original"
+    script.write_text("#!/bin/sh\nprintf short-original\n")
+    script.chmod(0o755)
+    original_await = execution_module._ExecutionSupervision._await_initial_trace
+
+    def await_exit(self):
+        original_await(self)
+        deadline = time.monotonic() + 5
+        while self.process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.001)
+
+    monkeypatch.setattr(execution_module._ExecutionSupervision, "_await_initial_trace", await_exit)
+    record = _run_sealed_execution(tmp_path, [str(script)], f"script-short-original-{activity_trace}", activity_trace)
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    assert Path(evidence["terminal"]["stdout_path"]).read_text() == "short-original"
+    handoff = evidence["terminal"]["execution_supervision_observation"]["handoff"]
+    assert handoff["attached"] is False and handoff["trace_append"] is False
+
+
+@pytest.mark.parametrize("activity_trace", [False, True], ids=["direct", "traced"])
+def test_short_lived_true_script_completion(tmp_path, activity_trace):
+    script = tmp_path / "short-true"
+    script.write_text("#!/bin/sh\n/bin/true\n")
+    script.chmod(0o755)
+    record = _run_sealed_execution(tmp_path, [str(script)], f"script-short-true-{activity_trace}", activity_trace)
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    assert record["exit_code"] == 0 and evidence["terminal"]["execution_supervision_observation"]["completed"] is True
+
+
+@pytest.mark.parametrize("activity_trace", [False, True], ids=["direct", "traced"])
+def test_direct_true_completion_is_unchanged(tmp_path, activity_trace):
+    record = _run_sealed_execution(tmp_path, ["/bin/true"], f"direct-true-{activity_trace}", activity_trace)
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    assert record["exit_code"] == 0 and evidence["invocation"]["execution_supervisor"] is None
+
+
 def test_execution_supervision_retains_failed_script_evidence(tmp_path):
     script = tmp_path / "failed"
     script.write_text("#!/bin/sh\nprintf before-failure\nexit 7\n")
@@ -17917,6 +17975,19 @@ def test_execution_supervision_timeout_kills_process_tree(tmp_path, monkeypatch)
     assert terminal["execution_supervision_observation"]["completed"] is False
     assert not Path(f"/proc/{terminal['process_id']}").exists()
     assert Path(terminal["stdout_path"]).read_text() == ""
+
+
+def test_execution_supervision_timeout_after_handoff_kills_process_tree(tmp_path, monkeypatch):
+    script = tmp_path / "timeout-after-handoff"
+    script.write_text("#!/bin/sh\nsleep 10\n")
+    script.chmod(0o755)
+    monkeypatch.setattr(execution_module, "EXECUTION_SUPERVISOR_TIMEOUT_NS", 1_000_000_000)
+    with pytest.raises(RuntimeError, match="identity could not be established"):
+        _run_sealed_execution(tmp_path, [str(script)], "script-timeout-after-handoff")
+    terminal = json.loads((tmp_path / f"{hashlib.sha256(b'script-timeout-after-handoff').hexdigest()[:24]}.terminal.json").read_text())
+    assert terminal["execution_supervision_observation"]["handoff"]["completed"] is True
+    assert terminal["execution_supervision_observation"]["completed"] is False
+    assert not Path(f"/proc/{terminal['process_id']}").exists()
 
 
 def test_sealed_execution_allows_valid_later_exec(tmp_path):

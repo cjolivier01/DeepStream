@@ -956,7 +956,7 @@ class _ExecutionSupervision:
             except OSError:
                 lines = []
             for line in lines:
-                if line.startswith(prefix) and redirect["source_path"] in line and re.search(rf"=\s+{redirect['fd']}(?:\s|$)", line):
+                if line.startswith(prefix) and (redirect["source_path"] in line or redirect["descriptor_path"] in line) and re.search(rf"=\s+{redirect['fd']}(?:\s|$)", line):
                     return
             time.sleep(0.001)
         raise TimeoutError("initial sealed script open was not present in the tracer output")
@@ -1050,6 +1050,7 @@ class _ExecutionSupervision:
                     pass
             self.handoff_observation = {
                 "completed": True,
+                "attached": True,
                 "previous_process_id": self.process.pid,
                 "process_id": process.pid,
                 "stopped_pids": pids,
@@ -1072,12 +1073,26 @@ class _ExecutionSupervision:
                 os.close(report_read)
 
     def _handoff_tracer(self) -> None:
+        self.workload_pid = self.redirects[-1]["pid"]
         self._await_initial_trace()
         previous = self.process
-        direct_children = _proc_children(previous.pid)
-        if len(direct_children) != 1:
-            raise ValueError("script supervision could not establish the workload PID")
-        self.workload_pid = direct_children[0]
+        if not _proc_children(previous.pid):
+            deadline = time.monotonic() + 5.0
+            while previous.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.0002)
+        if previous.poll() is not None:
+            self.handoff_observation = {
+                "completed": True,
+                "attached": False,
+                "previous_process_id": previous.pid,
+                "process_id": previous.pid,
+                "stopped_pids": [],
+                "argv": [],
+                "trace_append": False,
+                "workload_exit_code": previous.returncode,
+            }
+            self.handoff_event.set()
+            return
         stopped = self._stop_tree(_proc_descendants(previous.pid))
         previous.kill()
         self._start_attached_tracer(stopped)
@@ -1174,8 +1189,6 @@ class _ExecutionSupervision:
                             break
                 if self.handoff_config is not None and self.handoff_observation is None and self.required_source_path in self.redirected and not self.pending:
                     self._handoff_tracer()
-                    if self.proc_image is None:
-                        return
                 time.sleep(0.0002)
             if self.proc_image is not None:
                 expected_rewrites = _proc_exe_trace_events(self.trace_path, self.proc_image.evidence["memfd"]["proc_link"], self.proc_image.source_path)
@@ -1200,7 +1213,10 @@ class _ExecutionSupervision:
             self.thread.join(timeout=5.0)
         workload_exit_code = None
         if self.handoff_observation is not None:
-            workload_exit_code = _workload_exit_status(self.trace_path, self.workload_pid)
+            if self.handoff_observation.get("attached") is False:
+                workload_exit_code = self.handoff_observation["workload_exit_code"]
+            else:
+                workload_exit_code = _workload_exit_status(self.trace_path, self.workload_pid)
             if workload_exit_code is None:
                 self.error = self.error or "ValueError: workload exit status was not captured"
         return {
@@ -1555,7 +1571,7 @@ def execute(
                     "required_source_path": prepared.images[-2].source_path if scripted else None,
                     "proc_image": _image_reference(prepared.final_image) if proc_supervised else None,
                     "handoff_required": scripted,
-                    "handoff_mechanism": "stop-tree-append-attached-tracer" if scripted else None,
+                    "handoff_mechanism": "stop-tree-append-attached-tracer-or-original-completion" if scripted else None,
                     "target_environment": prepared.evidence["actual_environment"],
                     "delay_enter_us": EXECUTION_SUPERVISOR_DELAY_US,
                     "delay_exit_us": EXECUTION_SUPERVISOR_DELAY_US,
@@ -3456,24 +3472,37 @@ def _validate_execution_supervision_observation(invocation: dict[str, Any], term
     supervisor = invocation["execution_supervisor"]
     handoff = observation.get("handoff")
     if required_source_path is not None:
-        if not isinstance(handoff, dict) or handoff.get("completed") is not True or handoff.get("trace_append") is not True:
+        if not isinstance(handoff, dict) or handoff.get("completed") is not True:
             raise ValueError("script supervision handoff did not complete")
-        _evidence_integer(handoff.get("previous_process_id"), "script supervision previous tracer PID", 1)
-        if handoff.get("process_id") != terminal["process_id"]:
-            raise ValueError("script supervision final tracer PID mismatch")
-        stopped = handoff.get("stopped_pids")
-        if not isinstance(stopped, list) or not stopped or len(stopped) != len(set(stopped)):
-            raise ValueError("script supervision stopped PID census mismatch")
-        for pid in stopped:
-            _evidence_integer(pid, "script supervision stopped PID", 1)
-        if observation.get("workload_pid") not in stopped or observation.get("workload_exit_code") != terminal["exit_code"]:
-            raise ValueError("script supervision workload identity or exit status mismatch")
-        expected_argv = _attached_tracer_arguments(
-            supervisor["tool_path"], supervisor["path"], invocation.get("activity_trace") is not None,
-            proc_image is not None, stopped,
-        )
-        if handoff.get("argv") != expected_argv:
-            raise ValueError("script supervision attached tracer argv mismatch")
+        attached = handoff.get("attached")
+        if attached is False:
+            if handoff.get("previous_process_id") != terminal["process_id"] or handoff.get("process_id") != terminal["process_id"]:
+                raise ValueError("original-tracer completion PID mismatch")
+            if handoff.get("stopped_pids") != [] or handoff.get("argv") != [] or handoff.get("trace_append") is not False:
+                raise ValueError("invalid original-tracer completion evidence")
+            if handoff.get("workload_exit_code") != terminal["exit_code"]:
+                raise ValueError("original-tracer workload exit status mismatch")
+        elif attached is True:
+            if handoff.get("trace_append") is not True:
+                raise ValueError("script supervision handoff did not append the activity trace")
+            _evidence_integer(handoff.get("previous_process_id"), "script supervision previous tracer PID", 1)
+            if handoff.get("process_id") != terminal["process_id"]:
+                raise ValueError("script supervision final tracer PID mismatch")
+            stopped = handoff.get("stopped_pids")
+            if not isinstance(stopped, list) or not stopped or len(stopped) != len(set(stopped)):
+                raise ValueError("script supervision stopped PID census mismatch")
+            for pid in stopped:
+                _evidence_integer(pid, "script supervision stopped PID", 1)
+            if observation.get("workload_pid") not in stopped or observation.get("workload_exit_code") != terminal["exit_code"]:
+                raise ValueError("script supervision workload identity or exit status mismatch")
+            expected_argv = _attached_tracer_arguments(
+                supervisor["tool_path"], supervisor["path"], invocation.get("activity_trace") is not None,
+                proc_image is not None, stopped,
+            )
+            if handoff.get("argv") != expected_argv:
+                raise ValueError("script supervision attached tracer argv mismatch")
+        else:
+            raise ValueError("missing execution supervision attachment state")
     elif handoff is not None:
         raise ValueError("unexpected execution supervision handoff")
     if proc_image is not None and _proc_exe_trace_events(str(mapped_path(supervisor["path"])), proc_image["proc_link"], proc_image["source_path"]) != len(rewrites):
@@ -3613,7 +3642,7 @@ def validate_execution_record(
         expected_proc_image = final_reference if proc_supervised else None
         if execution_supervisor.get("proc_image") != expected_proc_image:
             raise ValueError(f"execution supervisor proc image mismatch for {execution_id}")
-        expected_handoff_mechanism = "stop-tree-append-attached-tracer" if scripted else None
+        expected_handoff_mechanism = "stop-tree-append-attached-tracer-or-original-completion" if scripted else None
         if execution_supervisor.get("handoff_required") is not scripted or execution_supervisor.get("handoff_mechanism") != expected_handoff_mechanism:
             raise ValueError(f"execution supervisor handoff descriptor mismatch for {execution_id}")
         if expected_proc_image is not None and len(expected_proc_image["proc_link"].encode()) != len(expected_proc_image["source_path"].encode()):

@@ -2663,8 +2663,15 @@ sealed device/inode, and restores the original pathname before the interpreter
 resumes. After the required sealed read is traced, a supervised handoff stops
 the descendants, replaces the delayed tracer with an appended attached tracer,
 and removes open delays for the remaining workload while preserving proc-exe
-supervision. Handoff PIDs, stopped-descendant census, argv, and replacement
-policy/image observations are mandatory evidence. This preserves `$0`,
+supervision. If the original tracer has already exited, an authenticated
+original-tracer completion with a complete trace and workload exit status is
+used instead of attaching a replacement. Workload identity comes from the
+authenticated sealed-read PID rather than racy early child enumeration.
+Handoff PIDs, stopped-descendant census, argv, workload exit
+status, and replacement policy/image observations are mandatory evidence.
+Script-origin `lib`, `share`, `llvm`, and shallow installation-alias snapshots
+plus bounded GPU/topology sysfs snapshots keep profiler path replay closed.
+This preserves `$0`,
 `__file__`, FindBin-style sibling lookup, nested shebangs, and `/usr/bin/env`
 descendants while bounding supervision with timeout and process-tree cleanup.
 For origin-sensitive ELFs, the memfd link
