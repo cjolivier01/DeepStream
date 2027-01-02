@@ -3238,6 +3238,9 @@ Generic HTTP discovery handles `url=`/`uri=` keywords, request-method
 positional URLs, common session/client forms, and imported requests/httpx/
 urllib aliases without treating arbitrary mapping `.get()` calls as downloads.
 Client semantics follow the resolved library identity rather than the alias spelling.
+Request constructors resolve through the same canonical identity, including both
+cross-aliased spellings, so direct construction and prepare/send flows retain the
+originating library's query and request-object semantics.
 Constructor assignments such as `s = requests.Session()` and
 `c = httpx.Client()` mark even abbreviated receivers as HTTP clients;
 `requests.sessions.Session`, imported constructor aliases, and annotated
@@ -3265,8 +3268,14 @@ or `client_config` data; real `httpx._api` functions remain in scope, and
 `http_client_factory`/`http_session_factory` forms are recognized. Conditional
 receivers containing constructors retain compatible instances. Structured and
 Python-instance alternatives survive HTTP-marker unions, including conditional
-constructor classes. Unshadowed `getattr`, `__import__`, `list`/`tuple`
-conversion, and subscripted constructors propagate their actual static markers.
+constructor classes. Module and function-local attribute assignments use their
+stored values instead of automatically inheriting the receiver's HTTP identity.
+Conclusively non-HTTP values, including unshadowed builtins, produce no HTTP
+markers or offline-asset requirement. Receiver fallback represents only
+unresolved stored possibilities; mixed alternatives retain the conservative
+union of stored HTTP markers and that fallback, while shadowed builtins remain
+unresolved. Unshadowed `getattr`, `__import__`, `list`/`tuple` conversion, and
+subscripted constructors propagate their actual static markers.
 Static `importlib.import_module` calls provide the same module markers, including
 through imported aliases and `functools`; `__import__('functools',
 fromlist=['partial'])` is equivalent. `functools.partial` snapshots its callable

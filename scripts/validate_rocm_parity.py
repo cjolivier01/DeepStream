@@ -5,6 +5,7 @@
 import argparse
 import ast as python_ast
 import base64
+import builtins
 import csv
 import hashlib
 import io
@@ -7171,6 +7172,12 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         values = possible_expression_values(node, constants)
         return bool(values) and all(python_value_marker(value, "python-callable") for value in values)
 
+    def has_resolved_attribute_value(node, constants):
+        if not isinstance(node, python_ast.Attribute):
+            return False
+        found, stored = read_location_values(location_for(node, constants), constants)
+        return found and all(candidate is not None for candidate in value_possibilities(stored))
+
     def http_call(node: python_ast.Call, constants: ScopeState) -> set[tuple[str, int]]:
         name = expression_text(node.func)
         syntactic_api = name.rsplit(".", 1)[-1]
@@ -7197,9 +7204,13 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return interpretations
         if not interpretations and syntactic_api in {"urlretrieve", "urlopen"}:
             receiver = node.func.value if isinstance(node.func, python_ast.Attribute) else node.func
-            if not known_non_http_expression(receiver, constants) and not known_local_callable(node.func, constants):
+            if not has_resolved_attribute_value(node.func, constants) and not known_non_http_expression(receiver, constants) and not known_local_callable(node.func, constants):
                 interpretations.add((syntactic_api, 0))
-        if isinstance(node.func, python_ast.Attribute) and not interpretations and http_fallback_receiver(node.func.value, constants, syntactic_api):
+        if (
+            isinstance(node.func, python_ast.Attribute) and not interpretations
+            and not has_resolved_attribute_value(node.func, constants)
+            and http_fallback_receiver(node.func.value, constants, syntactic_api)
+        ):
             receiver = python_ast.unparse(node.func.value)
             offset = 1 if receiver in supported_constructors else 0
             if syntactic_api == "stream" and not syntactic_proven_httpx:
@@ -7472,9 +7483,6 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if not isinstance(node, python_ast.Call):
             return set()
         name = python_ast.unparse(node.func)
-        if name in request_constructors:
-            receiver = node.func.value if isinstance(node.func, python_ast.Attribute) else node.func
-            return set() if known_non_http_expression(receiver, constants) else request_values(name, node, constants)
         if name in opener_factories:
             receiver = node.func.value if isinstance(node.func, python_ast.Attribute) else node.func
             return set() if known_non_http_expression(receiver, constants) else {("http-alias", opener_factories[name], "")}
@@ -7511,10 +7519,11 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return reaching_http_markers(http_value(node, constants))
         if isinstance(node, python_ast.Attribute):
             found, stored = read_location_values(location_for(node, constants), constants)
+            stored_markers = set()
             if found:
-                markers = reaching_http_markers(stored)
-                if markers or known_non_http_expression(node.value, constants):
-                    return markers
+                stored_markers = reaching_http_markers(stored)
+                if all(candidate is not None for candidate in value_possibilities(stored)):
+                    return stored_markers
             receiver_markers = http_attribute(node.value, constants)
             constructors = set()
             for marker in receiver_markers:
@@ -7529,13 +7538,13 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 elif canonical in non_http_constructors:
                     constructors.add(("non-http-constructor", canonical, ""))
             if constructors:
-                return constructors
+                return stored_markers | constructors
             if node.attr not in http_methods:
                 receiver_markers = {
                     marker for marker in receiver_markers
                     if marker[0] == "http-alias" and f"{marker[1]}.{marker[2] + '.' if marker[2] else ''}{node.attr}" in http_value_namespaces
                 }
-            markers = set()
+            markers = set(stored_markers)
             for marker in receiver_markers:
                 kind = "http-unbound-method" if marker[0] == "http-constructor" else "http-alias"
                 module, attribute = marker[1], marker[2]
@@ -7596,6 +7605,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         return name in constants or any(candidate is True for candidate in value_possibilities(wildcard))
 
     def definite_non_http_expression(node: python_ast.AST, constants: ScopeState) -> bool:
+        if isinstance(node, python_ast.Name) and hasattr(builtins, node.id) and not potentially_shadowed_builtin(node.id, constants):
+            return True
         if isinstance(node, python_ast.Constant):
             return not isinstance(node.value, str)
         if isinstance(node, (python_ast.List, python_ast.Tuple, python_ast.Dict, python_ast.Set)):

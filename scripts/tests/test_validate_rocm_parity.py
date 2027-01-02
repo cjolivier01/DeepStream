@@ -25981,6 +25981,113 @@ def test_http_import_alias_library_identity_and_offline_assets(tmp_path):
     } == {f"release:fetch.py:{url}" for url in set(expected)}
 
 
+@pytest.mark.parametrize(
+    ("binding", "constructor", "sender", "style"),
+    [
+        ("import httpx", "httpx.Request", "httpx.Client().send(r)", "httpx"),
+        ("import requests", "requests.Request", "requests.Session().send(r.prepare())", "requests"),
+        ("import httpx as requests", "requests.Request", "requests.Client().send(r)", "httpx"),
+        ("import requests as httpx", "httpx.Request", "httpx.Session().send(r.prepare())", "requests"),
+    ],
+)
+def test_http_request_constructors_use_resolved_library_identity(tmp_path, binding, constructor, sender, style):
+    import httpx
+    import requests
+
+    base = "https://example.com/a?old=1"
+    params = {"q": "x y"}
+    httpx_url = str(httpx.Request("GET", base, params=params).url)
+    requests_url = requests.Request("GET", base, params=params).prepare().url
+    assert httpx_url == "https://example.com/a?q=x+y"
+    assert requests_url == "https://example.com/a?old=1&q=x+y"
+    expected = httpx_url if style == "httpx" else requests_url
+    other_library = requests_url if style == "httpx" else httpx_url
+    source = f"{binding}\nr = {constructor}('GET', {base!r}, params={params!r})\n{sender}\n"
+
+    _, downloads = _python_dynamic_inventory("fetch.py", source)
+    assert [download["url"] for download in downloads] == [expected]
+
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, [other_library])
+    with pytest.raises(ParityError, match=re.escape(f"missing offline input asset for {expected}")):
+        _source_inventory(**arguments)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, [expected])
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{expected}"}
+
+
+@pytest.mark.parametrize(
+    ("binding", "receiver"),
+    [("import requests as httpx", "httpx"), ("import httpx as requests", "requests")],
+)
+def test_http_non_http_module_attribute_shadowing_needs_no_offline_asset(tmp_path, binding, receiver):
+    source = (
+        f"{binding}\n"
+        f"{receiver}.get = print\n"
+        f"{receiver}.get('https://example.invalid/module-shadowed.onnx')\n"
+        "def fetch():\n"
+        f"    {binding}\n"
+        f"    {receiver}.get = print\n"
+        f"    {receiver}.get('https://example.invalid/function-shadowed.onnx')\n"
+        "fetch()\n"
+    )
+    _, downloads = _python_dynamic_inventory("fetch.py", source)
+    assert downloads == []
+
+    records = _source_inventory(**_python_source_inventory_arguments(tmp_path, source))
+    assert not any(
+        record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+        for record in records
+    )
+
+
+@pytest.mark.parametrize(
+    ("binding", "receiver", "other_binding", "other_receiver", "style"),
+    [
+        ("import requests as httpx", "httpx", "import httpx as real_httpx", "real_httpx", "requests"),
+        ("import httpx as requests", "requests", "import requests as real_requests", "real_requests", "httpx"),
+    ],
+)
+def test_http_module_attribute_mixed_and_unresolved_fallbacks(binding, receiver, other_binding, other_receiver, style):
+    import httpx
+    import requests
+
+    base = "https://example.com/a?old=1"
+    params = {"q": "x y"}
+    httpx_url = str(httpx.Request("GET", base, params=params).url)
+    requests_url = requests.Request("GET", base, params=params).prepare().url
+    receiver_url = requests_url if style == "requests" else httpx_url
+    other_url = httpx_url if style == "requests" else requests_url
+
+    for assigned in ("UNKNOWN", "print"):
+        shadow_builtin = "print = UNKNOWN\n" if assigned == "print" else ""
+        source = (
+            f"{binding}\n{shadow_builtin}{receiver}.get = {assigned}\n"
+            f"{receiver}.get({base!r}, params={params!r})\n"
+        )
+        _, downloads = _python_dynamic_inventory("fetch.py", source)
+        assert [download["url"] for download in downloads] == [receiver_url]
+
+    unresolved = (
+        f"{binding}\n{other_binding}\n"
+        f"{receiver}.get = {other_receiver}.get if flag else UNKNOWN\n"
+        f"{receiver}.get({base!r}, params={params!r})\n"
+    )
+    _, downloads = _python_dynamic_inventory("fetch.py", unresolved)
+    assert {download["url"] for download in downloads} == {receiver_url, other_url}
+
+    resolved = (
+        f"{binding}\n{other_binding}\n"
+        f"{receiver}.get = {other_receiver}.get if flag else print\n"
+        f"{receiver}.get({base!r}, params={params!r})\n"
+    )
+    _, downloads = _python_dynamic_inventory("fetch.py", resolved)
+    assert [download["url"] for download in downloads] == [other_url]
+
+
 def test_http_loopback_default_params_and_percent_normalization():
     import httpx
     import requests
