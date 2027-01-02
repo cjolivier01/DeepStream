@@ -5483,7 +5483,7 @@ def _clang_public_declarations(path: str, content: bytes, clang_path: str, clang
         return re.sub(r"\s+", " ", value).strip()
 
     source_macros = {}
-    directive = rb"(?m)^[\t ]*#(?:[\t ]|/\*.*?\*/)*define(?:[\t ]|/\*.*?\*/)+([A-Za-z_]\w*)"
+    directive = rb"(?m)^[\t ]*(?:/\*.*?\*/[\t ]*)*#(?:[\t ]|/\*.*?\*/)*define(?:[\t ]|/\*.*?\*/)+([A-Za-z_]\w*)"
     for match in re.finditer(directive, content, flags=re.DOTALL):
         offset = content.find(b"#", match.start(), match.end())
         end = match.end()
@@ -5498,7 +5498,7 @@ def _clang_public_declarations(path: str, content: bytes, clang_path: str, clang
                 end = newline + 1
                 break
         definition = content[offset:end].decode(errors="replace")
-        line = content.count(b"\n", 0, offset) + 1
+        line = content.count(b"\n", 0, match.start(1)) + 1
         source_macros.setdefault(match.group(1).decode(), []).append((offset, line, normalized_macro_definition(definition), definition))
 
     active_macro_locations = {}
@@ -5661,7 +5661,7 @@ def _shell_logical_text(text: str) -> str:
     return re.sub(r"\\\r?\n", " ", text)
 
 
-def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str] | None = None, resolved_revisions: dict[str, str] | None = None, openclip_config_reader: Any = None) -> tuple[list[tuple[int, str]], list[dict[str, Any]]]:
+def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str] | None = None, resolved_revisions: dict[str, str] | None = None, openclip_config_reader: Any = None, openclip_directory_reader: Any = None) -> tuple[list[tuple[int, str]], list[dict[str, Any]]]:
     try:
         tree = python_ast.parse(text, filename=path)
     except SyntaxError as error:
@@ -5749,6 +5749,49 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         config = read_openclip_model_config(posixpath.join(posixpath.normpath(location), "open_clip_config.json"))
         openclip_model_configs[repository] = config
         return config
+
+    def openclip_checkpoint_in_dir(repository):
+        directory = repository.removeprefix("local-dir:")
+        location = directory if posixpath.isabs(directory) else posixpath.join(posixpath.dirname(path), directory)
+        location = posixpath.normpath(location)
+        if openclip_directory_reader is not None:
+            entries = openclip_directory_reader(location)
+        else:
+            root = Path(location)
+            if not root.is_dir():
+                return None
+            entries = []
+            for child in root.iterdir():
+                if child.is_symlink():
+                    entries.append({"name": child.name, "type": "symlink"})
+                elif child.is_file():
+                    entries.append({
+                        "name": child.name, "type": "file",
+                        "digest": "sha256:" + hashlib.sha256(child.read_bytes()).hexdigest(),
+                    })
+                else:
+                    entries.append({"name": child.name, "type": "other"})
+        if entries is None:
+            return None
+        checkpoints = []
+        for entry in entries:
+            if Path(entry.get("name", "")).suffix not in {".safetensors", ".bin", ".pth"}:
+                continue
+            if entry.get("type") != "file" or not entry.get("digest"):
+                return None
+            checkpoints.append(entry)
+        checkpoints.sort(key=lambda entry: entry["name"])
+        checkpoints.sort(key=lambda entry: Path(entry["name"]).suffix == ".safetensors", reverse=True)
+        preferred_order = [
+            "open_clip_model.safetensors", "open_clip_pytorch_model.safetensors",
+            "open_clip_pytorch_model.bin", "open_clip_pytorch_model.pth",
+            "model.safetensors", "pytorch_model.bin", "pytorch_model.pth", "model.pth",
+        ]
+        preferred = [entry for entry in checkpoints if entry["name"] in preferred_order]
+        if preferred:
+            preferred.sort(key=lambda entry: preferred_order.index(entry["name"]))
+            return preferred[0]
+        return checkpoints[0] if checkpoints else False
 
     class_attribute_values = {}
     for class_name, definitions in class_definitions.items():
@@ -7278,7 +7321,6 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         result = []
         for value, expression in arguments:
             for style in styles:
-                base = normalize_http_url(value, style) if isinstance(value, str) and known_http_url(value) else value
                 default_present, default_alternatives = defaults.get(style, (False, [None]))
                 for call in call_alternatives:
                     for default in default_alternatives if default_present else [None]:
@@ -7292,7 +7334,12 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                             params = default
                         else:
                             params = merge_param_inputs(default, call, style)
-                        resolved = apply_query_params(base, params, style) if isinstance(base, str) and params is not dynamic_params else None
+                        if params is dynamic_params or not isinstance(value, str):
+                            resolved = None
+                        elif params is None:
+                            resolved = normalize_http_url(value, style) if known_http_url(value) else value
+                        else:
+                            resolved = apply_query_params(value, params, style)
                         result.append((resolved, expression))
         return list(dict.fromkeys(result))
 
@@ -8495,8 +8542,18 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                             resolution_key = resolution_key + "local:" + quote(repository, safe="") + ":"
                             tokenizer_key = resolution_key + ":tokenizer"
                             tokenizer_source = local_config.get("text_cfg", {}).get("hf_tokenizer_name")
+                            tokenizer_kwargs = local_config.get("text_cfg", {}).get("tokenizer_kwargs", {})
+                            config_revision_present = isinstance(tokenizer_kwargs, dict) and "revision" in tokenizer_kwargs
+                            config_revision = tokenizer_kwargs.get("revision") if config_revision_present else None
                             if tokenizer_source and not tokenizer_source.startswith((".", "/")):
-                                tokenizer_revision = caller_revision or (resolved_revisions or {}).get(tokenizer_key)
+                                if caller_revision:
+                                    tokenizer_revision = caller_revision
+                                elif caller_revision_expression:
+                                    tokenizer_revision = (resolved_revisions or {}).get(tokenizer_key)
+                                elif config_revision_present:
+                                    tokenizer_revision = config_revision
+                                else:
+                                    tokenizer_revision = (resolved_revisions or {}).get(tokenizer_key)
                                 tokenizer_url = None
                                 if tokenizer_revision:
                                     tokenizer_url = f"https://huggingface.co/{tokenizer_source}/tree/{quote(tokenizer_revision, safe='')}"
@@ -8508,6 +8565,9 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                                     "repo_type": "model", "filename": None, "endpoint": "https://huggingface.co",
                                     "repository_identity": tokenizer_source, "tokenizer": True,
                                     "openclip_local_config": True, "config_resolution_key": resolution_key,
+                                    "openclip_tokenizer_revision": config_revision,
+                                    "openclip_tokenizer_revision_present": config_revision_present,
+                                    "openclip_tokenizer_kwargs_valid": isinstance(tokenizer_kwargs, dict),
                                 }
                             continue
                         if repository in {"ViT-B-32", "ViT-H-14"}:
@@ -8635,6 +8695,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     unresolved = False
                     repository_identity = repository
                     checkpoint_candidates = set()
+                    checkpoint = None
                     local_config = openclip_config_for_repository(repository) if repository and not repository.startswith("hf-hub:") else None
                     if repository is None:
                         include_config = True
@@ -8642,8 +8703,15 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                         unresolved = True
                         checkpoint_candidates.update((True, None))
                     elif repository.startswith("local-dir:"):
-                        unresolved = local_config is None
-                        checkpoint_candidates.add(None)
+                        checkpoint = openclip_checkpoint_in_dir(repository)
+                        if checkpoint is None:
+                            checkpoint_candidates.add(None)
+                            unresolved = True
+                        elif checkpoint is False:
+                            checkpoint_candidates.add(False)
+                        else:
+                            checkpoint_candidates.add(True)
+                        unresolved = unresolved or local_config is None
                     elif repository.startswith("hf-hub:"):
                         repository_identity = repository.removeprefix("hf-hub:")
                         include_config = True
@@ -8729,6 +8797,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                             "text_tower": text_tower, "config_resolution_key": text_resolution_base,
                             "openclip_local_config": local_config is not None,
                             "openclip_text_pretrained": text_pretrained_required,
+                            "openclip_checkpoint": checkpoint if repository and repository.startswith("local-dir:") else None,
                         }
                 continue
             revision, revision_expression = scalar_argument({"revision", "commit_hash", "commit"}, -1, "revision")
@@ -9822,8 +9891,34 @@ def _source_inventory(
                         return _git(root, "show", f"{tree_commit}:{source_path}")
                     except (ParityError, subprocess.CalledProcessError):
                         return None
+                def openclip_directory_reader(candidate):
+                    logical_path = posixpath.normpath(candidate)
+                    if prefix:
+                        if not logical_path.startswith(prefix):
+                            return None
+                        source_path = logical_path[len(prefix):]
+                    else:
+                        source_path = logical_path
+                    if source_path.startswith(("/", "../")) or source_path == "..":
+                        return None
+                    directory_prefix = source_path.rstrip("/") + "/" if source_path not in {"", "."} else ""
+                    entries = []
+                    for entry in _repository_entries(root, tree_commit):
+                        if not entry["path"].startswith(directory_prefix):
+                            continue
+                        name = entry["path"][len(directory_prefix):]
+                        if not name or "/" in name:
+                            continue
+                        item = {"name": name, "type": "other"}
+                        if entry["mode"] == "120000":
+                            item["type"] = "symlink"
+                        elif entry["type"] == "blob" and entry["mode"] in {"100644", "100755"}:
+                            content = _git(root, "show", f"{tree_commit}:{entry['path']}")
+                            item.update(type="file", digest="sha256:" + hashlib.sha256(content).hexdigest())
+                        entries.append(item)
+                    return entries
                 load_sites, python_downloads = _python_dynamic_inventory(
-                    path, text, resolved_urls, resolved_revisions, openclip_config_reader,
+                    path, text, resolved_urls, resolved_revisions, openclip_config_reader, openclip_directory_reader,
                 )
             else:
                 load_sites = []
@@ -10014,12 +10109,74 @@ def _source_inventory(
 
             openclip_tokenizer_sources = {}
             openclip_text_model_sources = {}
+            openclip_tokenizer_revisions = {}
+            for config_download in list(python_downloads):
+                if not config_download.get("openclip_config"):
+                    continue
+                config_url = config_download["url"] or (resolved_urls or {}).get(config_download.get("url_resolution_key", config_download["resolution_key"]))
+                config_url = config_url or (resolved_urls or {}).get(f"{path}:{config_download['expression']}")
+                config_asset = (offline_assets or {}).get(config_url)
+                if config_asset is None:
+                    continue
+                try:
+                    document = json.loads(_offline_member_bytes(config_asset, posixpath.basename(urlsplit(config_url).path)).decode())
+                except (UnicodeError, json.JSONDecodeError) as error:
+                    raise ParityError(f"invalid OpenCLIP config for {config_url}") from error
+                model_config = document.get("model_cfg", document)
+                text_config = model_config.get("text_cfg", {}) if isinstance(model_config, dict) else {}
+                config_resolution_key = config_download["config_resolution_key"]
+                openclip_tokenizer_sources[config_resolution_key] = text_config.get("hf_tokenizer_name") or config_download["repository_identity"]
+                if any(download.get("tokenizer") and download["config_resolution_key"] == config_resolution_key for download in python_downloads):
+                    tokenizer_kwargs = text_config.get("tokenizer_kwargs", {})
+                    _fail(isinstance(tokenizer_kwargs, dict), f"invalid OpenCLIP tokenizer kwargs for {path}:{config_download['expression']}")
+                    if "revision" in tokenizer_kwargs:
+                        revision = tokenizer_kwargs["revision"]
+                        openclip_tokenizer_revisions[config_resolution_key] = (True, revision)
+                    else:
+                        openclip_tokenizer_revisions[config_resolution_key] = (False, None)
+                text_model_name = text_config.get("hf_model_name")
+                text_pretrained_states = config_download.get("openclip_text_pretrained_states", [True])
+                text_pretrained = any(state is not False for state in text_pretrained_states)
+                openclip_text_model_sources[config_resolution_key] = (text_model_name, text_pretrained)
+                if text_model_name:
+                    existing_keys = {item["resolution_key"] for item in python_downloads}
+                    for text_api, text_key, text_tower in (
+                        ("AutoConfig.from_pretrained", config_resolution_key + ":text-config", "config"),
+                        ("AutoModel.from_pretrained", config_resolution_key + ":text-model", "model"),
+                    ):
+                        if text_key in existing_keys or text_tower == "model" and not text_pretrained:
+                            continue
+                        text_revision = (resolved_revisions or {}).get(text_key)
+                        text_url = f"https://huggingface.co/{text_model_name}/tree/{quote(text_revision, safe='')}" if text_revision else None
+                        python_downloads.append({
+                            "url": text_url, "expression": config_download["expression"], "offset": config_download["offset"],
+                            "revision": text_revision, "revision_expression": "", "resolution_key": text_key,
+                            "kind": "snapshot", "api": text_api, "repo_type": "model", "filename": None,
+                            "endpoint": "https://huggingface.co", "repository_identity": text_model_name,
+                            "text_tower": text_tower, "config_resolution_key": config_resolution_key,
+                            "openclip_text_pretrained": text_pretrained,
+                        })
             unresolved_openclip = next((download for download in python_downloads if download.get("openclip_unresolved")), None)
             _fail(unresolved_openclip is None, f"unresolved OpenCLIP local model for {path}:{unresolved_openclip['expression'] if unresolved_openclip else ''}")
             for download in python_downloads:
                 expression = download["expression"]
                 legacy_key = f"{path}:{expression}"
                 huggingface = "revision" in download
+                if download.get("tokenizer"):
+                    _fail(download.get("openclip_tokenizer_kwargs_valid", True), f"invalid OpenCLIP tokenizer kwargs for {path}:{expression}")
+                    config_revision_present, config_revision = openclip_tokenizer_revisions.get(
+                        download["config_resolution_key"],
+                        (download.get("openclip_tokenizer_revision_present", False), download.get("openclip_tokenizer_revision")),
+                    )
+                    caller_revision_expression = download.get("revision_expression", "")
+                    if caller_revision_expression:
+                        tokenizer_revision = download["revision"] or (resolved_revisions or {}).get(download["resolution_key"])
+                    elif config_revision_present:
+                        _fail(isinstance(config_revision, str), f"invalid OpenCLIP tokenizer revision for {path}:{expression}")
+                        tokenizer_revision = config_revision
+                    else:
+                        tokenizer_revision = download["revision"] or (resolved_revisions or {}).get(download["resolution_key"])
+                    download = {**download, "revision": tokenizer_revision}
                 _fail(not download.get("collection_open"), f"dynamic data_files collection requires per-element evidence for {path}:{expression}")
                 _fail(not download.get("openclip_unresolved"), f"unresolved OpenCLIP local model for {path}:{expression}")
                 if huggingface:
@@ -10068,36 +10225,6 @@ def _source_inventory(
                 records.append({"id": f"release/{path}/python-{download_identity}", "category": "release", "origin": f"release:{path}:{url}", "digest": _digest(url)})
                 asset = (offline_assets or {}).get(url)
                 _fail(asset is not None, f"missing offline input asset for {url}")
-                if download.get("openclip_config"):
-                    try:
-                        document = json.loads(_offline_member_bytes(asset, posixpath.basename(urlsplit(url).path)).decode())
-                    except (UnicodeError, json.JSONDecodeError) as error:
-                        raise ParityError(f"invalid OpenCLIP config for {url}") from error
-                    model_config = document.get("model_cfg", document)
-                    text_config = model_config.get("text_cfg", {}) if isinstance(model_config, dict) else {}
-                    openclip_tokenizer_sources[download["config_resolution_key"]] = text_config.get("hf_tokenizer_name") or download["repository_identity"]
-                    text_model_name = text_config.get("hf_model_name")
-                    text_pretrained_states = download.get("openclip_text_pretrained_states", [True])
-                    text_pretrained = any(state is not False for state in text_pretrained_states)
-                    openclip_text_model_sources[download["config_resolution_key"]] = (text_model_name, text_pretrained)
-                    if text_model_name:
-                        existing_keys = {item["resolution_key"] for item in python_downloads}
-                        for text_api, text_key, text_tower in (
-                            ("AutoConfig.from_pretrained", download["config_resolution_key"] + ":text-config", "config"),
-                            ("AutoModel.from_pretrained", download["config_resolution_key"] + ":text-model", "model"),
-                        ):
-                            if text_key in existing_keys or text_tower == "model" and not text_pretrained:
-                                continue
-                            text_revision = (resolved_revisions or {}).get(text_key)
-                            text_url = f"https://huggingface.co/{text_model_name}/tree/{quote(text_revision, safe='')}" if text_revision else None
-                            python_downloads.append({
-                                "url": text_url, "expression": download["expression"], "offset": download["offset"],
-                                "revision": text_revision, "revision_expression": "", "resolution_key": text_key,
-                                "kind": "snapshot", "api": text_api, "repo_type": "model", "filename": None,
-                                "endpoint": "https://huggingface.co", "repository_identity": text_model_name,
-                                "text_tower": text_tower, "config_resolution_key": download["config_resolution_key"],
-                                "openclip_text_pretrained": text_pretrained,
-                            })
                 if "kind" in download:
                     expected_kind = download["kind"]
                     _fail(asset.get("kind", "archive") == expected_kind, f"download requires {expected_kind} evidence for {url}")

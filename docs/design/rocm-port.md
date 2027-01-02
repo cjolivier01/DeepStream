@@ -117,9 +117,10 @@ runtime, loader, binary-evidence, and source-inventory helpers, plus the install
 Requests and HTTPX versions used for URL construction. Clang and its arguments
 are pinned by digest; failed or partial parses are not accepted. Multiline public
 macros retain their complete original continuation text and source offsets;
-comment/directive whitespace is tokenized for matching, and preprocessor source
-locations select active definitions, including identical mutually-exclusive
-branches. Unmappable source macros fail with `ParityError`. Bare
+comment/directive whitespace and leading block comments are tokenized for
+matching, and preprocessor source locations select active definitions from the
+macro-name line, including identical mutually-exclusive branches. Unmappable
+source macros fail with `ParityError`. Bare
 Git object mirrors can supply
 recursive pinned trees without initialized worktrees, while acceptance worktree
 checks remain separate. `FetchContent` and Git-clone repositories require a
@@ -3109,8 +3110,13 @@ Unresolved dynamic model names retain a typed local-model alternative and
 require explicit Hub resolution with independent per-file URL keys or fail
 closed. `add_model_config` registrations and `local-dir:` schemas read sealed
 local JSON from the pinned source tree; local checkpoints and directories do not
-invent Hub config or weight assets. An unsealable `local-dir:` config fails with
-a typed unresolved disposition. Config-selected
+invent Hub config or weight assets. `local-dir:` checkpoint discovery follows
+OpenCLIP's preferred filenames and suffix/lexical fallback while requiring sealed
+regular-file content digests. A discovered checkpoint suppresses default HF text
+weights; no checkpoint or `load_weights=False` enables applicable AutoModel
+evidence. Symlinked or otherwise unsealable candidates fail closed, and physical
+checkout mutation is rejected. An unsealable `local-dir:` config fails with a
+typed unresolved disposition. Config-selected
 `model_cfg.text_cfg.hf_model_name` always requires sealed
 `AutoConfig.from_pretrained` snapshot evidence, including
 for locally registered models and checkpoints. OpenCLIP 3.2.0 acquires config and
@@ -3135,9 +3141,14 @@ OpenCLIP evidence uses the official default Hub endpoint. `get_tokenizer` on an
 uses its pinned JSON config without a Hub config download. Sealed
 `model_cfg.text_cfg.hf_tokenizer_name` selects the tokenizer repository in both
 cases, with independent immutable revisions for config and tokenizer assets.
-The caller revision reaches `AutoTokenizer.from_pretrained` and cannot be
-replaced by the config revision; mutable `main` fails without a typed immutable
-resolution. File URLs follow `hf_hub_url` identity:
+Sealed `tokenizer_kwargs` merge with caller kwargs using caller precedence. A
+static config `tokenizer_kwargs.revision` is used only when the caller omits a
+revision and takes precedence over resolver entries; a dynamic caller requires
+its own resolution. Effective revision type and immutability are validated before
+accepting tokenizer assets, and derived repositories never inherit the CLIP
+config revision. The caller revision reaches `AutoTokenizer.from_pretrained` and
+cannot be replaced by the config revision; mutable `main` fails without a typed
+immutable resolution. File URLs follow `hf_hub_url` identity:
 filename/subfolder paths and revisions are percent-encoded, explicit endpoint
 mirrors are preserved, and unencoded assets cannot satisfy encoded URLs.
 `functools.partial` retains the underlying API and evidence kind even when
@@ -3218,7 +3229,10 @@ annotations are non-mutating and never clear an already assigned client.
 Requests and HTTPX `params` participate in offline resource identity for direct
 calls, request constructors, and prepare/build/send flows. Static dictionaries
 and lists/tuples of pairs preserve insertion order, repeated keys, scalar types,
-and encoding. Requests appends encoded parameters to an existing query; HTTPX
+and encoding. Parameter merging retains the original URL and invokes the official
+client constructor once when parameters apply; normalization is separate only
+when no parameters are present, preventing duplicate scheme/port/path
+normalization. Requests appends encoded parameters to an existing query; HTTPX
 replaces it, including with an empty parameter set. Dynamic parameters require a
 typed full-URL resolver entry instead of dropping the query, and base-only
 evidence or contradictory resolver entries cannot satisfy a parameterized URL.
