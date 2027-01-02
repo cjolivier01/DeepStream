@@ -12422,19 +12422,22 @@ def test_profiler_accepts_compute_and_copy_activities():
 
 def test_baseline_profiler_evidence_is_independent():
     data = ledger()
-    make_full_acceptance(data)
-    reference = next(record for record in data["baseline_runs"] if record["run_id"] == "baseline")
-    for field in ("peak_host_bytes", "peak_device_bytes", "retained_host_bytes", "retained_device_bytes"):
-        reference["performance"][field] = 50
-    run = next(run for run in data["components"][0]["validation_runs"] if run["run_id"] == "amd-performance")
-    run["performance"]["baseline"]["peak_host_bytes"] = 50
-    run["performance"]["baseline"]["peak_device_bytes"] = 50
-    MEMORY_FIXTURE_VALUES[reference["run_id"]] = 50
+    MEMORY_FIXTURE_VALUES["baseline"] = 50
     try:
-        refresh_acceptance(data)
+        make_full_acceptance(data)
+        reference = next(record for record in data["baseline_runs"] if record["run_id"] == "baseline")
+        for field in ("peak_host_bytes", "peak_device_bytes", "retained_host_bytes", "retained_device_bytes"):
+            reference["performance"][field] = 50
+        refresh_baseline(reference)
+        run = next(run for run in data["components"][0]["validation_runs"] if run["run_id"] == "amd-performance")
+        run["performance"]["baseline"]["peak_host_bytes"] = 50
+        run["performance"]["baseline"]["peak_device_bytes"] = 50
+        run["performance"]["baseline"]["digest"] = reference["performance_digest"]
+        _refresh_baseline_registry(data)
+        _refresh_detached_ledger(data)
         validate_ledger(data, full_parity=True)
     finally:
-        MEMORY_FIXTURE_VALUES.pop(reference["run_id"], None)
+        MEMORY_FIXTURE_VALUES.pop("baseline", None)
 
 
 def test_semantic_configuration_difference_is_rejected():
