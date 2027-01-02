@@ -37,6 +37,8 @@ EXECUTION_SUPERVISOR_DELAY_US = 100000
 EXECUTION_SUPERVISOR_READLINK_DELAY_US = 100000
 EXECUTION_SUPERVISOR_EXEC_DELAY_US = 1000000
 EXECUTION_SUPERVISOR_TIMEOUT_NS = 300_000_000_000
+PROCESS_START_TIME_TOLERANCE_NS = 20_000_000
+TARGET_PROCESS_OBSERVATION_SCHEMA = "deepstream-rocm-target-process-observation-v1"
 EXECUTION_SUPERVISOR_SYSCALLS = {
     "x86_64": {"open": 2, "openat": 257, "openat2": 437},
     "amd64": {"open": 2, "openat": 257, "openat2": 437},
@@ -1029,13 +1031,18 @@ def _workload_exit_status(path: str, pid: int) -> int | None:
         if prefix is not None and int(prefix.group(1)) != pid:
             continue
         line = f"{prefix.group(1)} {prefix.group(2)}" if prefix is not None else original_line
+        status = None
         exited = re.fullmatch(rf"{pid}\s+\+\+\+ exited with (\d+) \+\+\+", line)
         if exited is not None:
-            result = int(exited.group(1))
-            continue
+            status = int(exited.group(1))
         killed = re.fullmatch(rf"{pid}\s+\+\+\+ killed by (SIG[A-Z0-9]+)(?:\s+\([^)]*\))? \+\+\+", line)
         if killed is not None:
-            result = -int(getattr(signal, killed.group(1)))
+            status = -int(getattr(signal, killed.group(1)))
+        if status is not None:
+            if result is not None:
+                kind = "conflicting" if result != status else "duplicate"
+                raise ValueError(f"{kind} exit records for PID {pid}")
+            result = status
     return result
 
 
@@ -1068,7 +1075,9 @@ class _ExecutionSupervision:
         self.workload_exit_observed_monotonic_ns = None
         self.root_profiler_pid = None
         self.root_profiler_process_start_ticks = None
+        self.root_profiler_started_monotonic_ns = None
         self.root_profiler_exit_observed_monotonic_ns = None
+        self.root_profiler_exec_observation = None
         self.handoff_policy_observation = None
         self.handoff_process_image_observation = None
         self.handoff_process_start_ticks = None
@@ -1163,9 +1172,12 @@ class _ExecutionSupervision:
             return
 
     def _observe_root_profiler_exec(self, pids: Iterable[int]) -> None:
-        if self.profiler is None or self.workload is None or self.root_profiler_pid is not None:
+        if self.profiler is None or self.root_profiler_pid is not None:
             return
-        expected_argv = _sealed_workload_launch_argv(self.profiler.evidence, self.workload.evidence)
+        expected_argv = (
+            _sealed_workload_launch_argv(self.profiler.evidence, self.workload.evidence)
+            if self.workload is not None else self.profiler.actual_argv
+        )
         for pid in sorted(pids):
             try:
                 argv = [os.fsdecode(value) for value in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0") if value]
@@ -1183,6 +1195,16 @@ class _ExecutionSupervision:
                 raise ValueError("actual root profiler /proc/PID/exe does not match the sealed profiler")
             self.root_profiler_pid = pid
             self.root_profiler_process_start_ticks = start_ticks
+            self.root_profiler_started_monotonic_ns = _process_started_monotonic_ns(start_ticks)
+            self.root_profiler_exec_observation = {
+                "schema": "deepstream-rocm-workload-exec-observation-v1",
+                "pid": pid,
+                "process_start_ticks": start_ticks,
+                "logical_exec_path": self.profiler.images[0].exec_path,
+                "logical_argv": self.profiler.evidence["logical_argv"],
+                "actual_argv": expected_argv,
+                "process_image": process_image,
+            }
             return
 
     @staticmethod
@@ -1551,6 +1573,14 @@ class _ExecutionSupervision:
             self.handoff_event.set()
             self._kill_tree()
 
+    def _finished_exit_status(self, pid: int) -> int | None:
+        deadline = time.monotonic() + 5.0
+        while True:
+            result = _workload_exit_status(self.trace_path, pid)
+            if result is not None or time.monotonic() >= deadline:
+                return result
+            time.sleep(0.001)
+
     def finish(self) -> dict[str, Any]:
         self.stop_event.set()
         self.thread.join(timeout=5.0)
@@ -1564,25 +1594,49 @@ class _ExecutionSupervision:
             self.error = self.error or f"{type(error).__name__}: {error}"
         workload_exit_code = None
         root_profiler_exit_code = None
+        target_observation = None
+        if self.root_profiler_pid is not None:
+            root_profiler_exit_code = self._finished_exit_status(self.root_profiler_pid)
         if self.workload is not None:
             if self.workload_pid is not None:
-                workload_exit_code = _workload_exit_status(self.trace_path, self.workload_pid)
-            if self.root_profiler_pid is not None:
-                root_profiler_exit_code = _workload_exit_status(self.trace_path, self.root_profiler_pid)
+                workload_exit_code = self._finished_exit_status(self.workload_pid)
             if (
                 workload_exit_code is None or root_profiler_exit_code is None
                 or self.workload_process_start_ticks is None or self.root_profiler_process_start_ticks is None
                 or self.workload_exit_observed_monotonic_ns is None or self.root_profiler_exit_observed_monotonic_ns is None
-                or self.workload_pid == self.root_profiler_pid
             ):
                 self.error = self.error or "ValueError: independent profiler/workload lifecycle evidence was not captured"
-        elif self.handoff_observation is not None:
-            if self.handoff_observation.get("attached") is False:
-                workload_exit_code = self.handoff_observation["workload_exit_code"]
+        else:
+            if (
+                root_profiler_exit_code is None or self.root_profiler_process_start_ticks is None
+                or self.root_profiler_started_monotonic_ns is None or self.root_profiler_exit_observed_monotonic_ns is None
+                or self.root_profiler_exec_observation is None
+            ):
+                missing = {
+                    "exit": root_profiler_exit_code is None,
+                    "ticks": self.root_profiler_process_start_ticks is None,
+                    "started": self.root_profiler_started_monotonic_ns is None,
+                    "exit_observed": self.root_profiler_exit_observed_monotonic_ns is None,
+                    "exec": self.root_profiler_exec_observation is None,
+                }
+                self.error = self.error or f"ValueError: traced target lifecycle evidence was not captured: {missing}"
             else:
-                workload_exit_code = _workload_exit_status(self.trace_path, self.workload_pid)
-            if workload_exit_code is None:
-                self.error = self.error or "ValueError: workload exit status was not captured"
+                target_observation = {
+                    "schema": TARGET_PROCESS_OBSERVATION_SCHEMA,
+                    "pid": self.root_profiler_pid,
+                    "process_start_ticks": self.root_profiler_process_start_ticks,
+                    "started_monotonic_ns": self.root_profiler_started_monotonic_ns,
+                    "exit_observed_monotonic_ns": self.root_profiler_exit_observed_monotonic_ns,
+                    "exit_code": root_profiler_exit_code,
+                    "exec_observation": self.root_profiler_exec_observation,
+                }
+            if self.handoff_observation is not None:
+                if self.handoff_observation.get("attached") is False:
+                    workload_exit_code = self.handoff_observation["workload_exit_code"]
+                else:
+                    workload_exit_code = self._finished_exit_status(self.workload_pid)
+                if workload_exit_code is None:
+                    self.error = self.error or "ValueError: workload exit status was not captured"
         outer_completed = self.required_exec_path is None or (
             self._required_redirected(self.required_source_path, self.required_exec_path)
             and self.handoff_observation is not None
@@ -1598,10 +1652,13 @@ class _ExecutionSupervision:
             )
         return {
             "schema": EXECUTION_SUPERVISOR_OBSERVATION_SCHEMA,
-            "root_profiler_pid": self.root_profiler_pid,
-            "root_profiler_process_start_ticks": self.root_profiler_process_start_ticks,
-            "root_profiler_exit_code": root_profiler_exit_code,
-            "root_profiler_exit_observed_monotonic_ns": self.root_profiler_exit_observed_monotonic_ns,
+            "target_process_observation": target_observation,
+            "root_profiler_pid": self.root_profiler_pid if self.workload is not None else None,
+            "root_profiler_process_start_ticks": self.root_profiler_process_start_ticks if self.workload is not None else None,
+            "root_profiler_started_monotonic_ns": self.root_profiler_started_monotonic_ns if self.workload is not None else None,
+            "root_profiler_exit_code": root_profiler_exit_code if self.workload is not None else None,
+            "root_profiler_exit_observed_monotonic_ns": self.root_profiler_exit_observed_monotonic_ns if self.workload is not None else None,
+            "root_profiler_exec_observation": self.root_profiler_exec_observation if self.workload is not None else None,
             "workload_pid": self.workload_pid,
             "workload_process_start_ticks": self.workload_process_start_ticks,
             "workload_started_monotonic_ns": self.workload_started_monotonic_ns,
@@ -1907,11 +1964,10 @@ def execute(
             target_library_path = prepared.evidence["actual_environment"].get("LD_LIBRARY_PATH")
             trace_path = evidence_root / f"{file_identity}.{'activity' if activity_trace else 'script'}.strace"
             trace_arguments = [
-                str(tracer), "-f", "-qq", "-s", "4096",
+                str(tracer), "-f", "-q", "-s", "4096",
                 "-e", f"trace={ACTIVITY_TRACE_SYSCALLS if activity_trace else 'open,openat,openat2,readlink,readlinkat,process'}",
             ]
-            if scripted or prepared_workload is not None:
-                trace_arguments.extend(_exec_injection_arguments())
+            trace_arguments.extend(_exec_injection_arguments())
             if scripted or workload_scripted:
                 trace_arguments.extend(_script_injection_arguments())
             if proc_supervised or workload_proc_supervised:
@@ -2089,6 +2145,7 @@ def execute(
             activity_identity = None
             supervision = None
             supervision_observation = None
+            target_process_observation = None
             script_trace_digest = None
             policy_observation = {
                 "schema": "deepstream-rocm-seccomp-observation-v1",
@@ -2124,7 +2181,7 @@ def execute(
                     policy.release()
                 process_start_ticks = _proc_start_ticks(process.pid)
                 process_started_monotonic_ns = _process_started_monotonic_ns(process_start_ticks)
-                if execution_supervisor is not None:
+                if supervised:
                     handoff_config = None
                     if scripted:
                         handoff_config = {
@@ -2142,8 +2199,9 @@ def execute(
                             *(prepared.images[:-1] if scripted else []),
                             *(prepared_workload.images[:-1] if workload_scripted else []),
                         ],
-                        execution_supervisor["required_source_path"], execution_supervisor["required_exec_path"],
-                        prepared.final_image if proc_supervised else None, execution_supervisor["path"], handoff_config,
+                        execution_supervisor["required_source_path"] if execution_supervisor is not None else None,
+                        execution_supervisor["required_exec_path"] if execution_supervisor is not None else None,
+                        prepared.final_image if proc_supervised else None, str(trace_path), handoff_config,
                         prepared_workload, workload_exec_observation_path, profiler=prepared,
                     )
                     supervision.start()
@@ -2201,6 +2259,7 @@ def execute(
                 process_exit_wall_ns = time.time_ns()
                 if supervision is not None:
                     supervision_observation = supervision.finish()
+                    target_process_observation = supervision_observation.pop("target_process_observation", None)
                     if prepared_workload is not None:
                         if supervision_observation["root_profiler_exit_code"] is not None:
                             returncode = supervision_observation["root_profiler_exit_code"]
@@ -2208,6 +2267,8 @@ def execute(
                         returncode = supervision_observation["workload_exit_code"]
                     if not supervision_observation["completed"]:
                         identity_error = identity_error or f"script supervision failed: {supervision_observation['error']}"
+                    if execution_supervisor is None:
+                        supervision_observation = None
                 if (observer_error is not None or identity_error is not None) and returncode == 0:
                     returncode = 1
                 if on_complete is not None:
@@ -2278,6 +2339,7 @@ def execute(
                 "execution_identity_error": identity_error,
                 "process_image_observation": process_image_observation,
                 "activity_execution_identity": activity_identity,
+                "target_process_observation": target_process_observation,
                 "execution_supervision_observation": supervision_observation,
                 "execution_supervisor_trace_digest": script_trace_digest,
                 "workload_exec_observation": workload_exec_observation,
@@ -4044,7 +4106,80 @@ def _validate_activity_execution_identity(terminal: dict[str, Any], final_refere
         raise ValueError("activity final process image identity mismatch")
 
 
-def _validate_execution_supervision_observation(invocation: dict[str, Any], terminal: dict[str, Any], images: list[dict[str, Any]], required_source_path: str | None, required_exec_path: str | None, proc_image: dict[str, Any] | None, mapped_path: Callable[[str], Path], workload_required_source_path: str | None = None, workload_required_exec_path: str | None = None, workload_proc_image: dict[str, Any] | None = None, workload_scripted: bool = False) -> None:
+def _validate_sealed_exec_observation(
+    observation: Any,
+    image: dict[str, Any],
+    actual_argv: list[str],
+    pid: int,
+    start_ticks: int,
+    trace_path: Path,
+    label: str,
+) -> None:
+    if not isinstance(observation, dict) or observation.get("schema") != "deepstream-rocm-workload-exec-observation-v1":
+        raise ValueError(f"invalid {label} exec observation")
+    if observation.get("pid") != pid or observation.get("process_start_ticks") != start_ticks:
+        raise ValueError(f"{label} exec PID/generation mismatch")
+    if observation.get("logical_exec_path") != image["images"][0]["source"]["exec_path"] or observation.get("logical_argv") != image["logical_argv"]:
+        raise ValueError(f"{label} logical exec identity mismatch")
+    if observation.get("actual_argv") != actual_argv:
+        raise ValueError(f"{label} actual argv mismatch")
+    final = image["validated_final"]
+    reference = final["reference"]
+    expected_process_image = {
+        "schema": "deepstream-rocm-process-image-observation-v1",
+        "pid": pid,
+        "proc_path": f"/proc/{pid}/exe",
+        "expected": reference,
+        "available": True,
+        "observed": {
+            "device": reference["sealed_device"],
+            "inode": reference["sealed_inode"],
+            "size": final["image"]["memfd"]["size"],
+            "digest": reference["sealed_digest"],
+            "proc_link": reference["proc_link"],
+        },
+        "matches_expected": True,
+    }
+    if observation.get("process_image") != expected_process_image:
+        raise ValueError(f"{label} final process image mismatch")
+    if not _sealed_workload_exec_in_trace(trace_path, reference["descriptor_path"], pid):
+        raise ValueError(f"{label} sealed exec is missing from the supervisor trace")
+
+
+def _validate_target_process_observation(invocation: dict[str, Any], terminal: dict[str, Any], execution_image: dict[str, Any], mapped_path: Callable[[str], Path]) -> None:
+    observation = terminal.get("target_process_observation")
+    traced = invocation.get("activity_trace") is not None or invocation.get("execution_supervisor") is not None
+    wrapped = invocation.get("workload_execution_image") is not None
+    if not traced or wrapped:
+        if observation is not None:
+            raise ValueError("unexpected target process observation")
+        return
+    if not isinstance(observation, dict) or observation.get("schema") != TARGET_PROCESS_OBSERVATION_SCHEMA:
+        raise ValueError("missing traced target process observation")
+    pid = _evidence_integer(observation.get("pid"), "traced target PID", 1)
+    start_ticks = _evidence_integer(observation.get("process_start_ticks"), "traced target process start ticks", 1)
+    trace = invocation.get("activity_trace") or invocation["execution_supervisor"]
+    trace_path = mapped_path(trace["path"])
+    _validate_sealed_exec_observation(
+        observation.get("exec_observation"), execution_image, execution_image["actual_argv"], pid, start_ticks, trace_path, "traced target",
+    )
+    exit_code = observation.get("exit_code")
+    if not isinstance(exit_code, int) or isinstance(exit_code, bool) or exit_code != terminal["exit_code"]:
+        raise ValueError("traced target wait status mismatch")
+    if _workload_exit_status(str(trace_path), pid) != exit_code:
+        raise ValueError("missing, duplicate, or forged traced target exit record")
+    started = _evidence_integer(observation.get("started_monotonic_ns"), "traced target start", 1)
+    exited = _evidence_integer(observation.get("exit_observed_monotonic_ns"), "traced target exit observation", 1)
+    if started < invocation["started_monotonic_ns"] - PROCESS_START_TIME_TOLERANCE_NS:
+        raise ValueError("traced target start predates the invocation")
+    if started > exited + PROCESS_START_TIME_TOLERANCE_NS or exited > terminal["ended_monotonic_ns"]:
+        raise ValueError("traced target start/exit ordering mismatch")
+    activity_identity = terminal.get("activity_execution_identity")
+    if activity_identity is not None and activity_identity.get("pid") != pid:
+        raise ValueError("activity target/traced target PID mismatch")
+
+
+def _validate_execution_supervision_observation(invocation: dict[str, Any], terminal: dict[str, Any], images: list[dict[str, Any]], required_source_path: str | None, required_exec_path: str | None, proc_image: dict[str, Any] | None, mapped_path: Callable[[str], Path], workload_required_source_path: str | None = None, workload_required_exec_path: str | None = None, workload_proc_image: dict[str, Any] | None = None, workload_scripted: bool = False, root_execution_image: dict[str, Any] | None = None) -> None:
     observation = terminal.get("execution_supervision_observation")
     if not isinstance(observation, dict) or observation.get("schema") != EXECUTION_SUPERVISOR_OBSERVATION_SCHEMA:
         raise ValueError("invalid script supervision observation schema")
@@ -4056,17 +4191,26 @@ def _validate_execution_supervision_observation(invocation: dict[str, Any], term
     if wrapped:
         root_pid = _evidence_integer(observation.get("root_profiler_pid"), "root profiler PID", 1)
         workload_pid = _evidence_integer(observation.get("workload_pid"), "wrapped workload PID", 1)
-        if root_pid == workload_pid:
-            raise ValueError("root profiler and wrapped workload PID confusion")
-        _evidence_integer(observation.get("root_profiler_process_start_ticks"), "root profiler process start ticks", 1)
+        root_ticks = _evidence_integer(observation.get("root_profiler_process_start_ticks"), "root profiler process start ticks", 1)
+        root_started = _evidence_integer(observation.get("root_profiler_started_monotonic_ns"), "root profiler start", 1)
         workload_ticks = _evidence_integer(observation.get("workload_process_start_ticks"), "wrapped workload process start ticks", 1)
         workload_started = _evidence_integer(observation.get("workload_started_monotonic_ns"), "wrapped workload start", 1)
-        if workload_started > terminal["ended_monotonic_ns"]:
-            raise ValueError("wrapped workload start is outside the execution interval")
+        if root_execution_image is None:
+            raise ValueError("missing root profiler execution image")
+        root_argv = _sealed_workload_launch_argv(root_execution_image, invocation["workload_execution_image"])
+        _validate_sealed_exec_observation(
+            observation.get("root_profiler_exec_observation"), root_execution_image, root_argv, root_pid, root_ticks,
+            mapped_path(invocation["execution_supervisor"]["path"]), "root profiler",
+        )
+        activity_identity = terminal.get("activity_execution_identity")
+        if activity_identity is not None and activity_identity.get("pid") != root_pid:
+            raise ValueError("activity target/root profiler PID mismatch")
         root_exit = observation.get("root_profiler_exit_code")
         workload_exit = observation.get("workload_exit_code")
         if any(not isinstance(value, int) or isinstance(value, bool) for value in (root_exit, workload_exit)):
             raise ValueError("invalid independent profiler/workload exit status")
+        if root_pid == workload_pid and (root_ticks != workload_ticks or root_exit != workload_exit):
+            raise ValueError("shared exec-style profiler/workload lifecycle mismatch")
         if root_exit != terminal["exit_code"]:
             raise ValueError("root profiler wait status does not match the execution result")
         trace_path = str(mapped_path(invocation["execution_supervisor"]["path"]))
@@ -4077,12 +4221,21 @@ def _validate_execution_supervision_observation(invocation: dict[str, Any], term
         exec_observation = terminal.get("workload_exec_observation") or {}
         if exec_observation.get("pid") != workload_pid or exec_observation.get("process_start_ticks") != workload_ticks:
             raise ValueError("wrapped workload generation does not match its exec observation")
-        for field in ("root_profiler_exit_observed_monotonic_ns", "workload_exit_observed_monotonic_ns"):
-            observed = _evidence_integer(observation.get(field), field, 1)
-            if not invocation["started_monotonic_ns"] <= observed <= terminal["ended_monotonic_ns"]:
-                raise ValueError(f"{field} is outside the execution interval")
+        root_exit_observed = _evidence_integer(observation.get("root_profiler_exit_observed_monotonic_ns"), "root profiler exit observation", 1)
+        workload_exit_observed = _evidence_integer(observation.get("workload_exit_observed_monotonic_ns"), "wrapped workload exit observation", 1)
+        for started, exited, label in (
+            (root_started, root_exit_observed, "root profiler"),
+            (workload_started, workload_exit_observed, "wrapped workload"),
+        ):
+            if started < invocation["started_monotonic_ns"] - PROCESS_START_TIME_TOLERANCE_NS:
+                raise ValueError(f"{label} start predates the invocation")
+            if started > exited + PROCESS_START_TIME_TOLERANCE_NS:
+                raise ValueError(f"{label} start follows its observed exit")
+            if exited > terminal["ended_monotonic_ns"]:
+                raise ValueError(f"{label} exit observation is outside the execution interval")
     elif any(observation.get(field) is not None for field in (
-        "root_profiler_pid", "root_profiler_process_start_ticks", "root_profiler_exit_code", "root_profiler_exit_observed_monotonic_ns",
+        "root_profiler_pid", "root_profiler_process_start_ticks", "root_profiler_started_monotonic_ns",
+        "root_profiler_exit_code", "root_profiler_exit_observed_monotonic_ns", "root_profiler_exec_observation",
     )):
         raise ValueError("unexpected root profiler lifecycle evidence")
     redirects = observation.get("redirects")
@@ -4459,11 +4612,10 @@ def validate_execution_record(
             raise ValueError(f"invalid script supervisor trace path for {execution_id}")
         target_library_path = execution_image["actual_environment"].get("LD_LIBRARY_PATH")
         expected_supervisor_argv = [
-            execution_supervisor["tool_path"], "-f", "-qq", "-s", "4096",
+            execution_supervisor["tool_path"], "-f", "-q", "-s", "4096",
             "-e", f"trace={ACTIVITY_TRACE_SYSCALLS if trace is not None else 'open,openat,openat2,readlink,readlinkat,process'}",
         ]
-        if scripted or workload_execution_image is not None:
-            expected_supervisor_argv.extend(_exec_injection_arguments())
+        expected_supervisor_argv.extend(_exec_injection_arguments())
         if scripted or workload_scripted:
             expected_supervisor_argv.extend(_script_injection_arguments())
         if proc_supervised or workload_proc_supervised:
@@ -4501,9 +4653,8 @@ def validate_execution_record(
             raise ValueError(f"invalid activity trace path for {execution_id}")
         trace_path = mapped_path(trace["path"])
         target_library_path = execution_image["actual_environment"].get("LD_LIBRARY_PATH")
-        expected_trace_argv = [trace["tool_path"], "-f", "-qq", "-s", "4096", "-e", f"trace={ACTIVITY_TRACE_SYSCALLS}"]
-        if scripted or workload_execution_image is not None:
-            expected_trace_argv.extend(_exec_injection_arguments())
+        expected_trace_argv = [trace["tool_path"], "-f", "-q", "-s", "4096", "-e", f"trace={ACTIVITY_TRACE_SYSCALLS}"]
+        expected_trace_argv.extend(_exec_injection_arguments())
         if scripted or workload_scripted:
             expected_trace_argv.extend(_script_injection_arguments())
         if proc_supervised or workload_proc_supervised:
@@ -4606,7 +4757,9 @@ def validate_execution_record(
     if terminal["spawned"] is True:
         _evidence_integer(terminal.get("process_start_ticks"), "execution process start ticks", 1)
         process_started = _evidence_integer(terminal.get("process_started_monotonic_ns"), "execution process start", 1)
-        if process_started > terminal["process_exit_monotonic_ns"]:
+        if process_started < invocation["started_monotonic_ns"] - PROCESS_START_TIME_TOLERANCE_NS:
+            raise ValueError(f"execution process start predates the invocation for {execution_id}")
+        if process_started > terminal["process_exit_monotonic_ns"] + PROCESS_START_TIME_TOLERANCE_NS:
             raise ValueError(f"execution process lifetime mismatch for {execution_id}")
     if record["exit_code"] != terminal["exit_code"] or terminal["spawn_error"] is not None or terminal["spawned"] is not True:
         raise ValueError(f"execution terminal status mismatch for {execution_id}")
@@ -4627,7 +4780,9 @@ def validate_execution_record(
             ],
             execution_supervisor["required_source_path"], execution_supervisor["required_exec_path"], execution_supervisor["proc_image"], mapped_path,
             execution_supervisor["workload_required_source_path"], execution_supervisor["workload_required_exec_path"], execution_supervisor["workload_proc_image"], workload_scripted,
+            root_execution_image=execution_image,
         )
+    _validate_target_process_observation(invocation, terminal, execution_image, mapped_path)
     _validate_workload_exec_observation(invocation, terminal, workload_execution_image, mapped_path)
     if require_success and terminal["exit_code"] != 0:
         detail = f": {terminal['observer_error']}" if terminal.get("observer_error") else ""

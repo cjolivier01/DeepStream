@@ -2692,9 +2692,14 @@ entry pathname, so a sibling such as `/tmp/toolkit/...` cannot match
 stops the descendants and replaces the delayed tracer with an appended
 attached tracer. If the original tracer has already exited, an authenticated
 original-tracer completion with a complete trace and workload exit status is
-used instead of attaching a replacement. Bare and `[pid N]` exit records,
-negative signal statuses, and optional signal suffixes such as `(core dumped)`
-are preserved.
+used instead of attaching a replacement. Supervised launches retain strace
+terminal status records with `-q`; every traced target exec is delayed long
+enough for live identity capture. Bare and `[pid N]` exit records, negative
+signal statuses, and optional signal suffixes such as `(core dumped)` are
+preserved. Exactly one terminal status is accepted for each authenticated
+PID/process generation. Duplicate or conflicting records, including an appended
+success after a failure or a second generation reusing that PID, fail instead
+of replacing the original status.
 
 Direct AMD profiler execution prepares a second complete sealed image for the
 workload following `--`, including its shebang and env-selected runtime chain.
@@ -2712,12 +2717,29 @@ supervision interval is five minutes with process-tree cleanup. Handoff chains,
 PIDs, stopped-descendant censuses, argv, workload exit status, and replacement
 policy/image observations are mandatory evidence. Wrapped profiling records the
 root profiler and wrapped workload as independent PID/start-tick/exit-status
-lifecycles. The execution result is the root profiler's own traced wait status;
-the wrapped workload status remains separate bound evidence, and missing or
-forged root exit records fail even when the target succeeds. Redirects cannot
-replace the authenticated workload PID during later handoffs. Workload identity
-comes from authenticated exec and sealed-read observations rather than racy
-early child enumeration.
+lifecycles. `root_profiler_exec_observation` binds the root PID/start ticks to
+its expected logical and actual argv, sealed process image, and a successful
+root-descriptor exec on that same PID; substituting a zero-exiting helper or
+removing the root exec while retaining its exit fails. An exec-style wrapper
+may replace itself with its workload, in which case both sealed exec
+observations must bind the same PID/start-tick generation and the single exit
+status; a child-process wrapper retains independent PIDs and statuses. The
+execution result is
+the root profiler's own traced wait status, while the wrapped workload status
+remains separate bound evidence. Missing, duplicate, or forged root/workload
+exit records fail even when the target succeeds. Redirects cannot replace the
+authenticated workload PID during later handoffs. Workload identity comes from
+authenticated exec and sealed-read observations rather than racy early child
+enumeration. Every unwrapped traced mode, including direct activity tracing,
+ORIGIN-only supervision, and scripts, emits `target_process_observation` with
+the same sealed exec, PID/start-tick, start, exit observation, and wait-status
+binding. Activity identity must name that target PID rather than the tracer.
+Terminal, root-profiler, wrapped-workload, and traced-target starts must belong
+to the invocation interval and precede their observed exits. The only permitted
+slack is `PROCESS_START_TIME_TOLERANCE_NS = 20,000,000` (20 ms), covering
+`/proc/uptime`'s centisecond representation, scheduler-tick rounding, and the
+separate monotonic read; substantially early starts and start-after-exit
+evidence outside that boundary fail.
 Script-origin `lib`, `share`, `llvm`, and shallow installation-alias snapshots
 plus bounded GPU/topology sysfs snapshots keep profiler path replay closed.
 This preserves `$0`,
@@ -3444,8 +3466,11 @@ Then run the complete ledger, including:
   producer/version/capture execution IDs, exact absolute output path, and
   sampling interval. The PID/device pair must occur in the consumer set and
   match `workload_gpu_activity` when present. The start ticks must match the
-  authenticated direct, wrapped, attach-style, or OCI target observation,
-  preventing PID reuse or an unrelated low-memory process or GPU from
+  authenticated direct, wrapped, attach-style, or OCI target observation.
+  Unwrapped activity-traced and ORIGIN-only runs use
+  `target_process_observation`; a tracer PID/start-tick pair cannot satisfy the
+  direct terminal fallback, and missing target lifecycle evidence fails. These
+  bindings prevent PID reuse or an unrelated low-memory process or GPU from
   satisfying the budget.
 
   The corresponding platform `memory_profiler` authenticates the approved tool

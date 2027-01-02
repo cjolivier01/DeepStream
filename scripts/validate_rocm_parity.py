@@ -485,21 +485,31 @@ def _check_memory_production(
     )
     activity = run.get("workload_gpu_activity")
     supervision = execution["terminal"].get("execution_supervision_observation") or {}
-    workload_process = supervision.get("workload_pid", execution["terminal"]["process_id"])
-    expected_process = str(activity["process_id"]) if activity is not None else str(workload_process)
+    traced = execution["invocation"].get("activity_trace") is not None or execution["invocation"].get("execution_supervisor") is not None
+    wrapped = execution["invocation"].get("workload_execution_image") is not None
     expected_device = (activity or {}).get("device", {}).get("uuid") or platform.get("device", {}).get("uuid")
     _fail(expected_device is not None, f"memory profiler target device missing for {run_id}")
     if activity is not None:
         target = activity.get("workload_process") or {}
+        expected_process = str(activity["process_id"])
+        expected_start_ticks = target.get("process_start_ticks")
+        target_started = target.get("started_monotonic_ns")
+        target_exit = target.get("exit_observed_monotonic_ns")
+    elif traced and not wrapped:
+        target = execution["terminal"].get("target_process_observation")
+        _fail(isinstance(target, dict), f"memory profiler traced target lifecycle missing for {run_id}")
+        expected_process = str(target.get("pid"))
         expected_start_ticks = target.get("process_start_ticks")
         target_started = target.get("started_monotonic_ns")
         target_exit = target.get("exit_observed_monotonic_ns")
     elif supervision.get("workload_pid") is not None:
+        expected_process = str(supervision["workload_pid"])
         expected_start_ticks = supervision.get("workload_process_start_ticks")
         target_started = supervision.get("workload_started_monotonic_ns")
         target_exit = supervision.get("workload_exit_observed_monotonic_ns")
     else:
-        _fail(expected_process == str(execution["terminal"]["process_id"]), f"memory profiler direct process identity mismatch for {run_id}")
+        _fail(not traced, f"memory profiler traced target lifecycle missing for {run_id}")
+        expected_process = str(execution["terminal"]["process_id"])
         expected_start_ticks = execution["terminal"].get("process_start_ticks")
         target_started = execution["terminal"].get("process_started_monotonic_ns")
         target_exit = execution["terminal"].get("process_exit_monotonic_ns")

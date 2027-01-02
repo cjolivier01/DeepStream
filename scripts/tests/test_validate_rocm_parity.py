@@ -11504,6 +11504,84 @@ def test_memory_evidence_requires_target_exit_observation(tmp_path, monkeypatch,
         _check_memory_lifetime_fixture(context)
 
 
+def _memory_context_for_traced_execution(tmp_path, record, style):
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    target = evidence["terminal"]["target_process_observation"]
+    assert target["pid"] != evidence["terminal"]["process_id"]
+    context = _memory_lifetime_fixture(tmp_path, style)
+    run, _, platform, profiler, producer = context
+    run["execution"]["execution_id"] = record["execution_id"]
+    production = profiler["production"]
+    production.update(
+        execution_id=record["execution_id"], process_id=str(target["pid"]),
+        process_start_ticks=target["process_start_ticks"],
+    )
+    producer["invocation"]["argv"] = memory_profiler_argv(platform["memory_profiler"], production)
+    producer["invocation"]["started_monotonic_ns"] = target["started_monotonic_ns"] + 1
+    producer["terminal"]["ended_monotonic_ns"] = target["exit_observed_monotonic_ns"] + 1
+    for activity in profiler["activities"]:
+        activity["process_id"] = production["process_id"]
+    for observation, timestamp in zip(profiler["observations"], (target["started_monotonic_ns"] + 1, target["started_monotonic_ns"] + 2)):
+        observation["process_id"] = production["process_id"]
+        observation["timestamp_ns"] = timestamp
+    return run, evidence, platform, profiler, producer
+
+
+@pytest.mark.parametrize("style", ["activity", "origin"])
+def test_traced_memory_uses_sealed_target_not_tracer(tmp_path, monkeypatch, style):
+    monkeypatch.setattr(parity_module, "_check_execution", lambda record, *args, **kwargs: record["execution"]["validated"])
+    monkeypatch.setattr(parity_module, "_check_profiler_output_capture", lambda *args: None)
+    monkeypatch.setattr(parity_module, "_check_profiler_version", lambda *args: None)
+    if style == "activity":
+        record = execute(
+            ["/usr/bin/python3", "-c", "import time;time.sleep(0.05)"], cwd=tmp_path, evidence_root=tmp_path,
+            execution_id="memory-activity-target", acceptance_run_id="acceptance", parent_execution_id="driver",
+            environment={"PATH": "/usr/bin:/bin"}, activity_trace=True,
+        )
+    else:
+        source = tmp_path / "origin-target.c"
+        source.write_text('#include <time.h>\nint main(void) { struct timespec delay = {0, 50000000}; return nanosleep(&delay, 0); }\n')
+        target = tmp_path / "origin-target"
+        subprocess.run(["/usr/bin/cc", str(source), "-Wl,-rpath,$ORIGIN", "-o", str(target)], check=True, capture_output=True)
+        record = execute(
+            [str(target)], cwd=tmp_path, evidence_root=tmp_path, execution_id="memory-origin-target",
+            acceptance_run_id="acceptance", parent_execution_id="driver", environment={"PATH": "/usr/bin:/bin"},
+        )
+    context = _memory_context_for_traced_execution(tmp_path, record, style)
+    _check_memory_lifetime_fixture(context)
+    run, execution, _, profiler, _ = context
+    tracer = execution["terminal"]
+    profiler["production"]["process_id"] = str(tracer["process_id"])
+    profiler["production"]["process_start_ticks"] = tracer["process_start_ticks"]
+    with pytest.raises(ParityError, match="memory profiler production identity mismatch"):
+        _check_memory_lifetime_fixture(context)
+    target = execution["terminal"]["target_process_observation"]
+    profiler["production"]["process_id"] = str(target["pid"])
+    profiler["production"]["process_start_ticks"] = target["process_start_ticks"]
+    execution["terminal"]["target_process_observation"] = None
+    with pytest.raises(ParityError, match="memory profiler traced target lifecycle missing"):
+        _check_memory_lifetime_fixture(context)
+    tolerance = execution_module.PROCESS_START_TIME_TOLERANCE_NS
+    invocation_started = json.loads(Path(record["invocation_path"]).read_text())["started_monotonic_ns"]
+    for started, message in (
+        (invocation_started - tolerance - 1, "traced target start predates the invocation"),
+        (target["exit_observed_monotonic_ns"] + tolerance + 1, "traced target start/exit ordering mismatch"),
+    ):
+        originals = {
+            kind: (Path(record[f"{kind}_path"]).read_bytes(), record[f"{kind}_digest"])
+            for kind in ("invocation", "terminal")
+        }
+        try:
+            _rewrite_execution_envelopes(
+                record,
+                terminal_mutator=lambda document: document["target_process_observation"].__setitem__("started_monotonic_ns", started),
+            )
+            with pytest.raises(ValueError, match=message):
+                validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+        finally:
+            _restore_execution(record, originals)
+
+
 def test_memory_profiler_requires_authenticated_workload_identity():
     data = ledger()
     set_performance_required(data)
@@ -17200,6 +17278,7 @@ def _nvidia_activity_fixture(root, live_observation=True):
         "output=arguments[arguments.index('--output-file')+1]\n"
         "target=arguments[arguments.index('--')+1:]\n"
         "process=subprocess.Popen(target,close_fds=False)\n"
+        "time.sleep(0.02)\n"
         "started=time.monotonic_ns()\n"
         "operation_start=time.monotonic_ns()\n"
         "result=process.wait()\n"
@@ -19292,6 +19371,11 @@ def test_wrapped_workload_target_and_runtime_replacement_are_sealed(tmp_path, mo
     assert image["final_process_image"]["source_digest"] == "sha256:" + hashlib.sha256(runtime_original).hexdigest()
     observation = evidence["terminal"]["workload_exec_observation"]
     assert observation["logical_argv"] == [str(target)] and observation["actual_argv"][1:] == [str(target)]
+    supervision = evidence["terminal"]["execution_supervision_observation"]
+    assert supervision["root_profiler_pid"] == supervision["workload_pid"]
+    assert supervision["root_profiler_exec_observation"]["pid"] == observation["pid"]
+    assert supervision["root_profiler_process_start_ticks"] == observation["process_start_ticks"]
+    assert supervision["root_profiler_exit_code"] == supervision["workload_exit_code"]
 
 
 @pytest.mark.parametrize("activity_trace", [False, True], ids=["direct", "traced"])
@@ -19553,6 +19637,14 @@ def test_workload_exit_status_accepts_bare_bracketed_and_core_suffix(tmp_path, l
     assert execution_module._workload_exit_status(str(trace), 321) == expected
 
 
+@pytest.mark.parametrize("first,second,message", [(0, 0, "duplicate exit records"), (7, 0, "conflicting exit records")])
+def test_workload_exit_status_rejects_duplicate_and_reused_pid_records(tmp_path, first, second, message):
+    trace = tmp_path / "duplicate.strace"
+    trace.write_text(f"[pid 321] +++ exited with {first} +++\n[pid 321] +++ exited with {second} +++\n")
+    with pytest.raises(ValueError, match=message):
+        execution_module._workload_exit_status(str(trace), 321)
+
+
 @pytest.mark.parametrize("target_status,profiler_status", [(0, 1), (7, 0)], ids=["profiler-fails", "target-fails"])
 def test_wrapped_profiler_status_is_independent_of_target_status(tmp_path, target_status, profiler_status):
     root = tmp_path / f"target-{target_status}-profiler-{profiler_status}"
@@ -19614,6 +19706,128 @@ def test_wrapped_profiler_status_is_independent_of_target_status(tmp_path, targe
             validate_execution_record(profile, acceptance_run_id="acceptance", parent_execution_id="driver")
     finally:
         trace_path.write_text(original_trace)
+
+    def trace_attack(content, message, mutator=None, outer_status=None):
+        originals = {
+            kind: (Path(profile[f"{kind}_path"]).read_bytes(), profile[f"{kind}_digest"])
+            for kind in ("invocation", "terminal")
+        }
+        try:
+            trace_path.write_text(content)
+
+            def update_terminal(document):
+                document["execution_supervisor_trace_digest"] = profiler_file_digest(trace_path)
+                if mutator is not None:
+                    mutator(document)
+
+            _rewrite_execution_envelopes(profile, terminal_mutator=update_terminal)
+            if outer_status is not None:
+                profile["exit_code"] = outer_status
+            with pytest.raises(ValueError, match=message):
+                validate_execution_record(
+                    profile, acceptance_run_id="acceptance", parent_execution_id="driver",
+                    require_success=outer_status in {None, 0},
+                )
+        finally:
+            trace_path.write_text(original_trace)
+            _restore_execution(profile, originals)
+            profile["exit_code"] = 0
+
+    def trace_pid(line):
+        match = re.match(r"^(?:\[pid (\d+)\]|(\d+)) ", line)
+        return int(match.group(1) or match.group(2)) if match else None
+
+    without_root_exec = "\n".join(
+        line for line in original_trace.splitlines()
+        if trace_pid(line) != root_pid or "execve" not in line
+    ) + "\n"
+    assert without_root_exec != original_trace
+    trace_attack(without_root_exec, "root profiler sealed exec is missing")
+
+    helper_pid = evidence["terminal"]["process_id"]
+    assert helper_pid not in {root_pid, supervision["workload_pid"]}
+
+    def substitute_helper(document):
+        supervised = document["execution_supervision_observation"]
+        supervised["root_profiler_pid"] = helper_pid
+        supervised["root_profiler_process_start_ticks"] = document["process_start_ticks"]
+        supervised["root_profiler_started_monotonic_ns"] = document["process_started_monotonic_ns"]
+        supervised["root_profiler_exit_code"] = 0
+        root_exec = supervised["root_profiler_exec_observation"]
+        root_exec["pid"] = helper_pid
+        root_exec["process_start_ticks"] = document["process_start_ticks"]
+        root_exec["process_image"]["pid"] = helper_pid
+        root_exec["process_image"]["proc_path"] = f"/proc/{helper_pid}/exe"
+
+    trace_attack(
+        original_trace + f"[pid {helper_pid}] +++ exited with 0 +++\n",
+        "root profiler sealed exec is missing", substitute_helper,
+    )
+    trace_attack(original_trace + f"[pid {root_pid}] +++ exited with 0 +++\n", "duplicate exit records")
+
+    def forge_root_success(document):
+        supervised = document["execution_supervision_observation"]
+        supervised["root_profiler_exit_code"] = 1
+        document["exit_code"] = 1
+        document["signal"] = None
+
+    trace_attack(
+        original_trace + f"[pid {root_pid}] +++ exited with 1 +++\n",
+        "conflicting exit records", forge_root_success, outer_status=1,
+    )
+    workload_pid = supervision["workload_pid"]
+    trace_attack(original_trace + f"[pid {workload_pid}] +++ exited with 7 +++\n", "duplicate exit records")
+
+    def forge_workload_success(document):
+        document["execution_supervision_observation"]["workload_exit_code"] = 0
+
+    trace_attack(
+        original_trace + f"[pid {workload_pid}] +++ exited with 0 +++\n",
+        "conflicting exit records", forge_workload_success,
+    )
+
+    def terminal_attack(mutator, message=None):
+        originals = {
+            kind: (Path(profile[f"{kind}_path"]).read_bytes(), profile[f"{kind}_digest"])
+            for kind in ("invocation", "terminal")
+        }
+        try:
+            _rewrite_execution_envelopes(profile, terminal_mutator=mutator)
+            if message is None:
+                validate_execution_record(profile, acceptance_run_id="acceptance", parent_execution_id="driver")
+            else:
+                with pytest.raises(ValueError, match=message):
+                    validate_execution_record(profile, acceptance_run_id="acceptance", parent_execution_id="driver")
+        finally:
+            _restore_execution(profile, originals)
+
+    tolerance = execution_module.PROCESS_START_TIME_TOLERANCE_NS
+    invocation = evidence["invocation"]
+    terminal_attack(
+        lambda document: document.__setitem__("process_started_monotonic_ns", invocation["started_monotonic_ns"] - tolerance - 1),
+        "execution process start predates the invocation",
+    )
+    terminal_attack(
+        lambda document: document["execution_supervision_observation"].__setitem__(
+            "root_profiler_started_monotonic_ns", invocation["started_monotonic_ns"] - tolerance - 1,
+        ),
+        "root profiler start predates the invocation",
+    )
+    terminal_attack(
+        lambda document: document["execution_supervision_observation"].__setitem__(
+            "workload_started_monotonic_ns",
+            document["execution_supervision_observation"]["workload_exit_observed_monotonic_ns"] + tolerance + 1,
+        ),
+        "wrapped workload start follows its observed exit",
+    )
+
+    def near_tick_boundaries(document):
+        supervised = document["execution_supervision_observation"]
+        document["process_started_monotonic_ns"] = invocation["started_monotonic_ns"] - tolerance
+        supervised["root_profiler_started_monotonic_ns"] = invocation["started_monotonic_ns"] - tolerance
+        supervised["workload_started_monotonic_ns"] = supervised["workload_exit_observed_monotonic_ns"] + tolerance
+
+    terminal_attack(near_tick_boundaries)
 
 
 def test_execution_supervision_retains_delayed_abort_evidence(tmp_path):
