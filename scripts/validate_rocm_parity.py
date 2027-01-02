@@ -5531,9 +5531,9 @@ def _clang_public_declarations(path: str, content: bytes, clang_path: str, clang
         return re.sub(r"\s+", " ", value).strip()
 
     source_macros = {}
-    directive = rb"(?m)^[\t ]*(?:/\*.*?\*/[\t ]*)*#(?:[\t ]|/\*.*?\*/)*define(?:[\t ]|/\*.*?\*/)+([A-Za-z_]\w*)"
+    directive = rb"(?m)^[\t ]*(?:/\*.*?\*/[\t ]*)*(#)(?:[\t ]|/\*.*?\*/)*define(?:[\t ]|/\*.*?\*/)+([A-Za-z_]\w*)"
     for match in re.finditer(directive, content, flags=re.DOTALL):
-        offset = content.find(b"#", match.start(), match.end())
+        offset = match.start(1)
         end = match.end()
         while True:
             newline = content.find(b"\n", end)
@@ -5546,8 +5546,8 @@ def _clang_public_declarations(path: str, content: bytes, clang_path: str, clang
                 end = newline + 1
                 break
         definition = content[offset:end].decode(errors="replace")
-        line = content.count(b"\n", 0, match.start(1)) + 1
-        source_macros.setdefault(match.group(1).decode(), []).append((offset, line, normalized_macro_definition(definition), definition))
+        line = content.count(b"\n", 0, match.start(2)) + 1
+        source_macros.setdefault(match.group(2).decode(), []).append((offset, line, normalized_macro_definition(definition), definition))
 
     active_macro_locations = {}
     current_file = None
@@ -5747,13 +5747,17 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
 
     openclip_model_configs = {}
 
-    def read_openclip_model_config(location):
+    def read_openclip_model_config(location, require_wrapper=False):
         try:
             content = openclip_config_reader(location) if openclip_config_reader is not None else Path(location).read_bytes()
             document = json.loads(content)
         except (OSError, TypeError, UnicodeError, json.JSONDecodeError, subprocess.CalledProcessError):
             return None
-        if isinstance(document, dict):
+        if require_wrapper:
+            if not isinstance(document, dict) or "model_cfg" not in document:
+                return None
+            document = document["model_cfg"]
+        elif isinstance(document, dict):
             document = document.get("model_cfg", document)
         if not isinstance(document, dict) or not all(key in document for key in ("embed_dim", "vision_cfg", "text_cfg")):
             return None
@@ -5794,7 +5798,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return openclip_model_configs[repository]
         directory = repository.removeprefix("local-dir:")
         location = directory if posixpath.isabs(directory) else posixpath.join(posixpath.dirname(path), directory)
-        config = read_openclip_model_config(posixpath.join(posixpath.normpath(location), "open_clip_config.json"))
+        config = read_openclip_model_config(posixpath.join(posixpath.normpath(location), "open_clip_config.json"), require_wrapper=True)
         openclip_model_configs[repository] = config
         return config
 
@@ -7315,11 +7319,25 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return "true" if value else "false"
         return str(value)
 
+    def apply_httpx_client_params(url, default, call):
+        if any(ord(character) < 0x20 or ord(character) == 0x7F for character in url):
+            raise ParityError("invalid HTTPX URL: non-printable ASCII character")
+
+        def pairs(value):
+            if value is None:
+                return None
+            raw_pairs = value.pairs if isinstance(value, ParamsInput) else value
+            expanded = [(key, item) for key, item_value in raw_pairs for item in (item_value if isinstance(item_value, list) else [item_value])]
+            return [(httpx_param_value(key), httpx_param_value(item)) for key, item in expanded]
+        return str(httpx.Client(params=pairs(default)).build_request("GET", url, params=pairs(call)).url)
+
     def apply_query_params(url, params, style):
         if params is None:
             return url
         raw_pairs = params.pairs if isinstance(params, ParamsInput) else params
         if style == "httpx":
+            if any(ord(character) < 0x20 or ord(character) == 0x7F for character in url):
+                raise ParityError("invalid HTTPX URL: non-printable ASCII character")
             expanded_pairs = [(key, item) for key, value in raw_pairs for item in (value if isinstance(value, list) else [value])]
             pairs = [(httpx_param_value(key), httpx_param_value(value)) for key, value in expanded_pairs]
             return str(httpx.Request("GET", url, params=pairs).url)
@@ -7361,7 +7379,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         merged.extend((key, value) for key, value in call.pairs if key not in default_keys)
         return ParamsInput(call.kind, merged)
 
-    def urls_with_params(arguments, present, alternatives, styles, defaults=None):
+    def urls_with_params(arguments, present, alternatives, styles, defaults=None, client_request=False):
         defaults = defaults or {}
         if not styles and not present:
             return arguments
@@ -7384,6 +7402,10 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                             params = merge_param_inputs(default, call, style)
                         if params is dynamic_params or not isinstance(value, str):
                             resolved = None
+                        elif style == "httpx" and client_request:
+                            resolved = apply_httpx_client_params(
+                                value, default if default_present else None, call if present else None,
+                            )
                         elif params is None:
                             resolved = normalize_http_url(value, style) if known_http_url(value) else value
                         else:
@@ -7825,7 +7847,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             elif constructor == "httpx.Request":
                 present, alternatives = parameter_argument(node, constants)
                 defaults = http_receiver_parameter_defaults(node, index - 1, constants)
-                arguments = urls_with_params(arguments, present, alternatives, ["httpx"], defaults)
+                arguments = urls_with_params(arguments, present, alternatives, ["httpx"], defaults, client_request=True)
             built_requests.extend(("http-request", constructor, value) for value, _ in arguments)
         return True, reaching_values(*built_requests) if built_requests else non_http_value
 
@@ -8196,6 +8218,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         return states
 
     def http_parameter_styles(node, constants):
+        if python_ast.unparse(node.func).startswith("httpx."):
+            return {"httpx"}
         styles = set()
         urllib_only = False
         for marker in http_attribute(node.func, constants):
@@ -8384,7 +8408,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 present, alternatives = parameter_argument(node, constants)
                 arguments = urls_with_params(
                     arguments, present, alternatives, list(http_parameter_styles(node, constants)),
-                    http_receiver_parameter_defaults(node, receiver_offset, constants),
+                    http_receiver_parameter_defaults(node, receiver_offset, constants), client_request=True,
                 )
             for value, expression in arguments:
                 store_http_download(target, expression, value, outer_nodes)
@@ -8578,12 +8602,21 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 }
 
             if api == "get_tokenizer":
+                def openclip_caller_revision():
+                    explicit = explicit_argument({"revision", "commit_hash", "commit"}, -1)
+                    if explicit is not None:
+                        for candidate in possible_expression_values(explicit, constants):
+                            if isinstance(candidate, LiteralValue) and (not isinstance(candidate.value, str) or not candidate.value):
+                                return None, expression_text(explicit), False
+                    revision, expression = scalar_argument({"revision", "commit_hash", "commit"}, -1, "revision")
+                    return revision, expression, revision is None or bool(revision)
+
                 for repository, expression in repositories:
                     if repository and repository.startswith(("local-dir:", ".", "/")):
                         continue
                     resolution_key = f"{path}:{api}:{target.lineno}:{target.col_offset}:{expression}:"
                     tokenizer_key = resolution_key + ":tokenizer"
-                    caller_revision, caller_revision_expression = scalar_argument({"revision", "commit_hash", "commit"}, -1, "revision")
+                    caller_revision, caller_revision_expression, caller_revision_valid = openclip_caller_revision()
                     if repository and not repository.startswith("hf-hub:"):
                         local_config = registered_openclip_config(repository)
                         if local_config is not None:
@@ -8594,7 +8627,9 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                             config_revision_present = isinstance(tokenizer_kwargs, dict) and "revision" in tokenizer_kwargs
                             config_revision = tokenizer_kwargs.get("revision") if config_revision_present else None
                             if tokenizer_source and not tokenizer_source.startswith((".", "/")):
-                                if caller_revision:
+                                if not caller_revision_valid:
+                                    tokenizer_revision = None
+                                elif caller_revision:
                                     tokenizer_revision = caller_revision
                                 elif caller_revision_expression:
                                     tokenizer_revision = (resolved_revisions or {}).get(tokenizer_key)
@@ -8616,6 +8651,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                                     "openclip_tokenizer_revision": config_revision,
                                     "openclip_tokenizer_revision_present": config_revision_present,
                                     "openclip_tokenizer_kwargs_valid": isinstance(tokenizer_kwargs, dict),
+                                    "openclip_caller_revision_valid": caller_revision_valid,
                                 }
                             continue
                         if repository in {"ViT-B-32", "ViT-H-14"}:
@@ -8626,7 +8662,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                         continue
                     repository_identity = repository.removeprefix("hf-hub:") if repository else None
                     config_revision = (resolved_revisions or {}).get(resolution_key)
-                    tokenizer_revision = caller_revision or (resolved_revisions or {}).get(tokenizer_key)
+                    tokenizer_revision = caller_revision if caller_revision_valid and caller_revision else None if not caller_revision_valid else (resolved_revisions or {}).get(tokenizer_key)
                     config_url = None
                     if repository_identity and config_revision:
                         config_url = f"https://huggingface.co/{repository_identity}/resolve/{quote(config_revision, safe='')}/open_clip_config.json"
@@ -8648,6 +8684,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                         "kind": "snapshot", "api": api, "repo_type": "model", "filename": None,
                         "endpoint": "https://huggingface.co", "repository_identity": repository_identity,
                         "tokenizer": True, "config_resolution_key": resolution_key,
+                        "openclip_caller_revision_valid": caller_revision_valid,
                     }
                     if repository is None and not (config_url and tokenizer_url):
                         emit_unresolved_openclip_model(expression, resolution_key)
@@ -10170,6 +10207,8 @@ def _source_inventory(
                     document = json.loads(_offline_member_bytes(config_asset, posixpath.basename(urlsplit(config_url).path)).decode())
                 except (UnicodeError, json.JSONDecodeError) as error:
                     raise ParityError(f"invalid OpenCLIP config for {config_url}") from error
+                if config_download["api"] in {"create_model", "create_model_and_transforms", "create_model_from_pretrained"}:
+                    _fail(isinstance(document, dict) and "model_cfg" in document, f"invalid OpenCLIP model config for {config_url}")
                 model_config = document.get("model_cfg", document)
                 text_config = model_config.get("text_cfg", {}) if isinstance(model_config, dict) else {}
                 config_resolution_key = config_download["config_resolution_key"]
@@ -10211,6 +10250,7 @@ def _source_inventory(
                 legacy_key = f"{path}:{expression}"
                 huggingface = "revision" in download
                 if download.get("tokenizer"):
+                    _fail(download.get("openclip_caller_revision_valid", True), f"invalid OpenCLIP tokenizer revision for {path}:{expression}")
                     _fail(download.get("openclip_tokenizer_kwargs_valid", True), f"invalid OpenCLIP tokenizer kwargs for {path}:{expression}")
                     config_revision_present, config_revision = openclip_tokenizer_revisions.get(
                         download["config_resolution_key"],

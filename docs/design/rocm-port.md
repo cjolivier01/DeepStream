@@ -118,9 +118,10 @@ Requests and HTTPX versions used for URL construction. Clang and its arguments
 are pinned by digest; failed or partial parses are not accepted. Multiline public
 macros retain their complete original continuation text and source offsets;
 comment/directive whitespace and leading block comments are tokenized for
-matching, and preprocessor source locations select active definitions from the
-macro-name line, including identical mutually-exclusive branches. Unmappable
-source macros fail with `ParityError`. Bare
+matching, the captured directive `#` supplies the byte offset even when leading
+comments contain `#`, and preprocessor source locations select active definitions
+from the macro-name line, including identical mutually-exclusive branches.
+Unmappable source macros fail with `ParityError`. Bare
 Git object mirrors can supply
 recursive pinned trees without initialized worktrees, while acceptance worktree
 checks remain separate. `FetchContent` and Git-clone repositories require a
@@ -3137,8 +3138,10 @@ built-in `ViT-B-32`/`openai` resolution requires both weight alternatives.
 Unresolved dynamic model names retain a typed local-model alternative and
 require explicit Hub resolution with independent per-file URL keys or fail
 closed. `add_model_config` registrations and `local-dir:` schemas read sealed
-local JSON from the pinned source tree; local checkpoints and directories do not
-invent Hub config or weight assets. `local-dir:` checkpoint discovery follows
+local JSON from the pinned source tree; `local-dir:` and HF create-model configs
+require an outer `model_cfg`, while registered model files accept bare configs.
+Local checkpoints and directories do not invent Hub config or weight assets.
+`local-dir:` checkpoint discovery follows
 OpenCLIP's preferred filenames and suffix/lexical fallback while requiring sealed
 regular-file content digests. A discovered checkpoint suppresses default HF text
 weights; no checkpoint or `load_weights=False` enables applicable AutoModel
@@ -3172,7 +3175,9 @@ cases, with independent immutable revisions for config and tokenizer assets.
 Sealed `tokenizer_kwargs` merge with caller kwargs using caller precedence. A
 static config `tokenizer_kwargs.revision` is used only when the caller omits a
 revision and takes precedence over resolver entries; a dynamic caller requires
-its own resolution. Effective revision type and immutability are validated before
+its own resolution. Explicit `None`, empty strings, and non-string literal
+revisions fail before resolver lookup, while genuine unresolved expressions keep
+typed resolution. Effective revision type and immutability are validated before
 accepting tokenizer assets, and derived repositories never inherit the CLIP
 config revision. The caller revision reaches `AutoTokenizer.from_pretrained` and
 cannot be replaced by the config revision; mutable `main` fails without a typed
@@ -3260,7 +3265,11 @@ and lists/tuples of pairs preserve insertion order, repeated keys, scalar types,
 and encoding. Parameter merging retains the original URL and invokes the official
 client constructor once when parameters apply; normalization is separate only
 when no parameters are present, preventing duplicate scheme/port/path
-normalization. Requests appends encoded parameters to an existing query; HTTPX
+normalization. Direct `httpx.Request` construction retains direct-request
+semantics, while module/client/build-request paths use one
+`Client(params=...).build_request` with raw default and call parameter presence.
+Empty defaults with an omitted call preserve an old query; an explicit empty call
+removes it. Requests appends encoded parameters to an existing query; HTTPX
 replaces it, including with an empty parameter set. Dynamic parameters require a
 typed full-URL resolver entry instead of dropping the query, and base-only
 evidence or contradictory resolver entries cannot satisfy a parameterized URL.

@@ -20138,6 +20138,8 @@ def test_clang_public_declarations_preserve_complete_multiline_macros():
         b"#endif\n"
         b"/* leading */ #define LEADING 1\n"
         b"# /* first\nsecond */ define /* name */ WRAPPED(x) \\\n ((x)+1)\n"
+        b"/* # */ #define VALUE 1\n"
+        b"/* first #\nsecond # */ #define MULTI_HASH(x) \\\n ((x)+1)\n"
     )
     declarations = _clang_public_declarations("probe.h", content, clang, [])
     macros = {item["name"]: item for item in declarations if item["kind"] == "MacroDefinition"}
@@ -20155,6 +20157,15 @@ def test_clang_public_declarations_preserve_complete_multiline_macros():
     wrapped_offset = content.index(b"# /* first")
     assert macros["WRAPPED"]["offset"] == wrapped_offset
     assert macros["WRAPPED"]["declaration"] == "# /* first\nsecond */ define /* name */ WRAPPED(x) \\\n ((x)+1)\n"
+    assert macros["VALUE"]["offset"] == content.index(b"#define VALUE")
+    assert macros["VALUE"]["declaration"] == "#define VALUE 1\n"
+    isolated = _clang_public_declarations("hash.h", b"/* # */ #define VALUE 1\n", clang, [])
+    isolated_macro = next(item for item in isolated if item["name"] == "VALUE")
+    assert isolated_macro["offset"] == 8
+    assert isolated_macro["declaration"] == "#define VALUE 1\n"
+    multi_hash_offset = content.index(b"#define MULTI_HASH")
+    assert macros["MULTI_HASH"]["offset"] == multi_hash_offset
+    assert macros["MULTI_HASH"]["declaration"] == "#define MULTI_HASH(x) \\\n ((x)+1)\n"
 
     root = Path(__file__).resolve().parents[2]
     buffer_path = root / "includes/nvbufsurface.h"
@@ -21766,7 +21777,7 @@ def _python_huggingface_file_asset(path, url, revision):
 
 
 def _python_openclip_config_asset(path, url, revision):
-    path.write_bytes(b"{}\n")
+    path.write_bytes(b'{"model_cfg":{"embed_dim":1,"vision_cfg":{},"text_cfg":{}}}\n')
     digest = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
     return {
         "path": str(path), "kind": "file", "digest": digest, "source_path": "fetch.py", "revision": revision,
@@ -22925,6 +22936,27 @@ def test_openclip_tokenizer_kwargs_revision_precedence_and_immutability(tmp_path
     assert local_caller[0]["revision"] == caller_revision
     assert local_caller[0]["url"] == caller_url
 
+    for index, invalid_revision in enumerate((None, "", 3333)):
+        invalid_source = f"import open_clip\nopen_clip.get_tokenizer('hf-hub:apple/model', revision={invalid_revision!r})\n"
+        arguments, _ = case(f"invalid-{index}", invalid_source, {"revision": sealed_tokenizer_revision})
+        with pytest.raises(ParityError, match="invalid OpenCLIP tokenizer revision"):
+            _source_inventory(**arguments)
+
+        local_source = (
+            "import open_clip\nopen_clip.add_model_config('configs')\n"
+            f"open_clip.get_tokenizer('LOCAL', revision={invalid_revision!r})\n"
+        )
+        local_root = tmp_path / f"local-invalid-{index}"
+        local_root.mkdir()
+        _, local_invalid = _python_dynamic_inventory("fetch.py", local_source, openclip_config_reader=local_reader)
+        arguments = _python_source_inventory_arguments(local_root, local_source, {"configs/LOCAL.json": json.dumps(local_document).encode()})
+        arguments["resolved_revisions"] = {local_invalid[0]["resolution_key"]: resolver_revision}
+        local_asset = _snapshot_release_asset("local-resolver.py", local_root / "resolver", {"tokenizer.json": b"{}\n"})
+        local_asset["revision"] = resolver_revision
+        arguments["offline_assets"] = {resolver_url: local_asset}
+        with pytest.raises(ParityError, match="invalid OpenCLIP tokenizer revision"):
+            _source_inventory(**arguments)
+
 
 def test_openclip_dynamic_model_names_require_typed_resolution(tmp_path):
     revision = "1" * 40
@@ -23298,6 +23330,59 @@ def test_openclip_local_dir_text_tower_uses_sealed_config(tmp_path):
     missing_arguments = _python_source_inventory_arguments(tmp_path / "missing", missing_source)
     with pytest.raises(ParityError, match="unresolved OpenCLIP local model"):
         _source_inventory(**missing_arguments)
+
+
+def test_openclip_local_dir_requires_model_cfg_wrapper(tmp_path):
+    source = "import open_clip\nopen_clip.create_model('local-dir:./local')\n"
+    wrapped_document = {
+        "model_cfg": {
+            "embed_dim": 8,
+            "vision_cfg": {},
+            "text_cfg": {"hf_model_name": "org/text-tower"},
+        },
+    }
+    wrapped_root = tmp_path / "wrapped"
+    wrapped_root.mkdir()
+    wrapped_arguments = _python_source_inventory_arguments(wrapped_root, source, {"local/open_clip_config.json": json.dumps(wrapped_document).encode()})
+    with pytest.raises(ParityError, match="mutable or unresolved Hugging Face revision"):
+        _source_inventory(**wrapped_arguments)
+
+    bare_document = wrapped_document["model_cfg"]
+    bare_root = tmp_path / "bare"
+    bare_root.mkdir()
+    bare_arguments = _python_source_inventory_arguments(bare_root, source, {"local/open_clip_config.json": json.dumps(bare_document).encode()})
+    with pytest.raises(ParityError, match="unresolved OpenCLIP local model"):
+        _source_inventory(**bare_arguments)
+
+    reader = lambda location: json.dumps(bare_document).encode()
+    registered_source = "import open_clip\nopen_clip.add_model_config('configs')\nopen_clip.create_model('LOCAL')\n"
+    _, registered = _python_dynamic_inventory(
+        "fetch.py", registered_source,
+        openclip_config_reader=reader, openclip_directory_reader=lambda location: [],
+    )
+    assert [download["api"] for download in registered] == ["AutoConfig.from_pretrained", "AutoModel.from_pretrained"]
+
+    hf_source = "import open_clip\nopen_clip.create_model_from_pretrained('hf-hub:apple/model')\n"
+    config_revision = "1" * 40
+    config_url = f"https://huggingface.co/apple/model/resolve/{config_revision}/open_clip_config.json"
+    hf_root = tmp_path / "hf-bare"
+    hf_root.mkdir()
+    hf_arguments = _python_source_inventory_arguments(hf_root, hf_source)
+    _, downloads = _python_dynamic_inventory("fetch.py", hf_source)
+    config_key = downloads[0]["resolution_key"]
+    hf_arguments["resolved_revisions"] = {config_key: config_revision}
+    config_asset = hf_root / "open_clip_config.json"
+    config_asset.write_text(json.dumps(bare_document))
+    config_digest = "sha256:" + hashlib.sha256(config_asset.read_bytes()).hexdigest()
+    hf_arguments["offline_assets"] = {
+        config_url: {
+            "path": str(config_asset), "kind": "file", "digest": config_digest, "source_path": "fetch.py",
+            "revision": config_revision,
+            "members": [{"path": "open_clip_config.json", "type": "file", "digest": config_digest, "exports": [], "dynamic": []}],
+        },
+    }
+    with pytest.raises(ParityError, match="invalid OpenCLIP model config"):
+        _source_inventory(**hf_arguments)
 
 
 def test_openclip_local_dir_checkpoint_preferences_and_text_state(tmp_path):
@@ -25293,14 +25378,63 @@ def test_http_params_use_original_url_with_single_client_construction(tmp_path):
             f"session_prepared = session.prepare_request(requests.Request('GET', {base!r}, params={params!r}))\n"
             "session.send(session_prepared)\n"
         )
+        requests_prepared = requests.Request("GET", base, params=params).prepare().url
         expected.extend([
-            str(httpx.Request("GET", base, params=params).url),
-            requests.Request("GET", base, params=params).prepare().url,
-        ] * 3)
+            str(httpx.get(base, params=params).url), requests_prepared,
+            str(httpx.Request("GET", base, params=params).url), requests_prepared,
+            str(httpx.Client().build_request("GET", base, params=params).url), requests_prepared,
+        ])
     _, downloads = _python_dynamic_inventory("fetch.py", source)
     assert [download["url"] for download in downloads] == expected
-    assert downloads[0]["url"] == "http://example.com:80/b"
+    assert downloads[0]["url"] == "http://example.com/b"
     assert downloads[1]["url"] == "http://example.com:80/b"
+
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, expected)
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{url}" for url in set(expected)}
+
+
+def test_httpx_client_and_direct_request_semantics(tmp_path):
+    import httpx
+
+    base = "HTTP://EXAMPLE.COM:80/a/../b?old=1"
+    source = (
+        "import httpx\n"
+        f"httpx.get({base!r}, params={{'q': 'x y'}})\n"
+        f"direct = httpx.Request('GET', {base!r}, params={{'q': 'x y'}})\n"
+        "client = httpx.Client()\n"
+        "client.send(direct)\n"
+        f"built = client.build_request('GET', {base!r}, params={{'q': 'x y'}})\n"
+        "client.send(built)\n"
+    )
+    expected = [
+        str(httpx.get(base, params={"q": "x y"}).url),
+        str(httpx.Request("GET", base, params={"q": "x y"}).url),
+        str(httpx.Client().build_request("GET", base, params={"q": "x y"}).url),
+    ]
+    omit = object()
+    for default, call in (
+        (None, omit),
+        (None, None),
+        (None, {}),
+        ({}, omit),
+        ({}, {}),
+        ({"d": "1"}, omit),
+        ({"d": "1"}, {}),
+        ({"d": "1"}, {"q": "x y"}),
+    ):
+        argument = "" if call is omit else f", params={call!r}"
+        source += f"client = httpx.Client(params={default!r})\nclient.get({base!r}{argument})\n"
+        expected.append(str(httpx.Client(params=default).build_request("GET", base, params=None if call is omit else call).url))
+    _, downloads = _python_dynamic_inventory("fetch.py", source)
+    assert [download["url"] for download in downloads] == expected
+    assert downloads[0]["url"] == "http://example.com/b?q=x+y"
+    assert downloads[1]["url"] == "http://example.com:80/b?q=x+y"
+    assert downloads[2]["url"] == "http://example.com/b?q=x+y"
 
     arguments = _python_source_inventory_arguments(tmp_path, source)
     arguments["offline_assets"] = _python_offline_assets(tmp_path, expected)
