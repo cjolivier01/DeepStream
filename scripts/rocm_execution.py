@@ -3,7 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ast
+import ctypes
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -12,11 +14,25 @@ import shlex
 import stat
 import subprocess
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-EXECUTION_SCHEMA_VERSION = 2
+EXECUTION_SCHEMA_VERSION = 3
+EXECUTION_IMAGE_SCHEMA = "deepstream-rocm-sealed-execution-v1"
+SYSCALL_POLICY_SCHEMA = "deepstream-rocm-io-uring-seccomp-v1"
+ACTIVITY_TRACE_SCHEMA = "deepstream-rocm-activity-trace-v2"
 ACTIVITY_TRACE_SYSCALLS = "%file,process,unshare,fchdir,fchmod,fchown,ftruncate,fstat,getdents,getdents64,utimensat,futimesat,access,faccessat,faccessat2,readlink,readlinkat,close,close_range,dup,dup2,dup3,fcntl,fsetxattr,fremovexattr"
+_IO_URING_SYSCALLS = ("io_uring_setup", "io_uring_enter", "io_uring_register")
+_MFD_CLOEXEC = 0x0001
+_MFD_ALLOW_SEALING = 0x0002
+_F_ADD_SEALS = 1033
+_F_GET_SEALS = 1034
+_F_SEAL_SEAL = 0x0001
+_F_SEAL_WRITE = 0x0002
+_F_SEAL_GROW = 0x0004
+_F_SEAL_SHRINK = 0x0008
+_REQUIRED_SEALS = _F_SEAL_SEAL | _F_SEAL_WRITE | _F_SEAL_GROW | _F_SEAL_SHRINK
 
 
 def canonical_digest(value: Any) -> str:
@@ -68,6 +84,523 @@ def resolve_executable(executable: str, cwd: Path, environment: dict[str, str]) 
     if permission_denied:
         raise PermissionError(errno.EACCES, "executable is not a regular executable file", executable)
     raise FileNotFoundError(errno.ENOENT, "executable not found using execvp PATH semantics", executable)
+
+
+@dataclass
+class _SealedImage:
+    fd: int
+    evidence: dict[str, Any]
+
+    @property
+    def descriptor_path(self) -> str:
+        return self.evidence["memfd"]["descriptor_path"]
+
+    @property
+    def source_path(self) -> str:
+        return self.evidence["source"]["path"]
+
+
+@dataclass
+class _PreparedExecutionImage:
+    images: list[_SealedImage]
+    final_image: _SealedImage
+    actual_argv: list[str]
+    evidence: dict[str, Any]
+
+
+def _fd_digest(descriptor: int) -> str:
+    digest = hashlib.sha256()
+    offset = 0
+    while True:
+        chunk = os.pread(descriptor, 1024 * 1024, offset)
+        if not chunk:
+            break
+        digest.update(chunk)
+        offset += len(chunk)
+    return "sha256:" + digest.hexdigest()
+
+
+def _memfd_create(name: str) -> int:
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    try:
+        create = libc.memfd_create
+    except AttributeError as error:
+        raise ValueError("memfd_create is required for sealed execution") from error
+    create.argtypes = [ctypes.c_char_p, ctypes.c_uint]
+    create.restype = ctypes.c_int
+    descriptor = create(name.encode()[:200], _MFD_CLOEXEC | _MFD_ALLOW_SEALING)
+    if descriptor < 0:
+        error_number = ctypes.get_errno()
+        raise OSError(error_number, "memfd_create failed for sealed execution")
+    return descriptor
+
+
+def _seal_executable(path: Path, role: str) -> _SealedImage:
+    source_path = Path(path).resolve(strict=True)
+    if not source_path.is_file() or not os.access(source_path, os.X_OK):
+        raise PermissionError(errno.EACCES, "sealed execution source is not a regular executable", str(source_path))
+    before = source_path.stat()
+    source_fd = None
+    memfd = None
+    try:
+        source_fd = os.open(source_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        source_stat = os.fstat(source_fd)
+        if not stat.S_ISREG(source_stat.st_mode):
+            raise ValueError(f"sealed execution source is not regular: {source_path}")
+        if (source_stat.st_dev, source_stat.st_ino) != (before.st_dev, before.st_ino):
+            raise ValueError(f"executable changed while opening for sealed execution: {source_path}")
+        memfd = _memfd_create(f"rocm-{role}")
+        source_digest = hashlib.sha256()
+        copied = 0
+        while True:
+            chunk = os.read(source_fd, 1024 * 1024)
+            if not chunk:
+                break
+            source_digest.update(chunk)
+            copied += len(chunk)
+            remaining = memoryview(chunk)
+            while remaining:
+                written = os.write(memfd, remaining)
+                remaining = remaining[written:]
+        after_copy = os.fstat(source_fd)
+        before_identity = (source_stat.st_dev, source_stat.st_ino, source_stat.st_size, source_stat.st_mtime_ns, source_stat.st_ctime_ns)
+        after_identity = (after_copy.st_dev, after_copy.st_ino, after_copy.st_size, after_copy.st_mtime_ns, after_copy.st_ctime_ns)
+        if copied != source_stat.st_size or before_identity != after_identity:
+            raise ValueError(f"executable changed while copying for sealed execution: {source_path}")
+        confirmed = source_path.stat()
+        if (confirmed.st_dev, confirmed.st_ino) != (source_stat.st_dev, source_stat.st_ino):
+            raise ValueError(f"executable path changed during sealed execution copy: {source_path}")
+        mode = (stat.S_IMODE(source_stat.st_mode) & 0o777) | 0o500
+        os.fchmod(memfd, mode)
+        fcntl.fcntl(memfd, _F_ADD_SEALS, _REQUIRED_SEALS)
+        seals = fcntl.fcntl(memfd, _F_GET_SEALS)
+        if seals & _REQUIRED_SEALS != _REQUIRED_SEALS:
+            raise ValueError(f"required memfd seals were not installed for {source_path}")
+        sealed_stat = os.fstat(memfd)
+        sealed_digest = _fd_digest(memfd)
+        copied_digest = "sha256:" + source_digest.hexdigest()
+        if sealed_stat.st_size != copied or sealed_digest != copied_digest:
+            raise ValueError(f"sealed executable readback mismatch for {source_path}")
+        prefix = os.pread(memfd, 4, 0)
+        kind = "elf" if prefix == b"\x7fELF" else "shebang" if prefix.startswith(b"#!") else "unsupported"
+        if kind == "unsupported":
+            raise ValueError(f"unsupported executable image format for sealed execution: {source_path}")
+        evidence = {
+            "role": role,
+            "kind": kind,
+            "source": {
+                "path": str(source_path),
+                "digest": copied_digest,
+                "device": source_stat.st_dev,
+                "inode": source_stat.st_ino,
+                "mode": stat.S_IMODE(source_stat.st_mode),
+                "size": source_stat.st_size,
+            },
+            "memfd": {
+                "descriptor_path": f"/proc/self/fd/{memfd}",
+                "proc_link": os.readlink(f"/proc/self/fd/{memfd}"),
+                "digest": sealed_digest,
+                "device": sealed_stat.st_dev,
+                "inode": sealed_stat.st_ino,
+                "mode": stat.S_IMODE(sealed_stat.st_mode),
+                "size": sealed_stat.st_size,
+                "seals": seals,
+                "required_seals": _REQUIRED_SEALS,
+                "seal_names": ["F_SEAL_SEAL", "F_SEAL_WRITE", "F_SEAL_GROW", "F_SEAL_SHRINK"],
+            },
+        }
+        return _SealedImage(memfd, evidence)
+    except Exception:
+        if memfd is not None:
+            os.close(memfd)
+        raise
+    finally:
+        if source_fd is not None:
+            os.close(source_fd)
+
+
+def _shebang_declaration(image: _SealedImage) -> tuple[str, str | None]:
+    data = os.pread(image.fd, 257, 0)
+    newline = data.find(b"\n")
+    if newline < 0:
+        if len(data) > 256:
+            raise ValueError(f"shebang declaration exceeds the kernel buffer: {image.source_path}")
+        line = data[2:]
+    else:
+        if newline + 1 > 256:
+            raise ValueError(f"shebang declaration exceeds the kernel buffer: {image.source_path}")
+        line = data[2:newline]
+    if b"\0" in line or b"\r" in line:
+        raise ValueError(f"unsupported NUL or carriage return in shebang: {image.source_path}")
+    try:
+        declaration = line.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"non-UTF-8 shebang is unsupported: {image.source_path}") from error
+    declaration = declaration.lstrip(" \t")
+    match = re.match(r"([^ \t]+)(?:[ \t]+(.*))?$", declaration)
+    if match is None:
+        raise ValueError(f"empty shebang interpreter: {image.source_path}")
+    interpreter = match.group(1)
+    optional = match.group(2)
+    optional = optional.strip(" \t") if optional is not None else None
+    if not Path(interpreter).is_absolute():
+        raise ValueError(f"shebang interpreter must be absolute: {image.source_path}")
+    return interpreter, optional or None
+
+
+def _image_reference(image: _SealedImage) -> dict[str, Any]:
+    return {
+        "role": image.evidence["role"],
+        "kind": image.evidence["kind"],
+        "source_path": image.source_path,
+        "source_digest": image.evidence["source"]["digest"],
+        "sealed_digest": image.evidence["memfd"]["digest"],
+        "sealed_device": image.evidence["memfd"]["device"],
+        "sealed_inode": image.evidence["memfd"]["inode"],
+        "descriptor_path": image.descriptor_path,
+        "proc_link": image.evidence["memfd"]["proc_link"],
+    }
+
+
+def _prepare_execution_image(executable_path: Path, arguments: list[str], cwd: Path, environment: dict[str, str]) -> _PreparedExecutionImage:
+    images: list[_SealedImage] = []
+    chain = []
+    actual_argv = list(arguments)
+    try:
+        current = _seal_executable(executable_path, "logical_executable")
+        images.append(current)
+        while current.evidence["kind"] == "shebang":
+            if len(chain) >= 4:
+                raise ValueError("shebang interpreter recursion exceeds four scripts")
+            interpreter, optional = _shebang_declaration(current)
+            interpreter_path = resolve_executable(interpreter, cwd, environment)
+            following = _seal_executable(interpreter_path, "shebang_interpreter")
+            images.append(following)
+            chain.append({
+                "script_path": current.source_path,
+                "script_digest": current.evidence["source"]["digest"],
+                "script_sealed_digest": current.evidence["memfd"]["digest"],
+                "interpreter_argument": interpreter,
+                "interpreter_path": following.source_path,
+                "interpreter_digest": following.evidence["source"]["digest"],
+                "interpreter_sealed_digest": following.evidence["memfd"]["digest"],
+                "optional_argument": optional,
+            })
+            actual_argv = [
+                interpreter,
+                *([optional] if optional is not None else []),
+                current.descriptor_path,
+                *actual_argv[1:],
+            ]
+            current = following
+        evidence = {
+            "schema": EXECUTION_IMAGE_SCHEMA,
+            "mechanism": "memfd_create-copy-readback-F_ADD_SEALS-exec-by-inherited-descriptor",
+            "images": [image.evidence for image in images],
+            "shebang_chain": chain,
+            "final_process_image": {
+                **_image_reference(current),
+                "process_image_role": "shebang_interpreter" if chain else "executable",
+            },
+            "actual_executable": current.descriptor_path,
+            "actual_argv": actual_argv,
+            "logical_argv": list(arguments),
+            "logical_argv0": arguments[0],
+            "actual_argv0": actual_argv[0],
+            "inherited_image_descriptors": [image.fd for image in images],
+        }
+        return _PreparedExecutionImage(images, current, actual_argv, evidence)
+    except Exception:
+        for image in images:
+            os.close(image.fd)
+        raise
+
+
+@dataclass
+class _SeccompPolicy:
+    library: Any
+    libc: Any
+    context: int | None
+    evidence: dict[str, Any]
+
+    def release(self) -> None:
+        if self.context is not None:
+            self.library.seccomp_release(self.context)
+            self.context = None
+
+    def install(self, report_descriptor: int) -> None:
+        result = self.library.seccomp_load(self.context)
+        if result != 0:
+            error_number = -result if result < 0 else ctypes.get_errno()
+            raise OSError(error_number, f"seccomp_load failed for {SYSCALL_POLICY_SCHEMA}")
+        mode = self.libc.prctl(21, 0, 0, 0, 0)
+        no_new_privs = self.libc.prctl(39, 0, 0, 0, 0)
+        if mode != 2 or no_new_privs != 1:
+            raise OSError(errno.EPERM, f"seccomp installation could not be confirmed: mode={mode} no_new_privs={no_new_privs}")
+        report = {
+            "schema": "deepstream-rocm-seccomp-child-report-v1",
+            "pid": os.getpid(),
+            "policy_digest": self.evidence["policy_digest"],
+            "seccomp_mode": mode,
+            "no_new_privs": no_new_privs,
+        }
+        payload = json.dumps(report, sort_keys=True, separators=(",", ":")).encode()
+        remaining = memoryview(payload)
+        while remaining:
+            written = os.write(report_descriptor, remaining)
+            remaining = remaining[written:]
+
+
+def _seccomp_result(result: int, operation: str) -> None:
+    if result != 0:
+        error_number = -result if result < 0 else ctypes.get_errno()
+        raise OSError(error_number, f"libseccomp {operation} failed")
+
+
+def _prepare_seccomp_policy() -> _SeccompPolicy:
+    machine = os.uname().machine.lower()
+    architecture_names = {
+        "x86_64": ("x86_64", "x86", "x32"),
+        "amd64": ("x86_64", "x86", "x32"),
+        "aarch64": ("aarch64", "arm"),
+        "arm64": ("aarch64", "arm"),
+    }.get(machine)
+    if architecture_names is None:
+        raise ValueError(f"no architecture-aware io_uring seccomp policy for {machine}")
+    library = ctypes.CDLL("libseccomp.so.2", use_errno=True)
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    try:
+        library.seccomp_init.argtypes = [ctypes.c_uint]
+        library.seccomp_init.restype = ctypes.c_void_p
+        library.seccomp_release.argtypes = [ctypes.c_void_p]
+        library.seccomp_release.restype = None
+        library.seccomp_load.argtypes = [ctypes.c_void_p]
+        library.seccomp_load.restype = ctypes.c_int
+        library.seccomp_arch_native.argtypes = []
+        library.seccomp_arch_native.restype = ctypes.c_uint
+        library.seccomp_arch_resolve_name.argtypes = [ctypes.c_char_p]
+        library.seccomp_arch_resolve_name.restype = ctypes.c_uint
+        library.seccomp_arch_add.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        library.seccomp_arch_add.restype = ctypes.c_int
+        library.seccomp_syscall_resolve_name_arch.argtypes = [ctypes.c_uint, ctypes.c_char_p]
+        library.seccomp_syscall_resolve_name_arch.restype = ctypes.c_int
+        library.seccomp_rule_add.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_uint]
+        library.seccomp_rule_add.restype = ctypes.c_int
+        library.seccomp_version.argtypes = []
+        library.seccomp_version.restype = ctypes.POINTER(type("ScmpVersion", (ctypes.Structure,), {
+            "_fields_": [("major", ctypes.c_uint), ("minor", ctypes.c_uint), ("micro", ctypes.c_uint)],
+        }))
+        libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+        libc.prctl.restype = ctypes.c_int
+    except AttributeError as error:
+        raise ValueError("the installed libseccomp lacks required APIs") from error
+
+    class DlInfo(ctypes.Structure):
+        _fields_ = [
+            ("dli_fname", ctypes.c_char_p),
+            ("dli_fbase", ctypes.c_void_p),
+            ("dli_sname", ctypes.c_char_p),
+            ("dli_saddr", ctypes.c_void_p),
+        ]
+
+    try:
+        dladdr = libc.dladdr
+    except AttributeError as error:
+        raise ValueError("dladdr is required to identify libseccomp") from error
+    dladdr.argtypes = [ctypes.c_void_p, ctypes.POINTER(DlInfo)]
+    dladdr.restype = ctypes.c_int
+    details = DlInfo()
+    if dladdr(ctypes.cast(library.seccomp_init, ctypes.c_void_p), ctypes.byref(details)) == 0 or not details.dli_fname:
+        raise ValueError("could not establish the loaded libseccomp path")
+    library_path = Path(os.fsdecode(details.dli_fname)).resolve(strict=True)
+    version_pointer = library.seccomp_version()
+    if not version_pointer:
+        raise ValueError("could not establish the loaded libseccomp version")
+    version = version_pointer.contents
+
+    context = library.seccomp_init(0x7FFF0000)
+    if not context:
+        error_number = ctypes.get_errno()
+        raise OSError(error_number, "libseccomp seccomp_init failed")
+    policy = _SeccompPolicy(library, libc, context, {})
+    try:
+        native = library.seccomp_arch_native()
+        architectures = []
+        seen = set()
+        for index, name in enumerate(architecture_names):
+            token = library.seccomp_arch_resolve_name(name.encode())
+            if token == 0 or token in seen:
+                raise ValueError(f"libseccomp cannot resolve required architecture {name}")
+            if index == 0 and token != native:
+                raise ValueError(f"libseccomp native architecture mismatch: {name}")
+            if index > 0:
+                _seccomp_result(library.seccomp_arch_add(context, token), f"seccomp_arch_add({name})")
+            seen.add(token)
+            syscalls = []
+            for syscall_name in _IO_URING_SYSCALLS:
+                resolved_number = library.seccomp_syscall_resolve_name_arch(token, syscall_name.encode())
+                if resolved_number < 0:
+                    raise ValueError(f"libseccomp cannot resolve {syscall_name} for {name}")
+                rule_number = resolved_number & ~0x40000000 if name == "x32" else resolved_number
+                _seccomp_result(
+                    library.seccomp_rule_add(context, 0x00050000 | errno.EPERM, rule_number, 0),
+                    f"seccomp_rule_add({name}, {syscall_name})",
+                )
+                syscalls.append({
+                    "name": syscall_name,
+                    "resolved_number": resolved_number,
+                    "rule_number": rule_number,
+                })
+            architectures.append({"name": name, "token": f"0x{token:08x}", "syscalls": syscalls})
+        policy.evidence = {
+            "schema": SYSCALL_POLICY_SCHEMA,
+            "backend": "libseccomp",
+            "default_action": "SCMP_ACT_ALLOW",
+            "denial_action": "SCMP_ACT_ERRNO(EPERM)",
+            "denied_errno": errno.EPERM,
+            "denied_syscalls": list(_IO_URING_SYSCALLS),
+            "architectures": architectures,
+            "library": {
+                "soname": "libseccomp.so.2",
+                "path": str(library_path),
+                "digest": file_digest(library_path),
+                "version": {"major": version.major, "minor": version.minor, "micro": version.micro},
+            },
+            "load_api": "seccomp_load",
+            "load_location": "Popen.preexec_fn before exec",
+            "no_new_privs_required": True,
+            "expected_seccomp_mode": 2,
+            "inherited_by": "exec-and-all-descendants",
+            "target_environment_can_disable": False,
+        }
+        policy.evidence["policy_digest"] = canonical_digest(policy.evidence)
+        return policy
+    except Exception:
+        policy.release()
+        raise
+
+
+def _read_policy_report(descriptor: int, policy_digest: str, process_id: int) -> dict[str, Any]:
+    chunks = []
+    size = 0
+    while True:
+        chunk = os.read(descriptor, 4096)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        size += len(chunk)
+        if size > 16384:
+            raise ValueError("oversized seccomp child report")
+    try:
+        report = json.loads(b"".join(chunks))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("invalid seccomp child report") from error
+    expected = {
+        "schema": "deepstream-rocm-seccomp-child-report-v1",
+        "pid": process_id,
+        "policy_digest": policy_digest,
+        "seccomp_mode": 2,
+        "no_new_privs": 1,
+    }
+    if report != expected:
+        raise ValueError(f"seccomp child report mismatch: {report!r} != {expected!r}")
+    return report
+
+
+def _proc_policy_status(pid: int) -> dict[str, Any]:
+    path = Path(f"/proc/{pid}/status")
+    try:
+        fields = {}
+        for line in path.read_text().splitlines():
+            if ":" in line:
+                key, value = line.split(":", 1)
+                fields[key] = value.strip()
+        result = {
+            "available": True,
+            "seccomp_mode": int(fields["Seccomp"]),
+            "no_new_privs": int(fields["NoNewPrivs"]),
+            "filter_count": int(fields["Seccomp_filters"]) if "Seccomp_filters" in fields else None,
+        }
+        result["matches_policy"] = result["seccomp_mode"] == 2 and result["no_new_privs"] == 1
+        return result
+    except (OSError, KeyError, ValueError) as error:
+        return {"available": False, "error": f"{type(error).__name__}: {error}", "matches_policy": None}
+
+
+def _observe_process_image(pid: int, image: _SealedImage) -> dict[str, Any]:
+    expected = _image_reference(image)
+    path = f"/proc/{pid}/exe"
+    observation = {
+        "schema": "deepstream-rocm-process-image-observation-v1",
+        "pid": pid,
+        "proc_path": path,
+        "expected": expected,
+    }
+    descriptor = None
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        metadata = os.fstat(descriptor)
+        observed = {
+            "device": metadata.st_dev,
+            "inode": metadata.st_ino,
+            "size": metadata.st_size,
+            "digest": _fd_digest(descriptor),
+            "proc_link": os.readlink(path),
+        }
+        observation["available"] = True
+        observation["observed"] = observed
+        observation["matches_expected"] = (
+            (metadata.st_dev, metadata.st_ino) == (expected["sealed_device"], expected["sealed_inode"])
+            and observed["digest"] == expected["sealed_digest"]
+            and observed["proc_link"] == expected["proc_link"]
+        )
+    except OSError as error:
+        observation["available"] = False
+        observation["matches_expected"] = None
+        observation["error"] = f"{type(error).__name__}: {error}"
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+    return observation
+
+
+def _activity_initial_image(path: Path, expected_descriptor: str, expected_source: str) -> dict[str, Any]:
+    pending = None
+    for original_line in Path(path).read_text().splitlines():
+        prefix = re.match(r"^\[pid\s+(\d+)\]\s+(.+)$", original_line)
+        line = f"{prefix.group(1)} {prefix.group(2)}" if prefix else original_line
+        unfinished = re.match(r'^(\d+)\s+execve\("((?:\\.|[^"\\])*)".*<unfinished \.\.\.>$', line)
+        if unfinished is not None:
+            if pending is not None:
+                raise ValueError("interleaved initial activity execve")
+            pending = (unfinished.group(1), _trace_string(unfinished.group(2)))
+            if pending[1] != expected_descriptor:
+                raise ValueError(f"activity initial executable mismatch: {pending[1]} != {expected_descriptor}")
+            continue
+        resumed = re.match(r"^(\d+)\s+<\.\.\.\s+execve\s+resumed>.*\s+=\s+(.+)$", line)
+        if resumed is not None:
+            if pending is None or pending[0] != resumed.group(1) or resumed.group(2) != "0":
+                raise ValueError("initial activity execve did not complete successfully")
+            observation = {
+                "schema": "deepstream-rocm-activity-execution-identity-v1",
+                "observed": True,
+                "pid": int(pending[0]),
+                "descriptor_path": pending[1],
+                "source_path": expected_source,
+            }
+            return observation
+        complete = re.match(r'^(\d+)\s+execve\("((?:\\.|[^"\\])*)".*\)\s+=\s+(.+)$', line)
+        if complete is not None:
+            if pending is not None or _trace_string(complete.group(2)) != expected_descriptor or complete.group(3) != "0":
+                raise ValueError("activity initial executable identity or result mismatch")
+            return {
+                "schema": "deepstream-rocm-activity-execution-identity-v1",
+                "observed": True,
+                "pid": int(complete.group(1)),
+                "descriptor_path": expected_descriptor,
+                "source_path": expected_source,
+            }
+    raise ValueError("activity trace lacks a successful initial sealed execve")
 
 
 def _container_command(value: Iterable[str] | str | None) -> tuple[str | None, list[str] | None]:
@@ -378,7 +911,6 @@ def execute(
 
     cwd = Path(cwd).resolve(strict=True)
     executable_path = resolve_executable(arguments[0], cwd, environment)
-    executable_digest = file_digest(executable_path)
     resolved_container_command, container_argv = _container_command(container_command)
     evidence_root = Path(evidence_root).resolve(strict=False)
     evidence_root.mkdir(parents=True, exist_ok=True)
@@ -387,170 +919,297 @@ def execute(
     stderr_path = evidence_root / f"{file_identity}.stderr"
     invocation_path = evidence_root / f"{file_identity}.invocation.json"
     terminal_path = evidence_root / f"{file_identity}.terminal.json"
-    launch_arguments = arguments
-    launch_executable = executable_path
-    trace = None
-    if activity_trace:
-        tracer = Path("/usr/bin/strace").resolve(strict=True)
-        trace_path = evidence_root / f"{file_identity}.activity.strace"
-        trace_arguments = [
-            str(tracer), "-f", "-qq", "-s", "4096", "-e", f"trace={ACTIVITY_TRACE_SYSCALLS}",
-            "-o", str(trace_path), "--", *arguments,
-        ]
-        snapshot_paths = [executable_path, tracer]
-        if "/" in arguments[0]:
-            invoked = Path(arguments[0])
-            snapshot_paths.append(invoked if invoked.is_absolute() else cwd / invoked)
-        else:
-            snapshot_paths.extend(
-                Path(directory or ".") / arguments[0] if Path(directory or ".").is_absolute() else cwd / (directory or ".") / arguments[0]
-                for directory in environment.get("PATH", os.defpath).split(os.pathsep)
-            )
-        snapshot_paths.extend(Path(argument) for argument in arguments[1:] if Path(argument).is_absolute() and os.path.lexists(argument))
-        search_paths = activity_search_paths(cwd, environment)
-        symlinks, symlink_inodes, non_symlinks, sealed_directories = _activity_symlink_snapshot(cwd, snapshot_paths, search_paths)
-        trace = {
-            "schema": "deepstream-rocm-activity-trace-v1",
-            "tool_path": str(tracer),
-            "tool_digest": file_digest(tracer),
-            "path": str(trace_path),
-            "argv": trace_arguments,
-            "symlinks": symlinks,
-            "symlink_inodes": symlink_inodes,
-            "non_symlinks": non_symlinks,
-            "sealed_directories": sealed_directories,
-            "inherited_descriptors": {
+    prepared = None
+    tracer_image = None
+    policy = None
+    report_read = None
+    report_write = None
+    images = []
+    try:
+        prepared = _prepare_execution_image(executable_path, arguments, cwd, environment)
+        images.extend(prepared.images)
+        executable_digest = prepared.images[0].evidence["source"]["digest"]
+        launch_arguments = prepared.actual_argv
+        launch_executable = prepared.final_image.descriptor_path
+        trace = None
+        if activity_trace:
+            tracer = Path("/usr/bin/strace").resolve(strict=True)
+            tracer_image = _seal_executable(tracer, "activity_tracer")
+            if tracer_image.evidence["kind"] != "elf":
+                raise ValueError("activity tracer must be a physical ELF")
+            images.append(tracer_image)
+            trace_path = evidence_root / f"{file_identity}.activity.strace"
+            trace_arguments = [
+                str(tracer), "-f", "-qq", "-s", "4096", "-e", f"trace={ACTIVITY_TRACE_SYSCALLS}",
+                "-o", str(trace_path), f"--argv0={prepared.actual_argv[0]}", "--",
+                prepared.final_image.descriptor_path, *prepared.actual_argv[1:],
+            ]
+            snapshot_paths = [Path(image.source_path) for image in images]
+            if "/" in arguments[0]:
+                invoked = Path(arguments[0])
+                snapshot_paths.append(invoked if invoked.is_absolute() else cwd / invoked)
+            else:
+                snapshot_paths.extend(
+                    Path(directory or ".") / arguments[0] if Path(directory or ".").is_absolute() else cwd / (directory or ".") / arguments[0]
+                    for directory in environment.get("PATH", os.defpath).split(os.pathsep)
+                )
+            snapshot_paths.extend(Path(argument) for argument in arguments[1:] if Path(argument).is_absolute() and os.path.lexists(argument))
+            search_paths = activity_search_paths(cwd, environment)
+            symlinks, symlink_inodes, non_symlinks, sealed_directories = _activity_symlink_snapshot(cwd, snapshot_paths, search_paths)
+            inherited_descriptors = {
                 "0": {"path": "/dev/null", "directory": False, "cloexec": False},
                 "1": {"path": str(stdout_path), "directory": False, "cloexec": False},
                 "2": {"path": str(stderr_path), "directory": False, "cloexec": False},
-            },
+            }
+            for image in images:
+                inherited_descriptors[str(image.fd)] = {
+                    "path": image.source_path,
+                    "directory": False,
+                    "cloexec": False,
+                    "sealed_digest": image.evidence["memfd"]["digest"],
+                    "sealed_device": image.evidence["memfd"]["device"],
+                    "sealed_inode": image.evidence["memfd"]["inode"],
+                    "descriptor_path": image.descriptor_path,
+                    "proc_link": image.evidence["memfd"]["proc_link"],
+                }
+            trace = {
+                "schema": ACTIVITY_TRACE_SCHEMA,
+                "tool_path": str(tracer),
+                "tool_digest": tracer_image.evidence["source"]["digest"],
+                "tool_sealed_image": tracer_image.evidence,
+                "path": str(trace_path),
+                "argv": trace_arguments,
+                "logical_target_argv": arguments,
+                "target_executable": prepared.final_image.descriptor_path,
+                "target_argv": prepared.actual_argv,
+                "target_argv0_override": prepared.actual_argv[0],
+                "target_final_process_image": _image_reference(prepared.final_image),
+                "symlinks": symlinks,
+                "symlink_inodes": symlink_inodes,
+                "non_symlinks": non_symlinks,
+                "sealed_directories": sealed_directories,
+                "inherited_descriptors": inherited_descriptors,
+            }
+            launch_arguments = trace_arguments
+            launch_executable = tracer_image.descriptor_path
+
+        policy = _prepare_seccomp_policy()
+        common = {
+            "schema_version": EXECUTION_SCHEMA_VERSION,
+            "execution_id": execution_id,
+            "acceptance_run_id": acceptance_run_id,
+            "parent_execution_id": parent_execution_id,
+            "execution_backend": execution_backend,
+            "image_manifest_digest": image_manifest_digest,
+            "image_config_digest": image_config_digest,
+            "source_commit": source_commit,
+            "source_tree_digest": source_tree_digest,
+            "runner_path": str(Path(__file__).resolve()),
+            "runner_digest": file_digest(Path(__file__).resolve()),
+            "argv": arguments,
+            "command": shlex.join(arguments),
+            "executable_path": str(executable_path),
+            "executable_digest": executable_digest,
+            "execution_image": prepared.evidence,
+            "syscall_policy": policy.evidence,
+            "launch_argv": launch_arguments,
+            "launch_executable": launch_executable,
+            "launch_image_descriptors": [image.fd for image in images],
+            "cwd": str(cwd),
+            "environment": dict(sorted(environment.items())),
+            "environment_digest": canonical_digest(dict(sorted(environment.items()))),
+            "container_command": resolved_container_command,
+            "container_argv": container_argv,
+            "container_environment": dict(sorted(container_environment.items())) if container_environment is not None else None,
+            "container_working_dir": container_working_dir,
+            "container_user": container_user,
+            "runtime_identity": runtime_identity,
+            "namespace_evidence": namespace_evidence,
+            "mounts": mounts,
+            "devices": devices,
+            "stdout_path": str(stdout_path),
+            "stderr_path": str(stderr_path),
+            "activity_trace": trace,
         }
-        launch_arguments = trace_arguments
-        launch_executable = tracer
-
-    common = {
-        "schema_version": EXECUTION_SCHEMA_VERSION,
-        "execution_id": execution_id,
-        "acceptance_run_id": acceptance_run_id,
-        "parent_execution_id": parent_execution_id,
-        "execution_backend": execution_backend,
-        "image_manifest_digest": image_manifest_digest,
-        "image_config_digest": image_config_digest,
-        "source_commit": source_commit,
-        "source_tree_digest": source_tree_digest,
-        "runner_path": str(Path(__file__).resolve()),
-        "runner_digest": file_digest(Path(__file__).resolve()),
-        "argv": arguments,
-        "command": shlex.join(arguments),
-        "executable_path": str(executable_path),
-        "executable_digest": executable_digest,
-        "cwd": str(cwd),
-        "environment": dict(sorted(environment.items())),
-        "environment_digest": canonical_digest(dict(sorted(environment.items()))),
-        "container_command": resolved_container_command,
-        "container_argv": container_argv,
-        "container_environment": dict(sorted(container_environment.items())) if container_environment is not None else None,
-        "container_working_dir": container_working_dir,
-        "container_user": container_user,
-        "runtime_identity": runtime_identity,
-        "namespace_evidence": namespace_evidence,
-        "mounts": mounts,
-        "devices": devices,
-        "stdout_path": str(stdout_path),
-        "stderr_path": str(stderr_path),
-        "activity_trace": trace,
-    }
-    started_wall_ns = time.time_ns()
-    started_monotonic_ns = time.monotonic_ns()
-    invocation = {
-        **common,
-        "record_type": "invocation",
-        "started_wall_ns": started_wall_ns,
-        "started_monotonic_ns": started_monotonic_ns,
-        "recorded_before_spawn": True,
-        "stdout_digest": None,
-        "stderr_digest": None,
-    }
-
-    with stdout_path.open("wb") as stdout_stream, stderr_path.open("wb") as stderr_stream:
-        invocation_digest = _write_json(invocation_path, invocation)
-        process = None
-        process_namespaces = {}
-        process_exit_monotonic_ns = None
-        process_exit_wall_ns = None
-        observer_error = None
-        spawn_error = None
-        try:
-            process = subprocess.Popen(
-                launch_arguments,
-                executable=str(launch_executable),
-                cwd=cwd,
-                env=environment,
-                stdin=subprocess.DEVNULL,
-                stdout=stdout_stream,
-                stderr=stderr_stream,
-            )
-            if on_spawn is not None:
-                try:
-                    on_spawn(process)
-                except Exception as error:
-                    observer_error = f"{type(error).__name__}: {error}"
-                    _terminate_observed_process(process)
-            process_namespaces = _namespace_identities(process.pid)
-            returncode = process.wait()
-            process_exit_monotonic_ns = time.monotonic_ns()
-            process_exit_wall_ns = time.time_ns()
-            if observer_error is not None and returncode == 0:
-                returncode = 1
-            if on_complete is not None:
-                try:
-                    on_complete(process)
-                except Exception as error:
-                    observer_error = f"{type(error).__name__}: {error}"
-                    if returncode == 0:
-                        returncode = 1
-        except Exception as error:
-            spawn_error = f"{type(error).__name__}: {error}"
-            returncode = None
-        ended_monotonic_ns = time.monotonic_ns()
-        ended_wall_ns = time.time_ns()
-        terminal = {
+        started_wall_ns = time.time_ns()
+        started_monotonic_ns = time.monotonic_ns()
+        invocation = {
             **common,
-            "record_type": "terminal",
+            "record_type": "invocation",
             "started_wall_ns": started_wall_ns,
             "started_monotonic_ns": started_monotonic_ns,
-            "ended_wall_ns": ended_wall_ns,
-            "ended_monotonic_ns": ended_monotonic_ns,
-            "wall_duration_ns": ended_wall_ns - started_wall_ns,
-            "monotonic_duration_ns": ended_monotonic_ns - started_monotonic_ns,
-            "spawned": process is not None,
-            "process_id": process.pid if process is not None else None,
-            "process_namespaces": process_namespaces,
-            "process_exit_monotonic_ns": process_exit_monotonic_ns,
-            "process_exit_wall_ns": process_exit_wall_ns,
-            "runner_namespaces": _namespace_identities("self"),
-            "spawn_error": spawn_error,
-            "observer_error": observer_error,
-            "exit_code": returncode,
-            "signal": -returncode if returncode is not None and returncode < 0 else None,
-            "stdout_digest": file_digest(stdout_path),
-            "stderr_digest": file_digest(stderr_path),
-            "activity_trace_digest": file_digest(Path(trace["path"])) if trace is not None else None,
+            "recorded_before_spawn": True,
+            "stdout_digest": None,
+            "stderr_digest": None,
         }
-        terminal_digest = _write_json(terminal_path, terminal)
-        if spawn_error is not None:
-            raise RuntimeError(f"execution {execution_id} could not spawn; terminal evidence is {terminal_path}: {spawn_error}")
 
-    return {
-        "execution_id": execution_id,
-        "acceptance_run_id": acceptance_run_id,
-        "parent_execution_id": parent_execution_id,
-        "invocation_path": str(invocation_path),
-        "invocation_digest": invocation_digest,
-        "terminal_path": str(terminal_path),
-        "terminal_digest": terminal_digest,
-        "exit_code": returncode,
-    }
+        with stdout_path.open("wb") as stdout_stream, stderr_path.open("wb") as stderr_stream:
+            invocation_digest = _write_json(invocation_path, invocation)
+            process = None
+            process_namespaces = {}
+            process_exit_monotonic_ns = None
+            process_exit_wall_ns = None
+            observer_error = None
+            spawn_error = None
+            identity_error = None
+            process_image_observation = None
+            activity_identity = None
+            policy_observation = {
+                "schema": "deepstream-rocm-seccomp-observation-v1",
+                "policy_digest": policy.evidence["policy_digest"],
+                "child_report": None,
+                "proc_status": None,
+                "verified": False,
+            }
+            try:
+                report_read, report_write = os.pipe()
+
+                def install_policy() -> None:
+                    try:
+                        policy.install(report_write)
+                    finally:
+                        os.close(report_write)
+
+                try:
+                    process = subprocess.Popen(
+                        launch_arguments,
+                        executable=launch_executable,
+                        cwd=cwd,
+                        env=environment,
+                        stdin=subprocess.DEVNULL,
+                        stdout=stdout_stream,
+                        stderr=stderr_stream,
+                        pass_fds=(*[image.fd for image in images], report_write),
+                        preexec_fn=install_policy,
+                    )
+                finally:
+                    os.close(report_write)
+                    report_write = None
+                    policy.release()
+                try:
+                    policy_observation["child_report"] = _read_policy_report(
+                        report_read, policy.evidence["policy_digest"], process.pid,
+                    )
+                    os.close(report_read)
+                    report_read = None
+                    policy_observation["proc_status"] = _proc_policy_status(process.pid)
+                    if policy_observation["proc_status"]["matches_policy"] is False:
+                        raise ValueError("process seccomp status does not confirm the installed policy")
+                    policy_observation["verified"] = True
+                    expected_root = tracer_image if tracer_image is not None else prepared.final_image
+                    process_image_observation = _observe_process_image(process.pid, expected_root)
+                    if process_image_observation["matches_expected"] is False:
+                        process_image_observation["initial_image_confirmed"] = False
+                        if tracer_image is not None:
+                            raise ValueError("actual /proc/PID/exe does not match the sealed activity tracer")
+                    elif process_image_observation["matches_expected"] is True:
+                        process_image_observation["initial_image_confirmed"] = True
+                    else:
+                        process_image_observation["initial_image_confirmed"] = None
+                except Exception as error:
+                    identity_error = f"{type(error).__name__}: {error}"
+                    _terminate_observed_process(process)
+                if identity_error is None and on_spawn is not None:
+                    try:
+                        on_spawn(process)
+                    except Exception as error:
+                        observer_error = f"{type(error).__name__}: {error}"
+                        _terminate_observed_process(process)
+                process_namespaces = _namespace_identities(process.pid)
+                returncode = process.wait()
+                process_exit_monotonic_ns = time.monotonic_ns()
+                process_exit_wall_ns = time.time_ns()
+                if (observer_error is not None or identity_error is not None) and returncode == 0:
+                    returncode = 1
+                if on_complete is not None:
+                    try:
+                        on_complete(process)
+                    except Exception as error:
+                        observer_error = f"{type(error).__name__}: {error}"
+                        if returncode == 0:
+                            returncode = 1
+                if trace is not None and identity_error is None:
+                    try:
+                        activity_identity = _activity_initial_image(
+                            Path(trace["path"]), prepared.final_image.descriptor_path, prepared.final_image.source_path,
+                        )
+                    except Exception as error:
+                        identity_error = f"{type(error).__name__}: {error}"
+                        if returncode == 0:
+                            returncode = 1
+            except Exception as error:
+                if process is not None and process.poll() is None:
+                    _terminate_observed_process(process)
+                spawn_error = f"{type(error).__name__}: {error}"
+                returncode = None
+            ended_monotonic_ns = time.monotonic_ns()
+            ended_wall_ns = time.time_ns()
+            activity_trace_digest = None
+            if trace is not None:
+                try:
+                    activity_trace_digest = file_digest(Path(trace["path"]))
+                except (OSError, ValueError) as error:
+                    if identity_error is None:
+                        identity_error = f"{type(error).__name__}: {error}"
+                    if returncode == 0:
+                        returncode = 1
+            terminal = {
+                **common,
+                "record_type": "terminal",
+                "started_wall_ns": started_wall_ns,
+                "started_monotonic_ns": started_monotonic_ns,
+                "ended_wall_ns": ended_wall_ns,
+                "ended_monotonic_ns": ended_monotonic_ns,
+                "wall_duration_ns": ended_wall_ns - started_wall_ns,
+                "monotonic_duration_ns": ended_monotonic_ns - started_monotonic_ns,
+                "spawned": process is not None,
+                "process_id": process.pid if process is not None else None,
+                "process_namespaces": process_namespaces,
+                "process_exit_monotonic_ns": process_exit_monotonic_ns,
+                "process_exit_wall_ns": process_exit_wall_ns,
+                "runner_namespaces": _namespace_identities("self"),
+                "spawn_error": spawn_error,
+                "observer_error": observer_error,
+                "execution_identity_error": identity_error,
+                "process_image_observation": process_image_observation,
+                "activity_execution_identity": activity_identity,
+                "syscall_policy_observation": policy_observation,
+                "exit_code": returncode,
+                "signal": -returncode if returncode is not None and returncode < 0 else None,
+                "stdout_digest": file_digest(stdout_path),
+                "stderr_digest": file_digest(stderr_path),
+                "activity_trace_digest": activity_trace_digest,
+            }
+            terminal_digest = _write_json(terminal_path, terminal)
+            if spawn_error is not None:
+                raise RuntimeError(f"execution {execution_id} could not spawn; terminal evidence is {terminal_path}: {spawn_error}")
+            if identity_error is not None:
+                raise RuntimeError(f"execution {execution_id} identity could not be established; terminal evidence is {terminal_path}: {identity_error}")
+
+        return {
+            "execution_id": execution_id,
+            "acceptance_run_id": acceptance_run_id,
+            "parent_execution_id": parent_execution_id,
+            "invocation_path": str(invocation_path),
+            "invocation_digest": invocation_digest,
+            "terminal_path": str(terminal_path),
+            "terminal_digest": terminal_digest,
+            "exit_code": returncode,
+        }
+    finally:
+        for descriptor in (report_read, report_write):
+            if descriptor is not None:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+        if policy is not None:
+            policy.release()
+        for image in images:
+            try:
+                os.close(image.fd)
+            except OSError:
+                pass
 
 
 def _trace_string(value: str) -> str:
@@ -832,6 +1491,22 @@ def read_activity_trace(
             raise ValueError("RESOLVE_IN_ROOT and RESOLVE_BENEATH are mutually exclusive")
         if no_xdev:
             raise ValueError("RESOLVE_NO_XDEV requires mount identity evidence")
+        proc_descriptor_match = re.fullmatch(r"/proc/+(?:self|(\d+))/+fd/+(\d+)", value)
+        if proc_descriptor_match:
+            proc_pid = proc_descriptor_match.group(1) or pid
+            descriptor_number = int(proc_descriptor_match.group(2))
+            entry = descriptor_tables.get(proc_pid, {}).get(descriptor_number)
+            if entry is None or entry["path"] is None:
+                raise ValueError(f"unresolved proc descriptor target in activity trace: {value}")
+            if syscall in {"readlink", "readlinkat"}:
+                if len(strings) < 2 or not strings[1]:
+                    raise ValueError(f"unresolved proc descriptor readlink target in activity trace: {value}")
+                returned_target = _trace_string(strings[1])
+                if entry.get("proc_link") is not None and returned_target != entry["proc_link"]:
+                    raise ValueError(f"proc descriptor target changed unexpectedly in activity trace: {value}")
+            elif no_magiclinks:
+                raise ValueError("magic-link traversal is disabled by openat2")
+            value = entry["path"]
         proc_match = re.fullmatch(r"/proc/+(?:self|(\d+))/+exe", value)
         if proc_match and (not preserve_final or syscall in {"readlink", "readlinkat"}):
             if no_magiclinks:
@@ -1375,7 +2050,12 @@ def read_activity_trace(
             entry = descriptor_tables[pid].get(int(source_match.group(1)))
             if entry is None:
                 raise ValueError(f"unresolved descriptor duplication for PID {pid}: {arguments}")
+            source_number = int(source_match.group(1))
             result_number = returned_descriptor(result)
+            if syscall == "dup2" and len(fields) > 1 and fields[1].strip() == str(source_number):
+                if result_number != source_number:
+                    raise ValueError(f"dup2 returned an unexpected descriptor for PID {pid}: {arguments}")
+                continue
             advance_descriptor_generation(descriptor_tables[pid], result_number)
             descriptor_tables[pid][result_number] = {
                 "path": entry["path"],
