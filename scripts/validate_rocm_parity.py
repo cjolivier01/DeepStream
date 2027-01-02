@@ -2119,8 +2119,6 @@ def _check_oci_mount_identities(runtime: dict[str, Any]) -> None:
             _validate_sealed_mount_provenance(mount)
         except ValueError as error:
             raise ParityError(str(error)) from error
-        if mount.get("read_only") is not True:
-            continue
         source = Path(mount["source"])
         source_entries = None
         if mount["source_type"] == "file" and mount.get("sealed") is True and mount.get("original_source") is not None:
@@ -2137,17 +2135,20 @@ def _check_oci_mount_identities(runtime: dict[str, Any]) -> None:
                     _validate_directory_snapshot_independence(source, Path(mount["original_source"]), source_entries)
                 except ValueError as error:
                     raise ParityError(str(error)) from error
-        _fail(identity == mount["source_digest"], f"OCI sealed mount identity mismatch for {source}")
+        if mount["read_only"]:
+            _fail(identity == mount["source_digest"], f"OCI sealed mount identity mismatch for {source}")
         original = mount.get("original_source")
-        if original is None:
-            continue
-        original_path = Path(original)
-        if mount["source_type"] == "file":
-            unchanged = _file_digest(original_path) == mount["original_source_digest"]
-        else:
-            _, original_entries = _tree_identity(original_path)
-            unchanged = mount["original_source_digest"] == identity and _original_directory_mount_entries_match(original_entries, source_entries, original_root=original_path, sealed_root=source)
-        _fail(unchanged, f"OCI original mount identity mismatch for {original_path}")
+        if original is not None:
+            original_path = Path(original)
+            if mount["source_type"] == "file":
+                unchanged = _file_digest(original_path) == mount["original_source_digest"]
+            elif mount["read_only"]:
+                _, original_entries = _tree_identity(original_path)
+                unchanged = mount["original_source_digest"] == identity and _original_directory_mount_entries_match(original_entries, source_entries, original_root=original_path, sealed_root=source)
+            else:
+                original_identity, _ = _tree_identity(original_path)
+                unchanged = original_identity == mount["original_source_digest"]
+            _fail(unchanged, f"OCI original mount identity mismatch for {original_path}")
 
 
 _MOUNT_PLATFORM_FIELDS = {

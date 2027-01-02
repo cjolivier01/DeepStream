@@ -14824,6 +14824,42 @@ def test_directory_internal_hardlinks_remain_independent(tmp_path):
     _check_oci_mount_identities({"requested_mounts": [mount]})
 
 
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_writable_sealed_mount_rejects_cross_original_links_and_original_mutation(tmp_path, kind):
+    source = tmp_path / "source"
+    if kind == "directory":
+        source.mkdir()
+    payload = source if kind == "file" else source / "payload"
+    payload.write_bytes(b"original payload\n")
+    request = [{"source": str(source), "target": "/payload", "read_only": True}]
+    mount = oci_runtime_module._normalize_mounts(oci_runtime_module._seal_directory_mounts(request, tmp_path))[0]
+    mount["read_only"] = False
+    sealed = Path(mount["source"])
+    sealed_payload = sealed if kind == "file" else sealed / "payload"
+    original_bytes = payload.read_bytes()
+    payload.unlink()
+    os.link(sealed_payload, payload)
+    with pytest.raises(ValueError, match="independent regular file|aliases the original mutable source|sealed directory snapshot is not independent|sealed directory snapshot.*external hardlink"):
+        oci_runtime_module._assert_mounts_unchanged([mount])
+    with pytest.raises(ParityError, match="independent regular file|aliases the original mutable source|sealed directory snapshot is not independent|sealed directory snapshot.*external hardlink"):
+        _check_oci_mount_identities({"requested_mounts": [mount]})
+
+    payload.unlink()
+    shutil.copy2(sealed_payload, payload)
+    payload.write_bytes(b"mutated original payload\n")
+    with pytest.raises(ValueError, match="original bind mount.*changed"):
+        oci_runtime_module._assert_mounts_unchanged([mount])
+    with pytest.raises(ParityError, match="OCI original mount identity mismatch"):
+        _check_oci_mount_identities({"requested_mounts": [mount]})
+    payload.write_bytes(original_bytes)
+    timestamp = sealed_payload.stat().st_mtime_ns
+    os.utime(payload, ns=(timestamp, timestamp))
+    if kind == "directory":
+        os.utime(source, ns=(sealed.stat().st_mtime_ns, sealed.stat().st_mtime_ns))
+    oci_runtime_module._assert_mounts_unchanged([mount])
+    _check_oci_mount_identities({"requested_mounts": [mount]})
+
+
 @pytest.mark.parametrize("read_only_state", [True, False])
 @pytest.mark.parametrize("missing", ["original_source", "original_source_digest"])
 def test_sealed_mount_provenance_is_required(tmp_path, missing, read_only_state):
@@ -14871,6 +14907,18 @@ def test_canonical_json_handles_all_unpaired_surrogates_without_collisions(tmp_p
         document = execution_module._load_json(path, execution_module.file_digest(path), "surrogate pair")
         assert document["host"] == scalar
         assert document["record_digest"] == _digest({"host": scalar}) == _digest({"host": pair})
+    pair_mapping = {pair: 1, "\ue000": 2}
+    scalar_mapping = {scalar: 1, "\ue000": 2}
+    assert execution_module.canonical_json_bytes(pair_mapping) == execution_module.canonical_json_bytes(scalar_mapping)
+    assert execution_module.record_json_dumps(pair_mapping) == execution_module.record_json_dumps(scalar_mapping)
+    for writer in (execution_module._write_json, oci_runtime_module._write_record):
+        path = tmp_path / f"key-map-{writer.__module__.replace('.', '-')}.json"
+        writer(path, pair_mapping)
+        document = execution_module._load_json(path, execution_module.file_digest(path), "normalized key map")
+        assert document[scalar] == 1 and document["\ue000"] == 2
+        assert document["record_digest"] == _digest(scalar_mapping) == _digest(pair_mapping)
+        with pytest.raises(ValueError, match="normalized JSON object key collision"):
+            writer(tmp_path / f"collision-{writer.__module__.replace('.', '-')}.json", {pair: "pair", scalar: "scalar"})
     assert execution_module.record_json_dumps("\ud800") != execution_module.record_json_dumps("\\ud800")
     for ordinary in ("ascii", "\u00ff", "\U0001f600", "\udc80", "\udcff"):
         payload = json.dumps(ordinary, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "surrogateescape")

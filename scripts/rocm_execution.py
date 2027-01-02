@@ -63,8 +63,42 @@ _F_SEAL_SHRINK = 0x0008
 _REQUIRED_SEALS = _F_SEAL_SEAL | _F_SEAL_WRITE | _F_SEAL_GROW | _F_SEAL_SHRINK
 
 
+def _normalize_surrogate_pairs(text: str) -> str:
+    normalized = []
+    index = 0
+    while index < len(text):
+        high = ord(text[index])
+        if 0xD800 <= high <= 0xDBFF and index + 1 < len(text):
+            low = ord(text[index + 1])
+            if 0xDC00 <= low <= 0xDFFF:
+                normalized.append(chr(0x10000 + ((high - 0xD800) << 10) + low - 0xDC00))
+                index += 2
+                continue
+        normalized.append(text[index])
+        index += 1
+    return "".join(normalized)
+
+
+def _normalize_json_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _normalize_surrogate_pairs(value)
+    if isinstance(value, dict):
+        normalized = {}
+        for key, item in value.items():
+            normalized_key = _normalize_json_value(key)
+            if normalized_key in normalized:
+                raise ValueError(f"normalized JSON object key collision: {normalized_key!r}")
+            normalized[normalized_key] = _normalize_json_value(item)
+        return normalized
+    if isinstance(value, list):
+        return [_normalize_json_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_normalize_json_value(item) for item in value)
+    return value
+
+
 def canonical_json_bytes(value: Any) -> bytes:
-    text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    text = json.dumps(_normalize_json_value(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     escaped = []
     index = 0
     while index < len(text):
@@ -84,7 +118,7 @@ def canonical_json_bytes(value: Any) -> bytes:
 
 
 def record_json_dumps(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return json.dumps(_normalize_json_value(value), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
 def canonical_digest(value: Any) -> str:

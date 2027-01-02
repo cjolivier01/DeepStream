@@ -3043,7 +3043,10 @@ directory sealing uses an inode-to-destination mapping that preserves every
 hardlink group before calculating identity. Every sealed mount must carry
 nonempty `original_source` and `original_source_digest` provenance before
 normalization or independent validation, including writable mounts; missing
-fields cannot bypass alias checks. Cached file snapshots must be regular
+fields cannot bypass alias checks. Writable mounts also require independent
+snapshots and current original identities before their read-only skip, while
+allowing the sealed source itself to change for valid writable use. Cached file
+snapshots must be regular
 single-link files independent of the original mutable source: symlink,
 hardlink, and same-file aliases are rejected with `lstat` and `O_NOFOLLOW`
 during publication, reuse, normalization, post-run checks, and independent
@@ -3060,8 +3063,11 @@ non-UTF-8 bytes remain valid and unambiguous without changing UTF-8 identities.
 Execution invocation/terminal, tree-identity, and OCI record digests share one
 canonical JSON encoder. It preserves existing UTF-8 and `DC80..DCFF` identities,
 normalizes valid high/low surrogate pairs to their scalar codepoint before
-hashing, emits collision-free `\uXXXX` escapes for every other unpaired
-surrogate, and keeps unpaired `\ud800` distinct from literal text `\\ud800`. Persisted JSON
+hashing, applies the same normalization recursively to object keys and values
+before sorting or persisting JSON, and rejects normalized-key collisions instead
+of emitting duplicate keys. It emits collision-free `\uXXXX` escapes for every
+other unpaired surrogate and keeps unpaired `\ud800` distinct from literal text
+`\\ud800`. Persisted JSON
 escapes surrogates (`ensure_ascii=True`) so `read_text` and `json.loads` recover
 the original surrogateescaped paths.
 A per-key `fcntl` lock serializes check, creation, validation, and publication

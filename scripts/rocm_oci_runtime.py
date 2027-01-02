@@ -2262,8 +2262,6 @@ def _original_directory_mount_entries_match(original_entries: list[dict[str, Any
 def _assert_mounts_unchanged(mounts: Iterable[Mapping[str, Any]]) -> None:
     for mount in mounts:
         _validate_sealed_mount_provenance(mount)
-        if not mount["read_only"]:
-            continue
         source = Path(str(mount["source"]))
         source_entries = None
         if mount["source_type"] == "file" and mount.get("sealed") is True and "original_source" in mount:
@@ -2274,18 +2272,23 @@ def _assert_mounts_unchanged(mounts: Iterable[Mapping[str, Any]]) -> None:
             current, source_entries = _tree_identity(source)
             if mount.get("sealed") is True and "original_source" in mount:
                 _validate_directory_snapshot_independence(source, Path(str(mount["original_source"])), source_entries)
-        if current != mount["source_digest"]:
+        if mount["read_only"] and current != mount["source_digest"]:
             raise ValueError(f"bind mount source changed during container execution: {source}")
         original = mount.get("original_source")
         if original is not None:
             original_path = Path(original)
             if mount["source_type"] == "file":
                 unchanged = file_digest(original_path) == mount["original_source_digest"]
-            else:
+            elif mount["read_only"]:
                 _, original_entries = _tree_identity(original_path)
                 unchanged = mount["original_source_digest"] == current and _original_directory_mount_entries_match(original_entries, source_entries, original_root=original_path, sealed_root=source)
+            else:
+                original_current, _ = _tree_identity(original_path)
+                unchanged = original_current == mount["original_source_digest"]
             if not unchanged:
                 raise ValueError(f"original bind mount {mount['source_type']} changed during container execution: {original}")
+        if not mount["read_only"]:
+            continue
 
 
 def _device_evidence(name: str, backend: str) -> dict[str, Any]:
