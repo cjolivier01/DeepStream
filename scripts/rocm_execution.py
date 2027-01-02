@@ -1011,6 +1011,7 @@ def read_activity_trace(
         return int(match.group(1))
 
     process_syscalls = {"fork", "vfork", "clone", "clone3"}
+    fatal_signals = {"SIGABRT", "SIGBUS", "SIGFPE", "SIGILL", "SIGKILL", "SIGQUIT", "SIGSEGV", "SIGSYS"}
     pending_syscalls = {
         "execve", "execveat", "open", "openat", "openat2", "creat", "chdir", "fchdir",
         "close", "close_range", "dup", "dup2", "dup3", "fcntl", "rename", "renameat", "renameat2",
@@ -1056,6 +1057,15 @@ def read_activity_trace(
         pid_prefix = re.match(r"^\[pid\s+(\d+)\]\s+(.+)$", line)
         if pid_prefix is not None:
             line = f"{pid_prefix.group(1)} {pid_prefix.group(2)}"
+        delivered_signal = re.match(r"^(\d+)\s+---\s+(SIG[A-Z0-9]+)\b.*---$", line)
+        if delivered_signal is not None:
+            if delivered_signal.group(2) in fatal_signals:
+                exited_pids.add(delivered_signal.group(1))
+            continue
+        killed = re.match(r"^(\d+)\s+\+\+\+\s+killed by SIG[A-Z0-9]+(?:\s+\([^)]*\))?\s+\+\+\+$", line)
+        if killed is not None:
+            exited_pids.add(killed.group(1))
+            continue
         process = re.match(r"^(\d+)", line)
         operation = re.match(r"^\d+\s+(?:<\.\.\.\s+)?([A-Za-z0-9_]+)", line)
         resumed_key = re.match(r"^(\d+)\s+<\.\.\.\s+([A-Za-z0-9_]+)\s+resumed>", line)
@@ -1477,7 +1487,6 @@ def read_activity_trace(
             }
         if "O_DIRECTORY" in flags:
             directories.add(filename)
-            implicit_directories.add(filename)
         writing = any(flag in flags for flag in ("O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC"))
         reading = "O_WRONLY" not in flags and filename not in directories
         exclusive_creation = "O_CREAT" in flags and "O_EXCL" in flags

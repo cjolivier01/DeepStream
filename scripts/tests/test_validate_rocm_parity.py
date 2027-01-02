@@ -31,7 +31,7 @@ import pytest
 import zstandard
 
 import scripts.rocm_oci_runtime as oci_runtime_module
-from scripts.rocm_binary_evidence import inspect_archive, inspect_elf_bytes, inspect_wheel, snapshot_tree
+from scripts.rocm_binary_evidence import inspect_archive, inspect_elf_bytes, inspect_wheel, snapshot_tree, source_input_digest
 from scripts.rocm_config import canonicalize_configuration, canonicalize_pair, canonicalizer_digest
 from scripts.rocm_execution import _activity_symlink_snapshot, activity_behavior_metadata_inputs, canonical_digest, compiler_argument_inputs, execute, read_activity_trace, validate_activity_executions, validate_execution_record
 from scripts.rocm_acceptance import _validate_auxiliary_operation, run_production
@@ -67,6 +67,7 @@ from scripts.validate_rocm_parity import (
     _check_container_base_inputs,
     _check_container_resolved_base_input,
     _check_driver_image_evidence,
+    _check_acceptance_driver_tools_image,
     _check_confinement_denials,
     _oci_nested_executions,
     _check_native_oci_load_evidence,
@@ -5268,9 +5269,8 @@ def test_directory_enumeration_and_explicit_metadata_are_distinguished(tmp_path)
         directory.mkdir()
     trace = tmp_path / "directories.strace"
     trace.write_text(
-        f'100 newfstatat(AT_FDCWD, "{explicit}", {{st_mode=S_IFDIR|0755, ...}}, 0) = 0\n'
+        f'100 statx(AT_FDCWD, "{explicit}", 0, STATX_BASIC_STATS, {{stx_mode=S_IFDIR|0755, ...}}) = 0\n'
         f'100 openat(AT_FDCWD, "{explicit}", O_RDONLY|O_CLOEXEC|O_DIRECTORY) = 3\n'
-        '100 fstat(3, {st_mode=S_IFDIR|0755, ...}) = 0\n'
         '100 close(3) = 0\n'
         f'100 newfstatat(AT_FDCWD, "{enumerated}", {{st_mode=S_IFDIR|0755, ...}}, 0) = 0\n'
         f'100 openat(AT_FDCWD, "{enumerated}", O_RDONLY|O_NONBLOCK|O_CLOEXEC|O_DIRECTORY) = 4\n'
@@ -5328,7 +5328,12 @@ def test_proc_executable_readlink_uses_returned_target(tmp_path):
     assert result["metadata_inputs"] == ["/usr/bin/python3"]
 
 
-def test_pid_reuse_resets_exec_cwd_and_descriptor_state(tmp_path):
+@pytest.mark.parametrize("fatal_record", [
+    "100 exit_group(0) = ?\n",
+    "100 --- SIGSEGV {si_signo=SIGSEGV, si_code=SI_KERNEL} ---\n",
+    "100 +++ killed by SIGSEGV (core dumped) +++\n",
+])
+def test_pid_reuse_resets_exec_cwd_and_descriptor_state(tmp_path, fatal_record):
     first = tmp_path / "first"
     second = tmp_path / "second"
     first.write_bytes(b"first")
@@ -5347,7 +5352,7 @@ def test_pid_reuse_resets_exec_cwd_and_descriptor_state(tmp_path):
         '100 close(6) = 0\n'
         f'100 readlink("/proc/self/exe", "{first}", 16) = 16\n'
         '100 clone(child_stack=NULL, flags=SIGCHLD) = 200\n'
-        '100 exit_group(0) = ?\n'
+        + fatal_record +
         f'200 execve("{second}", ["second"], NULL) = 0\n'
         f'200 openat(AT_FDCWD, "{new_cwd}", O_RDONLY|O_DIRECTORY) = 5\n'
         '200 fchdir(5) = 0\n'
@@ -5369,6 +5374,21 @@ def test_pid_reuse_resets_exec_cwd_and_descriptor_state(tmp_path):
     trace.write_text(prefix + '100 fchdir(4) = 0\n')
     with pytest.raises(ValueError, match="unresolved fchdir descriptor"):
         read_activity_trace(trace, tmp_path)
+
+
+def test_nonfatal_signal_preserves_pid_state(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "relative").write_bytes(b"payload")
+    trace = tmp_path / "nonfatal-signal.strace"
+    trace.write_text(
+        f'100 openat(AT_FDCWD, "{outside}", O_RDONLY|O_DIRECTORY) = 4\n'
+        '100 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED} ---\n'
+        '100 fchdir(4) = 0\n'
+        '100 openat(AT_FDCWD, "relative", O_RDONLY) = 5\n'
+    )
+    result = read_activity_trace(trace, tmp_path)
+    assert result["inputs"] == [str(outside / "relative")]
 
 
 def test_child_before_resume_uses_exact_clone_inheritance(tmp_path):
@@ -5886,6 +5906,103 @@ def test_undeclared_directory_metadata_is_rejected(tmp_path, operation):
         run_production(manifest_path)
     if operation == "native-finalize":
         assert target.stat().st_mode & 0o777 == 0o701
+
+
+def test_declared_directory_metadata_is_accepted_end_to_end(tmp_path):
+    manifest, manifest_path = _compile_production_fixture(tmp_path)
+    method = manifest["methods"][0]
+    dependencies = tmp_path / "dependencies"
+    target = dependencies / "metadata-dir"
+    target.mkdir(parents=True)
+    (target / "nested.txt").write_text("nested\n")
+    source_path, source_digest = next(iter(method["source_inputs"].items()))
+    output = Path(method["root"]) / "libactual.so"
+    payload = b"declared directory metadata\n"
+    script = (
+        f"import os; from pathlib import Path; Path({str(source_path)!r}).read_bytes(); "
+        f"os.stat({str(target)!r}); descriptor=os.open({str(target)!r},os.O_RDONLY|os.O_DIRECTORY); "
+        f"os.close(descriptor); Path({str(output)!r}).write_bytes({payload!r})"
+    )
+    method.update({
+        "id": "build-amd-declared-directory", "method_type": "auxiliary", "operation": "install-assets",
+        "argv": ["/bin/sh", "-c", shlex.join(["/usr/bin/python3", "-c", script])],
+        "source_inputs": {source_path: source_digest, str(target): source_input_digest(target)},
+        "outputs": {"libactual.so": "sha256:" + hashlib.sha256(payload).hexdigest()},
+    })
+    method.pop("dependency_file")
+    method.pop("link_inputs")
+    manifest["sealed_source_roots"].append(str(dependencies))
+    manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+    result = run_production(manifest_path)
+    production = json.loads(Path(result["path"]).read_text())
+    record = production["methods"][0]
+    assert str(target) in record["activity_metadata_inputs"]
+    evidence = validate_execution_record(record["execution"], acceptance_run_id="acceptance", parent_execution_id="driver", require_success=True)
+    data = {
+        "evaluation_commit": manifest["evaluation_commit"],
+        "acceptance_run": {
+            "repository_root": manifest["repository_root"], "gitlink_roots": {},
+            "backend_environments": {"amd": {"deps_root": str(dependencies)}},
+        },
+        "build_records": [], "package_records": [], "install_manifests": [],
+    }
+    _check_production_source_closure(record, method, data, evidence, {})
+    target.chmod(0o701)
+    with pytest.raises(ParityError, match="production source input digest mismatch"):
+        _check_production_source_closure(record, method, data, evidence, {})
+
+
+def test_archive_package_activity_metadata_round_trip(tmp_path):
+    manifest, manifest_path = _compile_production_fixture(tmp_path)
+    method = manifest["methods"][0]
+    dependencies = tmp_path / "dependencies"
+    dependencies.mkdir()
+    builder = dependencies / "package_worker.py"
+    builder.write_text(
+        "import io,json,sys,tarfile\n"
+        "spec=json.loads(open(sys.argv[1]).read())\n"
+        "payload=spec['payload'].encode()\n"
+        "with tarfile.open(sys.argv[2],'w') as archive:\n"
+        "    info=tarfile.TarInfo('payload.txt'); info.size=len(payload); info.mtime=0; info.mode=0o644\n"
+        "    archive.addfile(info,io.BytesIO(payload))\n"
+    )
+    payload = b"archive payload\n"
+    spec = dependencies / "package-spec.json"
+    spec.write_text(json.dumps({"payload": payload.decode()}))
+    expected = io.BytesIO()
+    with tarfile.open(fileobj=expected, mode="w") as archive:
+        info = tarfile.TarInfo("payload.txt")
+        info.size = len(payload)
+        info.mtime = 0
+        info.mode = 0o644
+        archive.addfile(info, io.BytesIO(payload))
+    output = Path(method["root"]) / "actual.tar"
+    method.update({
+        "id": "package-amd-archive", "kind": "package", "method_type": "package", "operation": "archive-package",
+        "argv": ["/usr/bin/python3", str(builder), str(spec), str(output)],
+        "source_inputs": {str(builder): source_input_digest(builder), str(spec): source_input_digest(spec)},
+        "outputs": {"actual.tar": "sha256:" + hashlib.sha256(expected.getvalue()).hexdigest()},
+    })
+    method.pop("dependency_file")
+    method.pop("link_inputs")
+    manifest["sealed_source_roots"].append(str(dependencies))
+    manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+    result = run_production(manifest_path)
+    production = json.loads(Path(result["path"]).read_text())
+    record = production["methods"][0]
+    assert set(record["activity_metadata_inputs"]).issubset({str(builder), str(spec)})
+    with tarfile.open(output) as archive:
+        assert archive.extractfile("payload.txt").read() == payload
+    evidence = validate_execution_record(record["execution"], acceptance_run_id="acceptance", parent_execution_id="driver", require_success=True)
+    data = {
+        "evaluation_commit": manifest["evaluation_commit"],
+        "acceptance_run": {
+            "repository_root": manifest["repository_root"], "gitlink_roots": {},
+            "backend_environments": {"amd": {"deps_root": str(dependencies)}},
+        },
+        "build_records": [], "package_records": [], "install_manifests": [],
+    }
+    _check_production_source_closure(record, method, data, evidence, {})
 
 
 def test_fchdir_preserves_clone_fs_cwd(tmp_path):
@@ -8380,6 +8497,55 @@ def test_driver_image_uses_acceptance_driver_parent(tmp_path):
         _check_driver_image_evidence(build, "other-driver")
 
 
+def test_acceptance_driver_tools_image_binds_original_and_derived_identities(tmp_path):
+    context = tmp_path / "context"
+    context.mkdir()
+    application = context / "deepstream-app"
+    application.write_bytes(_static_app_fixture("amd"))
+    application.chmod(0o755)
+    (context / "Dockerfile").write_text(f"FROM scratch\nCOPY --chown={os.getuid()}:{os.getgid()} deepstream-app /deepstream-app\n")
+    reference = f"parity-driver-tools:{hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16]}"
+    build = build_image_classic(
+        context_path=context, definition_path=context / "Dockerfile",
+        output_archive=tmp_path / "image.tar", output_layout=tmp_path / "layout",
+        evidence_root=tmp_path, execution_id="driver-tools-image", acceptance_run_id="acceptance",
+        parent_execution_id="driver", environment={"PATH": "/usr/bin:/bin"},
+        image_reference=reference, image_id="driver-tools-image", source_commit=COMMIT, source_tree_digest=DIGEST,
+    )
+    payload = tmp_path / "payload"
+    payload.write_bytes(b"sealed\n")
+    result = run_container(
+        image=reference, evidence_root=tmp_path, execution_id="driver-tools-run",
+        acceptance_run_id="acceptance", parent_execution_id="driver",
+        command=["/deepstream-app"], working_dir="/", user=f"{os.getuid()}:{os.getgid()}", rocm_devices=True,
+        mounts=[{"source": str(payload), "target": "/payload", "read_only": True}],
+        image_manifest_digest=build["image_manifest_digest"], image_config_digest=build["image_config_digest"],
+        image_archive=Path(build["oci_archive_path"]), environment={"PATH": "/usr/bin:/bin"},
+        source_commit=COMMIT, source_tree_digest=DIGEST, require_success=True,
+    )
+    _check_oci_runtime_evidence(result, "acceptance", {result["runtime_identity"]["docker_cli_path"]})
+    acceptance = {"driver_image": build, "driver_confinement": {"driver": result}}
+    invocation = validate_execution_record(result["execution"], acceptance_run_id="acceptance", parent_execution_id="driver")["invocation"]
+    assert result["image_config_digest"] == build["image_config_digest"]
+    assert result["execution_image_config_digest"] != build["image_config_digest"]
+    assert invocation["image_config_digest"] == result["execution_image_config_digest"] == result["mount_delivery"]["image_config_digest"]
+    _check_acceptance_driver_tools_image(acceptance, invocation)
+    original_mismatch = copy.deepcopy(acceptance)
+    original_mismatch["driver_confinement"]["driver"]["image_config_digest"] = DIGEST
+    with pytest.raises(ParityError, match="acceptance driver tools original image mismatch"):
+        _check_acceptance_driver_tools_image(original_mismatch, invocation)
+    execution_mismatch = copy.deepcopy(acceptance)
+    execution_mismatch["driver_confinement"]["driver"]["execution_image_config_digest"] = DIGEST
+    forged_execution_invocation = dict(invocation)
+    forged_execution_invocation["image_config_digest"] = DIGEST
+    with pytest.raises(ParityError, match="acceptance driver tools execution image mismatch"):
+        _check_acceptance_driver_tools_image(execution_mismatch, forged_execution_invocation)
+    invocation_mismatch = dict(invocation)
+    invocation_mismatch["image_config_digest"] = build["image_config_digest"]
+    with pytest.raises(ParityError, match="acceptance driver tools image mismatch"):
+        _check_acceptance_driver_tools_image(acceptance, invocation_mismatch)
+
+
 def test_public_full_parity_rejects_fixture_evidence():
     data = ledger()
     with pytest.raises(ParityError, match="full parity requires production evidence"):
@@ -8684,6 +8850,8 @@ def test_source4_rejects_partial_source_lineage():
     terminal["record_digest"] = _digest({key: value for key, value in terminal.items() if key != "record_digest"})
     terminal_path.write_bytes(json.dumps(terminal, sort_keys=True, separators=(",", ":")).encode())
     run["execution"]["terminal_digest"] = "sha256:" + hashlib.sha256(terminal_path.read_bytes()).hexdigest()
+    run["oci_runtime"]["execution"] = run["execution"]
+    _synchronize_oci_runtime_execution(run["oci_runtime"])
     with pytest.raises(ParityError, match="PGIE object/source mismatch"):
         validate_ledger(data, full_parity=True)
 
@@ -12678,6 +12846,64 @@ def test_sealed_build_context_preserves_hardlinks(tmp_path):
     assert _tree_identity(sealed) == _tree_identity(context)
 
 
+def test_sealed_context_archive_round_trip_preserves_modes_links_and_memfd(tmp_path):
+    context = tmp_path / "source-context"
+    (context / "bin").mkdir(parents=True)
+    (context / "Dockerfile").write_text("FROM scratch\nCOPY bin/first /first\n")
+    (context / "Dockerfile").chmod(0o666)
+    (context / "bin" / "first").write_bytes(b"executable payload\n")
+    (context / "bin" / "first").chmod(0o777)
+    os.link(context / "bin" / "first", context / "bin" / "second")
+    (context / "bin" / "link").symlink_to("first")
+    (context / "bin").chmod(0o777)
+    _, sealed = oci_runtime_module._seal_build_context(context, tmp_path, "sealed-archive-modes")
+    assert _tree_identity(sealed) == _tree_identity(context)
+    _, expected = _tree_identity(sealed)
+    archive_path = tmp_path / "context.tar"
+    descriptor, digest, archive_entries = oci_runtime_module._sealed_context_archive(sealed, expected, archive_path)
+    stable = lambda entries: [{key: value for key, value in entry.items() if key != "mtime_ns"} for entry in entries]
+    try:
+        assert oci_runtime_module.file_digest(archive_path) == digest
+        seals = oci_runtime_module.fcntl.fcntl(descriptor, oci_runtime_module._F_GET_SEALS)
+        assert seals & oci_runtime_module._REQUIRED_SEALS == oci_runtime_module._REQUIRED_SEALS
+        with pytest.raises(OSError):
+            os.write(descriptor, b"mutation")
+        assert stable(archive_entries) == stable(expected)
+        with tarfile.open(archive_path, "r") as archive:
+            members = {member.name: member for member in archive.getmembers()}
+            assert members["Dockerfile"].mode == 0o666
+            assert members["bin"].mode == 0o777
+            assert members["bin/first"].mode == members["bin/second"].mode == 0o777
+            assert members["bin/second"].islnk() and members["bin/second"].linkname == "bin/first"
+            assert members["bin/link"].issym() and members["bin/link"].linkname == "first"
+            for name in ("Dockerfile", "bin", "bin/first", "bin/second", "bin/link"):
+                assert (members[name].uid, members[name].gid) == (os.getuid(), os.getgid())
+        extracted = tmp_path / "extracted"
+        extracted.mkdir()
+        with tarfile.open(archive_path, "r") as archive:
+            archive.extractall(extracted, filter="fully_trusted")
+        _, extracted_entries = _tree_identity(extracted)
+        assert stable(extracted_entries) == stable(expected)
+        assert (extracted / "bin" / "first").stat().st_ino == (extracted / "bin" / "second").stat().st_ino
+        assert os.readlink(extracted / "bin" / "link") == "first"
+        assert (extracted / "Dockerfile").stat().st_mode & 0o7777 == 0o666
+        assert (extracted / "bin").stat().st_mode & 0o7777 == 0o777
+        assert (extracted / "bin" / "first").stat().st_mode & 0o7777 == 0o777
+        with pytest.raises(tarfile.OutsideDestinationError):
+            oci_runtime_module._sealed_context_tar_filter(tarfile.TarInfo("../escape"), str(tmp_path))
+    finally:
+        os.close(descriptor)
+    reference = f"parity-sealed-archive:{hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16]}"
+    build = build_image_classic(
+        context_path=context, definition_path=context / "Dockerfile",
+        output_archive=tmp_path / "image.tar", output_layout=tmp_path / "layout",
+        evidence_root=tmp_path, execution_id="sealed-archive-build", acceptance_run_id="acceptance",
+        parent_execution_id="driver", environment={"PATH": "/usr/bin:/bin"},
+        image_reference=reference, image_id="sealed-archive-image", source_commit=COMMIT, source_tree_digest=DIGEST,
+    )
+    _check_driver_image_evidence(build)
+
+
 @pytest.mark.parametrize("source", [
     "http://127.0.0.1:18080/payload", "https://localhost:18443/payload",
     "git@github.com:example/repository.git", "git+ssh://github.com/example/repository.git",
@@ -13430,6 +13656,43 @@ def test_initial_mount_seal_rejects_copy_time_mutation_and_restore(tmp_path, mon
     assert payload.read_bytes() == original
 
 
+def test_original_git_index_metadata_is_distinguished_from_payload_substitution(tmp_path):
+    source = tmp_path / "source"
+    (source / ".git").mkdir(parents=True)
+    (source / ".git" / "index").write_bytes(b"initial index\n")
+    (source / ".git" / "index").chmod(0o644)
+    (source / "payload").write_bytes(b"tracked payload\n")
+    mounts = oci_runtime_module._normalize_mounts(oci_runtime_module._seal_directory_mounts(
+        [{"source": str(source), "target": "/workspace", "read_only": True}], tmp_path / "evidence",
+    ))
+    mount = mounts[0]
+    sealed = Path(mount["source"])
+    original_index = source / ".git" / "index"
+    original_index.write_bytes(b"updated index with different length\n")
+    original_index.chmod(0o600)
+    os.utime(source / ".git", ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+    assert (sealed / ".git" / "index").read_bytes() == b"initial index\n"
+    assert (sealed / ".git" / "index").stat().st_mode & 0o777 == 0o644
+    oci_runtime_module._assert_mounts_unchanged(mounts)
+    _check_oci_mount_identities({"requested_mounts": mounts})
+    _, original_entries = _tree_identity(source)
+    _, sealed_entries = _tree_identity(sealed)
+    forged_ownership = copy.deepcopy(original_entries)
+    next(entry for entry in forged_ownership if entry["path"] == ".git/index")["uid"] += 1
+    assert not oci_runtime_module._original_directory_mount_entries_match(forged_ownership, sealed_entries, original_root=source, sealed_root=sealed)
+    (source / "payload").write_bytes(b"substituted payload\n")
+    with pytest.raises(ValueError, match="original bind mount directory changed during container execution"):
+        oci_runtime_module._assert_mounts_unchanged(mounts)
+    with pytest.raises(ParityError, match="OCI original mount identity mismatch"):
+        _check_oci_mount_identities({"requested_mounts": mounts})
+    sealed_payload = sealed / "payload"
+    (source / "payload").write_bytes(sealed_payload.read_bytes())
+    timestamp = sealed_payload.stat().st_mtime_ns
+    os.utime(source / "payload", ns=(timestamp, timestamp))
+    oci_runtime_module._assert_mounts_unchanged(mounts)
+    _check_oci_mount_identities({"requested_mounts": mounts})
+
+
 @pytest.mark.parametrize("checker", ["runtime", "independent"])
 @pytest.mark.parametrize("attack", ["original", "sealed"])
 @pytest.mark.parametrize("restore", [False, True])
@@ -13974,27 +14237,196 @@ def test_nested_mount_request_order_controls_actual_derived_native_closure(tmp_p
         _check_oci_runtime_evidence(result, "acceptance", {result["runtime_identity"]["docker_cli_path"]})
 
 
-@pytest.mark.parametrize("form", ["CMD", "CMD-SHELL"])
+@pytest.mark.parametrize("order", ["inner-file-first", "outer-directory-first"])
+def test_symlinked_nested_mounts_match_direct_docker_bytes_and_providers(tmp_path, order):
+    context = tmp_path / "context"
+    context.mkdir()
+    (context / "worker.c").write_text(
+        "#include <fcntl.h>\n#include <unistd.h>\n#include <stddef.h>\n#include <string.h>\n"
+        "static int emit_bytes(const char *data, size_t size) {\n"
+        "    while (size) {\n"
+        "        ssize_t written = write(STDOUT_FILENO, data, size);\n"
+        "        if (written <= 0) return -1;\n"
+        "        data += written;\n"
+        "        size -= (size_t)written;\n"
+        "    }\n"
+        "    return 0;\n"
+        "}\n"
+        "static int emit_file(const char *path) {\n"
+        "    int input = open(path, O_RDONLY);\n"
+        "    if (input < 0) return -1;\n"
+        "    char buffer[4096];\n"
+        "    ssize_t count;\n"
+        "    while ((count = read(input, buffer, sizeof(buffer))) > 0) {\n"
+        "        if (emit_bytes(buffer, (size_t)count) != 0) return -1;\n"
+        "    }\n"
+        "    close(input);\n"
+        "    return count;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    const char target[] = \"real/libfoo.so\";\n"
+        "    char observed[sizeof(target)];\n"
+        "    ssize_t size = readlink(\"/alias.so\", observed, sizeof(observed));\n"
+        "    if (size != (ssize_t)(sizeof(target) - 1) || memcmp(observed, target, sizeof(target) - 1) != 0) return 2;\n"
+        "    const char alias[] = \"/alias.so\\n\";\n"
+        "    const char real[] = \"/real/libfoo.so\\n\";\n"
+        "    if (emit_bytes(alias, sizeof(alias) - 1) != 0 || emit_file(\"/alias.so\") != 0) return 3;\n"
+        "    if (emit_bytes(real, sizeof(real) - 1) != 0 || emit_file(\"/real/libfoo.so\") != 0) return 4;\n"
+        "    return 0;\n"
+        "}\n"
+    )
+    subprocess.run(["/usr/bin/cc", "-static", "-O2", str(context / "worker.c"), "-o", str(context / "worker")], check=True, capture_output=True)
+    (context / "application.s").write_text(".section .text\n")
+    dependency = tmp_path / "libfoo.so"
+    dependency.write_bytes(_elf_fixture("amd", "libfoo.so"))
+    subprocess.run([
+        "/usr/bin/cc", "-shared", "-nostdlib", "-Wl,--build-id=none", "-Wl,--no-as-needed,-soname,libapplication.so",
+        "-Wl,-rpath,/real", "-L" + str(tmp_path), "-l:libfoo.so",
+        str(context / "application.s"), "-o", str(context / "application.so"),
+    ], check=True, capture_output=True)
+    (context / "real").mkdir()
+    (context / "real" / "libfoo.so").write_bytes(_elf_fixture("amd", "libfoo.so"))
+    (context / "alias.so").symlink_to("real/libfoo.so")
+    (context / "Dockerfile").write_text(f"FROM scratch\nCOPY --chown={os.getuid()}:{os.getgid()} . /\n")
+    reference = f"parity-symlink-mounts:{hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16]}"
+    build = build_image_classic(
+        context_path=context, definition_path=context / "Dockerfile",
+        output_archive=tmp_path / "image.tar", output_layout=tmp_path / "layout",
+        evidence_root=tmp_path, execution_id="symlink-mount-image", acceptance_run_id="acceptance",
+        parent_execution_id="driver", environment={"PATH": "/usr/bin:/bin"},
+        image_reference=reference, image_id="symlink-mount-image", source_commit=COMMIT, source_tree_digest=DIGEST,
+    )
+    inner = tmp_path / "inner.so"
+    inner.write_bytes(_elf_fixture("amd", "libfoo.so"))
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    invalid = bytearray(_elf_fixture("nvidia", "libfoo.so"))
+    invalid[18:20] = (183).to_bytes(2, "little")
+    (outer / "libfoo.so").write_bytes(invalid)
+    inner_mount = {"source": str(inner), "target": "/alias.so", "read_only": True}
+    outer_mount = {"source": str(outer), "target": "/real", "read_only": True}
+    mounts = [inner_mount, outer_mount] if order == "inner-file-first" else [outer_mount, inner_mount]
+    direct_argv = [
+        "/usr/bin/docker", "run", "--rm", "--network=none", "--read-only", "--cap-drop=ALL",
+        "--security-opt=no-new-privileges", "--user", f"{os.getuid()}:{os.getgid()}",
+    ]
+    for mount in mounts:
+        direct_argv.extend(["--mount", f"type=bind,source={mount['source']},target={mount['target']},readonly"])
+    direct_argv.extend([reference, "/worker"])
+    expected_provider = inner.read_bytes() if order == "outer-directory-first" else bytes(invalid)
+    alternate_provider = bytes(invalid) if order == "outer-directory-first" else inner.read_bytes()
+    expected_stdout = b"/alias.so\n" + expected_provider + b"/real/libfoo.so\n" + expected_provider
+    alternate_stdout = b"/alias.so\n" + alternate_provider + b"/real/libfoo.so\n" + alternate_provider
+    for _ in range(20):
+        direct = subprocess.run(direct_argv, check=True, capture_output=True)
+        if direct.stdout == expected_stdout:
+            break
+        assert direct.stdout == alternate_stdout
+    else:
+        pytest.fail(f"direct Docker did not exhibit the requested mount order: {order}")
+    result = run_container(
+        image=reference, evidence_root=tmp_path, execution_id=f"symlink-mount-{order}",
+        acceptance_run_id="acceptance", parent_execution_id="driver",
+        command=["/worker"], working_dir="/", user=f"{os.getuid()}:{os.getgid()}", rocm_devices=True,
+        mounts=mounts, image_manifest_digest=build["image_manifest_digest"], image_config_digest=build["image_config_digest"],
+        image_archive=Path(build["oci_archive_path"]), environment={"PATH": "/usr/bin:/bin"},
+        source_commit=COMMIT, source_tree_digest=DIGEST, require_success=True,
+    )
+    assert Path(result["in_container_output"]["stdout_path"]).read_bytes() == direct.stdout
+    inspection = result["mount_delivery"]["archive_inspection"]["inspection"]
+    alias = next(entry for entry in inspection["rootfs_entries"] if entry["path"] == "alias.so")
+    assert alias["type"] == "symlink" and alias["target"] == "real/libfoo.so"
+    assert inspection["file_digests"]["real/libfoo.so"] == "sha256:" + hashlib.sha256(expected_provider).hexdigest()
+    provider = next(member for member in inspection["native_elf_members"] if member["path"] == "real/libfoo.so")
+    expected_backend = "nvidia" if order == "inner-file-first" else "amd"
+    assert provider["inspection"]["backend_notes"] == [expected_backend]
+    if order == "inner-file-first":
+        with pytest.raises(ParityError, match="unsupported OCI ELF provider"):
+            _check_oci_runtime_evidence(result, "acceptance", {result["runtime_identity"]["docker_cli_path"]})
+    else:
+        _check_oci_runtime_evidence(result, "acceptance", {result["runtime_identity"]["docker_cli_path"]})
+
+
+def _load_healthcheck_base(build, reference, healthcheck, tmp_path, execution_id):
+    converted = _docker_archive_from_oci(
+        Path(build["oci_archive_path"]), reference,
+        evidence_root=tmp_path, execution_id=execution_id, acceptance_run_id="acceptance",
+        expected_manifest_digest=build["image_manifest_digest"], expected_config_digest=build["image_config_digest"],
+        archive_evidence=build["archive_inspection"],
+    )
+    output = tmp_path / f"{execution_id}-healthcheck.tar"
+    with tarfile.open(converted["docker_archive_path"], "r:*") as source:
+        manifest = json.loads(source.extractfile("manifest.json").read())
+        config_name = manifest[0]["Config"]
+        config = json.loads(source.extractfile(config_name).read())
+        config["config"]["Healthcheck"] = healthcheck
+        config_bytes = json.dumps(config, sort_keys=True, separators=(",", ":")).encode()
+        updated_config_name = hashlib.sha256(config_bytes).hexdigest() + ".json"
+        manifest[0]["Config"] = updated_config_name
+        manifest[0]["RepoTags"] = [reference]
+        manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+        members = [
+            (member, source.extractfile(member).read())
+            for member in source.getmembers()
+            if member.isfile() and member.name not in {"manifest.json", config_name}
+        ]
+    with tarfile.open(output, "w") as destination:
+        for name, content in (("manifest.json", manifest_bytes), (updated_config_name, config_bytes)):
+            member = tarfile.TarInfo(name)
+            member.mode = 0o600
+            member.size = len(content)
+            destination.addfile(member, io.BytesIO(content))
+        for member, content in members:
+            destination.addfile(member, io.BytesIO(content))
+    subprocess.run(["/usr/bin/docker", "load", "--input", str(output)], check=True, capture_output=True)
+    layout = tmp_path / f"{execution_id}-layout"
+    _prepare_oci_archive_layout(output, reference, layout)
+    return layout
+
+
+@pytest.mark.parametrize("form", ["CMD", "CMD-SHELL", "CMD-SHELL-multiline", "CMD-SHELL-json"])
 def test_derived_mount_image_preserves_healthcheck_semantics(tmp_path, form):
     context = tmp_path / "context"
     context.mkdir()
     application = context / "deepstream-app"
     application.write_bytes(_static_app_fixture("amd"))
     application.chmod(0o755)
-    command = '["/deepstream-app","--health"]' if form == "CMD" else "/deepstream-app --health"
     (context / "Dockerfile").write_text(
         "FROM scratch\n"
         f"COPY --chown={os.getuid()}:{os.getgid()} deepstream-app /deepstream-app\n"
         "ENTRYPOINT [\"/deepstream-app\"]\n"
-        f"HEALTHCHECK --interval=1s --timeout=2s --start-period=3s --start-interval=4s --retries=5 CMD {command}\n"
     )
-    reference = f"parity-healthcheck-{form.lower()}:{hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16]}"
-    build = build_image_classic(
+    base_reference = f"parity-healthcheck-base-{form.lower()}:{hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16]}"
+    base = build_image_classic(
         context_path=context, definition_path=context / "Dockerfile",
+        output_archive=tmp_path / "base.tar", output_layout=tmp_path / "base-layout",
+        evidence_root=tmp_path, execution_id=f"healthcheck-base-{form}", acceptance_run_id="acceptance",
+        parent_execution_id="driver", environment={"PATH": "/usr/bin:/bin"},
+        image_reference=base_reference, image_id="healthcheck-base", source_commit=COMMIT, source_tree_digest=DIGEST,
+    )
+    test = {
+        "CMD": ["CMD", "/deepstream-app", "--health"],
+        "CMD-SHELL": ["CMD-SHELL", "/deepstream-app --health"],
+        "CMD-SHELL-multiline": ["CMD-SHELL", "printf 'first\\nsecond\\n'\n/bin/true"],
+        "CMD-SHELL-json": ["CMD-SHELL", '["/deepstream-app","--health"]'],
+    }[form]
+    healthcheck = {
+        "Test": test, "Interval": 1_000_000_000, "Timeout": 2_000_000_000,
+        "StartPeriod": 3_000_000_000, "StartInterval": 4_000_000_000, "Retries": 5,
+    }
+    inherited_reference = base_reference + "-inherited"
+    inherited_layout = _load_healthcheck_base(base, inherited_reference, healthcheck, tmp_path, f"healthcheck-fixture-{form}")
+    child_context = tmp_path / "child-context"
+    child_context.mkdir()
+    (child_context / "Dockerfile").write_text(f"FROM {inherited_reference}\n")
+    reference = base_reference + "-child"
+    build = build_image_classic(
+        context_path=child_context, definition_path=child_context / "Dockerfile",
         output_archive=tmp_path / "image.tar", output_layout=tmp_path / "layout",
         evidence_root=tmp_path, execution_id=f"healthcheck-{form}", acceptance_run_id="acceptance",
         parent_execution_id="driver", environment={"PATH": "/usr/bin:/bin"},
-        image_reference=reference, image_id="healthcheck-image", source_commit=COMMIT, source_tree_digest=DIGEST,
+        image_reference=reference, image_id="healthcheck-image", local_base_layouts={inherited_reference: inherited_layout},
+        source_commit=COMMIT, source_tree_digest=DIGEST,
     )
     payload = tmp_path / "payload"
     payload.write_bytes(b"sealed\n")
@@ -14012,8 +14444,9 @@ def test_derived_mount_image_preserves_healthcheck_semantics(tmp_path, form):
         check=True, capture_output=True, text=True,
     ).stdout)
     derived = result["mount_delivery"]["image_inspection"]["Config"]["Healthcheck"]
+    assert original == healthcheck
     assert derived == original
-    assert derived["Test"] == (["CMD", "/deepstream-app", "--health"] if form == "CMD" else ["CMD-SHELL", "/deepstream-app --health"])
+    assert derived["Test"] == test
     assert derived["Interval"] == 1_000_000_000 and derived["Timeout"] == 2_000_000_000
     assert derived["StartPeriod"] == 3_000_000_000 and derived["StartInterval"] == 4_000_000_000 and derived["Retries"] == 5
     _check_oci_runtime_evidence(result, "acceptance", {result["runtime_identity"]["docker_cli_path"]})
@@ -14823,6 +15256,15 @@ def test_allowlist_uses_captured_executable_identity(tmp_path, monkeypatch):
         _check_allowed_executable(execution, {str(other / "tool")})
 
 
+def _synchronize_oci_runtime_execution(runtime):
+    path = Path(runtime["record_path"])
+    document = json.loads(path.read_text())
+    document["execution"] = copy.deepcopy(runtime["execution"])
+    document["record_digest"] = _digest({key: value for key, value in document.items() if key != "record_digest"})
+    path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+    runtime["record_digest"] = document["record_digest"]
+
+
 def _rewrite_oci_daemon_inspection(runtime, update):
     path = Path(runtime["container_inspection_path"])
     document = json.loads(path.read_text())
@@ -15084,6 +15526,59 @@ def test_oci_launch_envelope_tamper_is_rejected(driver):
         aggregate_path.write_bytes(json.dumps(aggregate, sort_keys=True, separators=(",", ":")).encode())
     with pytest.raises(ParityError, match="OCI launch/outer/daemon environment mismatch"):
         validate_ledger(data, full_parity=True)
+
+
+def test_detached_oci_execution_sync_preserves_derived_image_and_census(tmp_path):
+    context = tmp_path / "context"
+    context.mkdir()
+    application = context / "deepstream-app"
+    application.write_bytes(_static_app_fixture("amd"))
+    application.chmod(0o755)
+    (context / "Dockerfile").write_text(f"FROM scratch\nCOPY --chown={os.getuid()}:{os.getgid()} deepstream-app /deepstream-app\n")
+    reference = f"parity-detached-execution:{hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16]}"
+    build = build_image_classic(
+        context_path=context, definition_path=context / "Dockerfile",
+        output_archive=tmp_path / "image.tar", output_layout=tmp_path / "layout",
+        evidence_root=tmp_path, execution_id="detached-execution-image", acceptance_run_id="acceptance",
+        parent_execution_id="driver", environment={"PATH": "/usr/bin:/bin"},
+        image_reference=reference, image_id="detached-execution-image", source_commit=COMMIT, source_tree_digest=DIGEST,
+    )
+    payload = tmp_path / "payload"
+    payload.write_bytes(b"sealed\n")
+    runtime = run_container(
+        image=reference, evidence_root=tmp_path, execution_id="detached-execution-run",
+        acceptance_run_id="acceptance", parent_execution_id="driver",
+        command=["/deepstream-app"], working_dir="/", user=f"{os.getuid()}:{os.getgid()}", rocm_devices=True,
+        mounts=[{"source": str(payload), "target": "/payload", "read_only": True}],
+        image_manifest_digest=build["image_manifest_digest"], image_config_digest=build["image_config_digest"],
+        image_archive=Path(build["oci_archive_path"]), environment={"PATH": "/usr/bin:/bin"},
+        source_commit=COMMIT, source_tree_digest=DIGEST, require_success=True,
+    )
+    _check_oci_runtime_evidence(runtime, "acceptance", {runtime["runtime_identity"]["docker_cli_path"]})
+    identities = {
+        key: runtime[key]
+        for key in ("image_manifest_digest", "image_config_digest", "execution_image_manifest_digest", "execution_image_config_digest")
+    }
+    delivery = copy.deepcopy(runtime["mount_delivery"])
+    runtime_executions = copy.deepcopy(runtime["runtime_executions"])
+    terminal_path = Path(runtime["execution"]["terminal_path"])
+    terminal = json.loads(terminal_path.read_text())
+    stdout_path = Path(terminal["stdout_path"])
+    stdout_path.write_bytes(b"changed stage output\n")
+    terminal["stdout_digest"] = "sha256:" + hashlib.sha256(stdout_path.read_bytes()).hexdigest()
+    terminal["record_digest"] = _digest({key: value for key, value in terminal.items() if key != "record_digest"})
+    terminal_path.write_bytes(json.dumps(terminal, sort_keys=True, separators=(",", ":")).encode())
+    runtime["execution"]["terminal_digest"] = "sha256:" + hashlib.sha256(terminal_path.read_bytes()).hexdigest()
+    with pytest.raises(ParityError, match=r"OCI runtime record content mismatch: \['execution'\]"):
+        _check_oci_runtime_evidence(runtime, "acceptance", {runtime["runtime_identity"]["docker_cli_path"]})
+    _synchronize_oci_runtime_execution(runtime)
+    assert all(runtime[key] == value for key, value in identities.items())
+    assert runtime["mount_delivery"] == delivery
+    assert runtime["runtime_executions"] == runtime_executions
+    detached = json.loads(Path(runtime["record_path"]).read_text())
+    assert detached["execution"] == runtime["execution"]
+    assert detached["mount_delivery"] == delivery
+    _check_oci_runtime_evidence(runtime, "acceptance", {runtime["runtime_identity"]["docker_cli_path"]})
 
 
 def test_oci_runtime_record_tamper_is_rejected():
@@ -16489,6 +16984,45 @@ def test_inventory_handles_c_shell_continuations_and_huggingface():
     assert [download["kind"] for download in downloads] == ["file", "snapshot", "snapshot", "file", "snapshot", "snapshot", "snapshot"]
 
 
+def test_release_identity_is_schema_safe_injective_and_origin_preserving(tmp_path):
+    from jsonschema import Draft202012Validator
+
+    urls = [
+        "https://example.invalid",
+        "https://example.invalid/",
+        "http://example.invalid:80/payload.bin",
+        "https://example.invalid:443/payload.bin",
+        "http://example.invalid:8080/payload.bin",
+        "https://user:pa ss@example.invalid/payload.bin",
+        "https://example.invalid/org/first/config.json",
+        "https://example.invalid/org/second/config.json",
+        "https://example.invalid/payload.bin?x=1",
+        "https://example.invalid/payload.bin?x=2",
+        "https://example.invalid/payload.bin?x=hello%20world|a^b",
+    ]
+    records = []
+    for url in urls:
+        asset = _python_offline_file_asset(tmp_path / "payload.bin", url)
+        current = _release_inventory(url, asset)
+        assert current == _release_inventory(url, asset)
+        records.extend(current)
+
+    ids = [record["id"] for record in records]
+    assert len(ids) == len(set(ids)) == len(urls)
+    for record, url in zip(records, urls, strict=True):
+        member = posixpath.basename(urlsplit(url).path)
+        assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", record["id"])
+        assert record["id"].startswith(f"release/fetch.py/{member}/")
+        assert record["origin"] == f"release:{url}:{member}"
+        record.update(component_id="probe", behavior_id="probe/artifact")
+
+    schema = json.loads((Path(__file__).resolve().parents[2] / "docs/design/rocm-parity.schema.json").read_text())
+    record_schema = {"$defs": schema["$defs"], **schema["$defs"]["baseline_catalog"]["properties"]["records"]["items"]}
+    validator = Draft202012Validator(record_schema)
+    for record in records:
+        validator.validate(record)
+
+
 def test_snapshot_release_requires_complete_tree(tmp_path):
     revision = "1" * 40
     url = f"https://huggingface.co/org/model/tree/{revision}"
@@ -17798,6 +18332,43 @@ def test_http_loop_reaching_definitions_converge():
     ]
 
 
+def test_python_deferred_scope_convergence_ignores_transient_binding_changes():
+    source = (
+        "def helper(value):\n"
+        "    return value\n"
+        "def parse(data):\n"
+        "    parsed = []\n"
+        "    for alignment in (4, 8):\n"
+        "        try:\n"
+        "            offset = 0\n"
+        "            while offset < len(data):\n"
+        "                helper(offset)\n"
+        "                offset += 1\n"
+        "        except ValueError as error:\n"
+        "            parsed.append(error)\n"
+        "        else:\n"
+        "            return parsed\n"
+        "    raise ValueError(parsed[0])\n"
+    )
+    assert _python_dynamic_inventory("transient_bindings.py", source) == ([], [])
+
+
+def test_python_recursive_call_inputs_widen_without_losing_http_markers():
+    source = (
+        "import requests\n"
+        "def expand(arguments, active=()):\n"
+        "    expanded = []\n"
+        "    for argument in arguments:\n"
+        "        active[0].get(PAYLOAD_URL)\n"
+        "        expanded.extend(expand(arguments, (*active, argument)))\n"
+        "    return expanded\n"
+        "expand([requests.Session()])\n"
+    )
+    _, downloads = _python_dynamic_inventory("recursive_expand.py", source)
+    assert downloads
+    assert {(download["url"], download["expression"]) for download in downloads} == {(None, "PAYLOAD_URL")}
+
+
 def test_http_bare_annotations_preserve_existing_clients():
     source = (
         "import httpx\n"
@@ -17941,6 +18512,15 @@ def _python_huggingface_file_asset(path, url, revision):
     asset = _python_offline_file_asset(path, url)
     asset["revision"] = revision
     return asset
+
+
+def _python_openclip_config_asset(path, url, revision):
+    path.write_bytes(b"{}\n")
+    digest = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    return {
+        "path": str(path), "kind": "file", "digest": digest, "source_path": "fetch.py", "revision": revision,
+        "members": [{"path": "open_clip_config.json", "type": "file", "digest": digest, "exports": [], "dynamic": []}],
+    }
 
 
 def test_huggingface_typed_aliases_preserve_api_and_revision():
@@ -18428,7 +19008,7 @@ def test_huggingface_import_forms_preserve_typed_identity(tmp_path):
         star_url: _python_huggingface_file_asset(tmp_path / "star.onnx", star_url, revision),
         submodule_url: _python_huggingface_file_asset(tmp_path / "submodule.onnx", submodule_url, revision),
         dataset_url: _snapshot_release_asset("dataset.py", tmp_path / "dataset", {"data.arrow": b"data\n"}),
-        openclip_urls[0]: _python_huggingface_file_asset(tmp_path / "open_clip_config.json", openclip_urls[0], revision),
+        openclip_urls[0]: _python_openclip_config_asset(tmp_path / "open_clip_config.json", openclip_urls[0], revision),
         openclip_urls[1]: _python_huggingface_file_asset(tmp_path / "open_clip_model.safetensors", openclip_urls[1], revision),
         openclip_urls[2]: _python_huggingface_file_asset(tmp_path / "open_clip_pytorch_model.bin", openclip_urls[2], revision),
     }
@@ -18836,7 +19416,7 @@ def test_openclip_endpoint_argument_does_not_select_mirror(tmp_path):
 
     arguments = _python_source_inventory_arguments(tmp_path, source)
     arguments["resolved_revisions"] = {key: revision for key in keys}
-    mirror_asset = _python_huggingface_file_asset(tmp_path / "mirror-config.json", f"{mirror}/apple/model/resolve/{revision}/open_clip_config.json", revision)
+    mirror_asset = _python_openclip_config_asset(tmp_path / "mirror-config.json", f"{mirror}/apple/model/resolve/{revision}/open_clip_config.json", revision)
     mirror_asset["source_path"] = "mirror.py"
     arguments["offline_assets"] = {
         f"{mirror}/apple/model/resolve/{revision}/open_clip_config.json": mirror_asset,
@@ -18844,7 +19424,7 @@ def test_openclip_endpoint_argument_does_not_select_mirror(tmp_path):
     with pytest.raises(ParityError, match=f"missing offline input asset for {config_url}"):
         _source_inventory(**arguments)
     arguments["offline_assets"] = {
-        config_url: _python_huggingface_file_asset(tmp_path / "open_clip_config.json", config_url, revision),
+        config_url: _python_openclip_config_asset(tmp_path / "open_clip_config.json", config_url, revision),
         safe_url: _python_huggingface_file_asset(tmp_path / "open_clip_model.safetensors", safe_url, revision),
         default_url: _python_huggingface_file_asset(tmp_path / "open_clip_pytorch_model.bin", default_url, revision),
     }
@@ -18872,6 +19452,7 @@ def test_huggingface_repository_identity_is_validated_with_dynamic_filename(tmp_
     assert _source_inventory(**arguments)
     for wrong in (
         f"https://huggingface.co/org/other/resolve/{revision}/weights.onnx",
+        f"https://huggingface.co/org/actual/../other/resolve/{revision}/weights.onnx",
         f"https://huggingface.co/datasets/org/actual/resolve/{revision}/weights.onnx",
     ):
         arguments["resolved_urls"] = {key: wrong}
@@ -18949,10 +19530,10 @@ def test_openclip_tokenizer_uses_config_selected_repo_and_revision(tmp_path):
     tokenizer_url = f"https://huggingface.co/org/tokenizer/tree/{tokenizer_revision}"
     source = (
         "import open_clip\n"
-        f"open_clip.get_tokenizer('hf-hub:apple/model', revision='{config_revision}')\n"
+        f"open_clip.get_tokenizer('hf-hub:apple/model', revision='{tokenizer_revision}')\n"
     )
     _, downloads = _python_dynamic_inventory("fetch.py", source)
-    assert len(downloads) == 2 and all(download["revision"] is None for download in downloads)
+    assert len(downloads) == 2 and downloads[0]["revision"] is None and downloads[1]["revision"] == tokenizer_revision
     config_key = downloads[0]["resolution_key"]
     tokenizer_key = downloads[1]["resolution_key"]
     assert tokenizer_key.endswith(":tokenizer")
@@ -18993,6 +19574,147 @@ def test_openclip_tokenizer_uses_config_selected_repo_and_revision(tmp_path):
         if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
     } == {f"release:fetch.py:{config_url}", f"release:fetch.py:{tokenizer_url}"}
     arguments["resolved_urls"] = {tokenizer_key: f"https://huggingface.co/org/other/tree/{tokenizer_revision}"}
+    with pytest.raises(ParityError, match="contradictory Python download URL resolver"):
+        _source_inventory(**arguments)
+
+
+def test_openclip_dynamic_model_names_require_typed_resolution(tmp_path):
+    revision = "1" * 40
+    apis = ["create_model_from_pretrained", "create_model", "create_model_and_transforms"]
+    for api in apis:
+        source = f"import open_clip\nopen_clip.{api}(MODEL_NAME)\n"
+        _, downloads = _python_dynamic_inventory(f"{api}.py", source)
+        assert len(downloads) == 3
+        assert all(download["url"] is None and download["repository_identity"] is None for download in downloads)
+        assert all(download["kind"] == "file" for download in downloads)
+        assert all(download["url_resolution_key"].endswith(filename) for download, filename in zip(
+            downloads, ("open_clip_config.json", "open_clip_model.safetensors", "open_clip_pytorch_model.bin"),
+        ))
+
+    source = "import open_clip\nopen_clip.create_model_from_pretrained(MODEL_NAME)\n"
+    _, downloads = _python_dynamic_inventory("fetch.py", source)
+    revision_key = downloads[0]["resolution_key"]
+    urls = {
+        download["url_resolution_key"]: f"https://huggingface.co/org/actual/resolve/{revision}/{filename}"
+        for download, filename in zip(
+            downloads, ("open_clip_config.json", "open_clip_model.safetensors", "open_clip_pytorch_model.bin"),
+        )
+    }
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    with pytest.raises(ParityError, match="mutable or unresolved Hugging Face revision"):
+        _source_inventory(**arguments)
+    arguments["resolved_revisions"] = {revision_key: revision}
+    arguments["resolved_urls"] = urls
+    arguments["offline_assets"] = {
+        url: (_python_openclip_config_asset if filename == "open_clip_config.json" else _python_huggingface_file_asset)(tmp_path / filename, url, revision)
+        for url, filename in zip(urls.values(), ("open_clip_config.json", "open_clip_model.safetensors", "open_clip_pytorch_model.bin"))
+    }
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{url}" for url in urls.values()}
+
+
+def test_openclip_tokenizer_caller_revision_is_independent_of_config_revision(tmp_path):
+    config_revision = "1" * 40
+    caller_revision = "2" * 40
+    resolver_revision = "3" * 40
+    source = (
+        "import open_clip\n"
+        f"open_clip.get_tokenizer('hf-hub:apple/model', revision='{caller_revision}')\n"
+    )
+    _, downloads = _python_dynamic_inventory("fetch.py", source)
+    config_key = downloads[0]["resolution_key"]
+    tokenizer_key = downloads[1]["resolution_key"]
+    _, resolved = _python_dynamic_inventory(
+        "fetch.py", source,
+        resolved_revisions={config_key: config_revision, tokenizer_key: resolver_revision},
+    )
+    assert [download["url"] for download in resolved] == [
+        f"https://huggingface.co/apple/model/resolve/{config_revision}/open_clip_config.json",
+        f"https://huggingface.co/apple/model/tree/{caller_revision}",
+    ]
+
+    main_source = "import open_clip\nopen_clip.get_tokenizer('hf-hub:apple/model', revision='main')\n"
+    _, main_downloads = _python_dynamic_inventory("fetch.py", main_source)
+    main_key = main_downloads[0]["resolution_key"]
+    main_tokenizer_key = main_downloads[1]["resolution_key"]
+    arguments = _python_source_inventory_arguments(tmp_path, main_source)
+    arguments["resolved_revisions"] = {main_key: config_revision, main_tokenizer_key: resolver_revision}
+    config_url = f"https://huggingface.co/apple/model/resolve/{config_revision}/open_clip_config.json"
+    config_asset = tmp_path / "open_clip_config.json"
+    config_asset.write_text("{}")
+    config_digest = "sha256:" + hashlib.sha256(config_asset.read_bytes()).hexdigest()
+    arguments["offline_assets"] = {
+        config_url: {
+            "path": str(config_asset), "kind": "file", "digest": config_digest, "source_path": "fetch.py",
+            "revision": config_revision,
+            "members": [{"path": "open_clip_config.json", "type": "file", "digest": config_digest, "exports": [], "dynamic": []}],
+        },
+    }
+    with pytest.raises(ParityError, match="mutable or unresolved Hugging Face revision"):
+        _source_inventory(**arguments)
+
+
+def test_openclip_config_selected_text_tower_requires_autoconfig_and_model(tmp_path):
+    config_revision = "1" * 40
+    tower_revision = "2" * 40
+    config_url = f"https://huggingface.co/apple/model/resolve/{config_revision}/open_clip_config.json"
+    safe_url = f"https://huggingface.co/apple/model/resolve/{config_revision}/open_clip_model.safetensors"
+    default_url = f"https://huggingface.co/apple/model/resolve/{config_revision}/open_clip_pytorch_model.bin"
+    tower_url = f"https://huggingface.co/org/text-tower/tree/{tower_revision}"
+    source = "import open_clip\nopen_clip.create_model_from_pretrained('hf-hub:apple/model')\n"
+    _, downloads = _python_dynamic_inventory("fetch.py", source)
+    config_key = downloads[0]["resolution_key"]
+    config_resolution_key = config_key + ":text-config"
+    model_resolution_key = config_key + ":text-model"
+    _, resolved = _python_dynamic_inventory(
+        "fetch.py", source,
+        resolved_revisions={config_resolution_key: tower_revision, model_resolution_key: tower_revision},
+    )
+    assert any(download["api"] == "AutoConfig.from_pretrained" and download["url"] == f"https://huggingface.co/apple/model/tree/{tower_revision}" for download in resolved)
+    assert any(download["api"] == "AutoModel.from_pretrained" and download["url"] == f"https://huggingface.co/apple/model/tree/{tower_revision}" for download in resolved)
+
+    config_document = {
+        "model_cfg": {
+            "text_cfg": {
+                "hf_tokenizer_name": "org/tokenizer",
+                "hf_model_name": "org/text-tower",
+            },
+        },
+    }
+    config_asset = tmp_path / "open_clip_config.json"
+    config_asset.write_text(json.dumps(config_document))
+    config_digest = "sha256:" + hashlib.sha256(config_asset.read_bytes()).hexdigest()
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    arguments["resolved_revisions"] = {
+        config_key: config_revision,
+        config_resolution_key: tower_revision,
+        model_resolution_key: tower_revision,
+    }
+    arguments["offline_assets"] = {
+        config_url: {
+            "path": str(config_asset), "kind": "file", "digest": config_digest, "source_path": "fetch.py",
+            "revision": config_revision,
+            "members": [{"path": "open_clip_config.json", "type": "file", "digest": config_digest, "exports": [], "dynamic": []}],
+        },
+        safe_url: _python_huggingface_file_asset(tmp_path / "open_clip_model.safetensors", safe_url, config_revision),
+        default_url: _python_huggingface_file_asset(tmp_path / "open_clip_pytorch_model.bin", default_url, config_revision),
+    }
+    with pytest.raises(ParityError, match=f"missing offline input asset for {tower_url}"):
+        _source_inventory(**arguments)
+    tower_asset = _snapshot_release_asset(
+        "text-tower.py", tmp_path / "text-tower", {"config.json": b"{}\n", "model.safetensors": b"model\n"},
+    )
+    tower_asset["revision"] = tower_revision
+    arguments["offline_assets"][tower_url] = tower_asset
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{url}" for url in (config_url, safe_url, default_url, tower_url)}
+    arguments["resolved_urls"] = {model_resolution_key: f"https://huggingface.co/org/other/tree/{tower_revision}"}
     with pytest.raises(ParityError, match="contradictory Python download URL resolver"):
         _source_inventory(**arguments)
 
@@ -21167,6 +21889,182 @@ def test_http_loopback_dot_segments_backslashes_and_control_characters():
     ]
 
 
+def test_http_helper_calls_have_independent_outer_resolution_keys(tmp_path):
+    first = "https://example.invalid/helper-first.onnx"
+    second = "https://example.invalid/helper-second.onnx"
+    source = (
+        "import requests\n"
+        "def fetch(url):\n"
+        "    requests.get(url)\n"
+        "fetch(FIRST_URL)\n"
+        "fetch(SECOND_URL)\n"
+    )
+    _, downloads = _python_dynamic_inventory("fetch.py", source)
+    assert [(download["url"], download["expression"], download["offset"]) for download in downloads] == [
+        (None, "url", (4, 0)),
+        (None, "url", (5, 0)),
+    ]
+    first_key = "fetch.py:http:4:0:url"
+    second_key = "fetch.py:http:5:0:url"
+    assert [download["resolution_key"] for download in downloads] == [first_key, second_key]
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    arguments["resolved_urls"] = {first_key: first, second_key: second}
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, [first, second])
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{first}", f"release:fetch.py:{second}"}
+
+
+def test_snapshot_helper_calls_have_independent_outer_resolution_keys(tmp_path):
+    revision = "1" * 40
+    first = f"https://huggingface.co/org/first/tree/{revision}"
+    second = f"https://huggingface.co/org/second/tree/{revision}"
+    source = (
+        "from huggingface_hub import snapshot_download\n"
+        f"REVISION = '{revision}'\n"
+        "def fetch(repository):\n"
+        "    snapshot_download(repo_id=repository, revision=REVISION)\n"
+        "fetch(FIRST_REPO)\n"
+        "fetch(SECOND_REPO)\n"
+    )
+    _, downloads = _python_dynamic_inventory("fetch.py", source)
+    first_key = "fetch.py:snapshot_download:5:0:repository:REVISION"
+    second_key = "fetch.py:snapshot_download:6:0:repository:REVISION"
+    assert [(download["url"], download["expression"], download["offset"], download["resolution_key"]) for download in downloads] == [
+        (None, "repository", (5, 0), first_key),
+        (None, "repository", (6, 0), second_key),
+    ]
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    arguments["resolved_urls"] = {first_key: first, second_key: second}
+    arguments["offline_assets"] = {
+        first: _snapshot_release_asset("fetch.py", tmp_path / "first", {"config.json": b"first\n"}),
+        second: _snapshot_release_asset("fetch.py", tmp_path / "second", {"config.json": b"second\n"}),
+    }
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{first}", f"release:fetch.py:{second}"}
+
+
+def test_http_conditional_kwargs_preserve_bound_and_default_alternatives(tmp_path):
+    revision = "1" * 40
+    generic_urls = [
+        "https://example.invalid/bound?bound=yes",
+        "https://example.invalid/bound?other=yes",
+    ]
+    local_urls = [
+        "https://example.invalid/default",
+        "https://example.invalid/default?other=yes",
+    ]
+    generic_source = (
+        "import functools, requests\n"
+        "OPTIONS = {} if flag else {'params': {'other': 'yes'}}\n"
+        "fetch = functools.partial(requests.get, 'https://example.invalid/bound', params={'bound': 'yes'})\n"
+        "fetch(**OPTIONS)\n"
+    )
+    _, downloads = _python_dynamic_inventory("fetch.py", generic_source)
+    assert [download["url"] for download in downloads] == generic_urls
+    (tmp_path / "generic").mkdir()
+    arguments = _python_source_inventory_arguments(tmp_path / "generic", generic_source)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path / "generic", generic_urls)
+    _source_inventory(**arguments)
+
+    local_source = (
+        "import requests\n"
+        "OPTIONS = {} if flag else {'params': {'other': 'yes'}}\n"
+        "def fetch(options=OPTIONS):\n"
+        "    requests.get('https://example.invalid/default', **options)\n"
+        "fetch()\n"
+    )
+    _, downloads = _python_dynamic_inventory("fetch.py", local_source)
+    assert [download["url"] for download in downloads] == local_urls
+    (tmp_path / "local").mkdir()
+    arguments = _python_source_inventory_arguments(tmp_path / "local", local_source)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path / "local", local_urls)
+    _source_inventory(**arguments)
+
+    hf_source = (
+        "import functools\n"
+        "from huggingface_hub import snapshot_download\n"
+        f"OPTIONS = {{}} if flag else {{'repo_id': 'org/other'}}\n"
+        f"fetch = functools.partial(snapshot_download, repo_id='org/bound', revision='{revision}')\n"
+        "fetch(**OPTIONS)\n"
+    )
+    _, downloads = _python_dynamic_inventory("fetch.py", hf_source)
+    assert [download["url"] for download in downloads] == [
+        f"https://huggingface.co/org/bound/tree/{revision}",
+        f"https://huggingface.co/org/other/tree/{revision}",
+    ]
+
+
+def test_http_httpx_live_client_params_replace_constructor_defaults(tmp_path):
+    expected = [
+        "https://example.invalid/bound-httpx-live?token=new",
+        "https://example.invalid/partial-httpx-live?token=new",
+        "https://example.invalid/direct-httpx-live?token=new",
+    ]
+    source = (
+        "import functools, httpx\n"
+        "client = httpx.Client(params={'token': 'old'})\n"
+        "fetch = client.get\n"
+        "partial = functools.partial(client.get, 'https://example.invalid/partial-httpx-live')\n"
+        "client.params = {'token': 'new'}\n"
+        "fetch('https://example.invalid/bound-httpx-live')\n"
+        "partial()\n"
+        "client.get('https://example.invalid/direct-httpx-live')\n"
+    )
+    _, downloads = _python_dynamic_inventory("fetch.py", source)
+    assert [download["url"] for download in downloads] == expected
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, expected)
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{url}" for url in expected}
+
+    import httpx
+    client = httpx.Client(params={"token": "old"})
+    client.params = {"token": "new"}
+    assert str(client.build_request("GET", "https://example.invalid/direct-httpx-live").url) == expected[-1]
+
+
+def test_http_unicode_host_normalization_matches_real_clients(tmp_path):
+    cases = [
+        ("faß.de", "https://xn--fa-hia.de/a", "https://xn--fa-hia.de/a"),
+        ("fa%C3%9F.de", "https://fa%c3%9f.de/a", "https://fa%c3%9f.de/a"),
+        ("%66%61%73%73.de", "https://fass.de/a", "https://%66%61%73%73.de/a"),
+        ("%65%78%61%6d%70%6c%65.invalid", "https://example.invalid/a", "https://%65%78%61%6d%70%6c%65.invalid/a"),
+        ("example%2Einvalid", "https://example.invalid/a", "https://example%2einvalid/a"),
+        ("Example.INVALID", "https://example.invalid/a", "https://example.invalid/a"),
+        ("xn--fa-hia.de", "https://xn--fa-hia.de/a", "https://xn--fa-hia.de/a"),
+        ("bücher.de", "https://xn--bcher-kva.de/a", "https://xn--bcher-kva.de/a"),
+        ("b%C3%BCcher.de", "https://b%c3%bccher.de/a", "https://b%c3%bccher.de/a"),
+    ]
+    source = "import httpx, requests\n" + "".join(
+        f"requests.get('https://{host}/a')\nhttpx.get('https://{host}/a')\n" for host, _, _ in cases
+    )
+    _, downloads = _python_dynamic_inventory("fetch.py", source)
+    expected = [url for _, requests_url, httpx_url in cases for url in (requests_url, httpx_url)]
+    assert [download["url"] for download in downloads] == expected
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, expected)
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{url}" for url in expected}
+
+    import httpx
+    import requests
+    for host, requests_url, httpx_url in cases:
+        assert requests.Request("GET", f"https://{host}/a").prepare().url == requests_url
+        assert str(httpx.Request("GET", f"https://{host}/a").url) == httpx_url
+
+
 def test_http_urllib_request_urls_are_pinned_and_dynamic_keys_stable(tmp_path):
     actual = "https://example.invalid/request-actual.onnx"
     resolved = "https://example.invalid/request-dynamic.onnx"
@@ -21502,7 +22400,7 @@ def test_http_function_defaults_explicit_arguments_and_local_returns(tmp_path):
         "mapping.get(MAPPING_URL)\n"
     )
     _, downloads = _python_dynamic_inventory("fetch.py", source)
-    assert [download["url"] for download in downloads] == urls
+    assert [download["url"] for download in downloads] == [*urls[:7], urls[6], *urls[7:]]
     arguments = _python_source_inventory_arguments(tmp_path, source)
     with pytest.raises(ParityError, match=f"missing offline input asset for {urls[0]}"):
         _source_inventory(**arguments)

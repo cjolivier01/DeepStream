@@ -6,6 +6,7 @@ import binascii
 import csv
 import hashlib
 import io
+import json
 import os
 import posixpath
 import re
@@ -929,6 +930,19 @@ def snapshot_tree(root: Path) -> dict[str, Any]:
     entries.sort(key=lambda entry: entry["path"])
     _validate_entries(entries, f"snapshot tree {label}")
     return {"entries": entries}
+
+
+def source_input_digest(path: Path) -> str:
+    path = Path(path)
+    if path.is_dir():
+        details = path.stat()
+        identity = {
+            "root": {"mode": stat.S_IMODE(details.st_mode), "uid": details.st_uid, "gid": details.st_gid},
+            "entries": snapshot_tree(path)["entries"],
+        }
+        encoded = json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+        return _SHA256_PREFIX + hashlib.sha256(encoded).hexdigest()
+    return _SHA256_PREFIX + hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def debian_ar_members(data: bytes, label: str = "deb") -> dict[str, bytes]:

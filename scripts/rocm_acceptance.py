@@ -9,13 +9,13 @@ import re
 import shlex
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from scripts.rocm_binary_evidence import snapshot_tree
-from scripts.rocm_execution import auxiliary_shell_commands, canonical_digest, compiler_argument_inputs, execute, read_activity_trace, validate_activity_executions, validate_execution_record
+from scripts.rocm_binary_evidence import snapshot_tree, source_input_digest
+from scripts.rocm_execution import activity_behavior_metadata_inputs, activity_search_paths, auxiliary_shell_commands, canonical_digest, compiler_argument_inputs, execute, read_activity_trace, validate_activity_executions, validate_execution_record
 
 _PRODUCTION_SCHEMA = "deepstream-rocm-acceptance-production-v1"
 
@@ -108,15 +108,16 @@ def _validate_compilation_method(method: dict[str, Any], environment: dict[str, 
         _validate_auxiliary_operation(method)
 
 
-def _activity_inputs(trace_path: Path, cwd: Path, argv: list[str], preexisting_paths: set[str] | None = None, initial_symlinks: dict[str, str] | None = None, initial_symlink_inodes: dict[str, list[int]] | None = None, initial_non_symlinks: list[str] | None = None, initial_descriptors: dict | None = None, initial_sealed_directories: list[str] | None = None) -> tuple[dict[str, list[str]], set[str], set[str]]:
+def _activity_inputs(trace_path: Path, cwd: Path, argv: list[str], preexisting_paths: set[str] | None = None, initial_symlinks: dict[str, str] | None = None, initial_symlink_inodes: dict[str, list[int]] | None = None, initial_non_symlinks: list[str] | None = None, initial_descriptors: dict | None = None, initial_sealed_directories: list[str] | None = None, evidence_paths: Iterable[Path] = (), search_paths: Iterable[Path] = ()) -> tuple[dict[str, list[str]], set[str], set[str]]:
     closure = read_activity_trace(trace_path, cwd, preexisting_paths, initial_symlinks, initial_symlink_inodes, initial_non_symlinks, initial_descriptors, initial_sealed_directories)
     trusted_roots = ("/bin", "/sbin", "/lib", "/lib64", "/usr", "/etc", "/proc", "/sys", "/dev")
     inputs = {
         value for value in closure["inputs"]
         if not any(Path(value).is_relative_to(root) for root in trusted_roots)
     }
+    metadata_inputs = activity_behavior_metadata_inputs(closure, evidence_paths, search_paths)
     metadata_inputs = {
-        value for value in closure["metadata_inputs"]
+        value for value in metadata_inputs
         if not any(Path(value).is_relative_to(root) for root in trusted_roots)
     }
     for argument in argv[1:]:
@@ -183,7 +184,7 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
                 continue
             if not candidate.is_absolute() or str(candidate.resolve()) != source_path or not any(candidate.is_relative_to(source_root) for source_root in source_roots):
                 raise ValueError(f"acceptance method {method_id} source input is outside sealed roots: {source_path}")
-            if _digest_file(candidate) != expected_digest:
+            if source_input_digest(candidate) != expected_digest:
                 raise ValueError(f"acceptance method {method_id} source input digest mismatch for {source_path}")
         before = _entries(root)
         root_metadata_before = _root_metadata(root)
@@ -218,7 +219,12 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
         invocation = evidence["invocation"]
         preexisting_paths = {str(root / entry["path"]) for entry in before}
         activity = invocation["activity_trace"]
-        closure, activity_inputs, activity_metadata_inputs = _activity_inputs(Path(activity["path"]), Path(invocation["cwd"]), invocation["argv"], preexisting_paths, activity["symlinks"], activity["symlink_inodes"], activity["non_symlinks"], activity["inherited_descriptors"], activity.get("sealed_directories"))
+        closure, activity_inputs, activity_metadata_inputs = _activity_inputs(
+            Path(activity["path"]), Path(invocation["cwd"]), invocation["argv"], preexisting_paths,
+            activity["symlinks"], activity["symlink_inodes"], activity["non_symlinks"], activity["inherited_descriptors"], activity.get("sealed_directories"),
+            (Path(evidence["terminal"]["stdout_path"]), Path(evidence["terminal"]["stderr_path"])),
+            activity_search_paths(Path(invocation["cwd"]), invocation["environment"]),
+        )
         for value in [*closure["outputs"], *closure["mutations"]]:
             candidate = Path(value)
             if dependency_file is not None and candidate == dependency_file:

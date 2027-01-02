@@ -2423,7 +2423,11 @@ declared new outputs, forbids modification of earlier outputs, and requires
 prerequisite terminal timestamps before each dependent start. The production
 record binds every method envelope, output, and dependency to its build/package
 ledger record, while generator files must be tracked in `evaluation_commit`.
-Validation independently derives exact before/after symlink maps, preserves
+Regular `source_inputs` retain their file-content SHA-256. A sealed directory
+source input instead uses a deterministic identity over root mode/UID/GID and
+the sorted recursive `snapshot_tree` entries; producer and independent validation
+accept the same directory identity. Validation independently derives exact
+before/after symlink maps, preserves
 preexisting unrelated links, and requires every declared link to be newly
 created with the declared target. Complete entries are compared for every
 preexisting path: type, digest/target, mode, UID, and GID must be preserved and
@@ -2462,9 +2466,11 @@ intermediate symlink before applying `..`, and same-inode symlink hard-link
 renames preserve both names. Process creation carries cwd
 ancestry across `fork`/`vfork`/`clone`/`clone3`; `CLONE_FS` shares subsequent
 cwd changes, other children receive a copy, and unknown relative ancestry fails
-closed. Actual `exit`/`exit_group` marks retirement without changing earlier
-state; a later clone-based PID reuse resets executable, cwd, and descriptor state
-and inherits it from the new parent. Pending process creation captures inheritance,
+closed. Actual `exit`/`exit_group`, fatal records such as
+`--- SIGSEGV ... ---`, and `+++ killed by SIGSEGV ... +++` mark retirement
+without changing earlier state; nonfatal signal-delivery records do not. A later
+clone-based PID reuse resets executable, cwd, and descriptor state and inherits
+it from the new parent. Pending process creation captures inheritance,
 with the candidate child bound to the exact PID returned by clone; an unrelated
 or exited PID cannot use another process's pending clone for ancestry, cwd, or
 descriptors. A child that has already exited when its clone resumes remains retired;
@@ -2492,8 +2498,10 @@ record directory metadata in `directory_metadata_inputs`, separate from content
 reads. Behavior-input reconciliation excludes implicit ancestor directories of
 actual activity and non-directory metadata, stdout/stderr evidence streams,
 runtime search paths, and directories whose descriptors perform
-`getdents`/`getdents64` enumeration. Standalone explicit directory
-`stat`/`statx`/`fstat` evidence remains a required behavior input.
+`getdents`/`getdents64` enumeration. Producer and independent validation apply
+this same filter, including archive-package evidence round trips. Explicit
+directory `stat`/`statx`/`fstat` evidence remains a required behavior input
+across a later non-enumerating `O_DIRECTORY` open.
 `install-assets` and `native-finalize` require declared behavior-relevant
 directory metadata and reject undeclared directory-derived mode changes;
 descriptor mutations clear any provisional enumeration classification.
@@ -2781,7 +2789,9 @@ Directory mounts are recomputed with `_tree_identity` and shadow earlier entries
 at their targets in request order before closure resolution:
 `[inner-file, outer-directory]` exposes the outer provider, while the reversed
 order exposes the inner provider. Native closure is evaluated on that actual
-derived tree. Every read-only file or directory mount is delivered in a flattened
+derived tree. Final mount-target symlinks resolve to their image referents before
+shadowing, preserving the links and matching direct-Docker bytes and providers in
+both nested request orders. Every read-only file or directory mount is delivered in a flattened
 derived run image rather than a writable bind snapshot. Docker exports the
 selected rootfs, and the runner writes a deterministic replacement archive that
 removes mounted targets, preserves unaffected original hardlink groups, and
@@ -2790,8 +2800,12 @@ image/archive identities remain separate, with exact
 create/export/import/save/inspect executions. Independent validation recomputes
 that archive byte-for-byte from the export and construction-time mount metadata
 and verifies the derived OCI config and flattened diff ID. Derived healthchecks
-preserve `StartPeriod`, `StartInterval`, and exact `CMD`/`CMD-SHELL` test forms;
-independent validation compares the complete `Healthcheck` object. Host
+preserve `StartPeriod`, `StartInterval`, and exact `CMD`/`CMD-SHELL` test forms,
+including multiline and JSON-looking shell strings. Healthcheck-bearing images
+add authenticated import-inspection and load executions with a deterministic
+config archive based on the inspected import result, avoiding Dockerfile
+reparse ambiguity. Independent validation recomputes that archive and compares
+the complete `Healthcheck` object. Host
 writes to the original or sealed mount therefore cannot alter container reads,
 even when restored before exit and validation. Initial sealing requires the
 original file digest or directory tree identity to equal the sealed identity,
@@ -2881,7 +2895,9 @@ contradiction checks; a shared legacy `path:REPO` entry is valid only for one
 unresolved callsite and cannot bind independent repositories or filenames.
 Resolved URLs must also match every statically known repository identity,
 revision, filename, repository type, and endpoint before their assets are
-accepted, including model repositories without a URL prefix.
+accepted, including model repositories without a URL prefix. Repository paths
+are canonicalized before comparison so dot segments cannot substitute a
+different repository.
 `datasets.load_dataset` requires an immutable revision and dataset snapshot
 evidence for Hub repositories, while direct `data_files` URLs independently
 require file evidence and reject contradictory resolver entries. Lists, tuples,
@@ -2894,6 +2910,11 @@ typed resolution and mutable revisions fail. OpenCLIP `create_model`,
 `create_model_and_transforms`, and `create_model_from_pretrained` share the same
 official `hf-hub:` config, safetensors, and default-weight file evidence;
 built-in `ViT-B-32`/`openai` resolution requires both weight alternatives.
+Unresolved dynamic model names require typed resolution with independent
+per-file URL keys rather than silently disappearing. Config-selected
+`model_cfg.text_cfg.hf_model_name` additionally requires
+`AutoConfig.from_pretrained` and, when default tower loading is enabled,
+`AutoModel.from_pretrained` snapshot evidence with immutable revisions.
 OpenCLIP 3.2.0 downloads those weights before checking `load_weights`, so a
 false flag cannot suppress their evidence. Its `revision` argument is absorbed
 into model kwargs and is not a Hub pin, so only an independently resolved
@@ -2903,7 +2924,9 @@ OpenCLIP evidence uses the official default Hub endpoint. `get_tokenizer`
 additionally requires the Hub config and `AutoTokenizer.from_pretrained`
 snapshot evidence. Sealed `model_cfg.text_cfg.hf_tokenizer_name` selects the
 tokenizer repository, with independent immutable revisions for config and
-tokenizer assets. File URLs follow `hf_hub_url` identity:
+tokenizer assets. The caller revision reaches `AutoTokenizer.from_pretrained`
+and cannot be replaced by the config revision; mutable `main` fails without a
+typed immutable resolution. File URLs follow `hf_hub_url` identity:
 filename/subfolder paths and revisions are percent-encoded, explicit endpoint
 mirrors are preserved, and unencoded assets cannot satisfy encoded URLs.
 `functools.partial` retains the underlying API and evidence kind even when
@@ -2952,12 +2975,15 @@ through imported aliases and `functools`; `__import__('functools',
 fromlist=['partial'])` is equivalent. `functools.partial` snapshots its callable
 and bound positional/keyword values, composes them with invocation arguments,
 and retains URLs for bound methods, unbound methods, and zero-argument
-invocations. Invocation keywords override matching partial-bound keywords.
-Unknown `**kwargs` alternatives retain both the bound and resolved possibilities
-without treating either as stale, and resolver entries apply to unresolved
-alternatives while static alternatives remain independently pinned. An open
-`**BOUND` never hides an explicit invocation: its literal URL expression and the
-independent bound alternative both require full-URL evidence.
+invocations. Invocation keywords override matching partial-bound keywords only
+when every mapping alternative contains the key; an empty alternative preserves
+bound and local-default values. Unknown `**kwargs` alternatives retain both the
+bound and resolved possibilities without treating either as stale, and resolver
+entries apply to unresolved alternatives while static alternatives remain
+independently pinned. Closed conditional mappings do not invent additional open
+revisions or repositories. An open `**BOUND` never hides an explicit invocation:
+its literal URL expression and the independent bound alternative both require
+full-URL evidence.
 `urllib.request.Request`, `httpx.Request`, and `requests.Request().prepare()`
 produce typed request values that survive aliases. `urlopen` and synchronous or
 asynchronous client `send` calls consume the originating URL rather than the
@@ -2987,20 +3013,25 @@ evidence or contradictory resolver entries cannot satisfy a parameterized URL.
 identity calculation. Mapping parameters override matching default keys without
 changing their insertion position; Requests pair lists replace Session defaults,
 while HTTPX merges pair lists by key. Bound method aliases and partials read
-their receiver's live parameter state at invocation time. Repeated and list
+their receiver's live parameter state at invocation time, so reassigning
+`client.params` replaces constructor defaults with HTTPX semantics. Repeated and list
 values survive, and `params[...]` writes and `params.update(...)`, including
 keyword-only updates, retain reaching order and values. Mutable function
 defaults and partial-bound mappings/lists preserve reference semantics:
 subscript mutations update live values at each callsite, structured rebinding
 leaves the original object intact, and string rebinding remains value-based.
-Release member IDs include the complete authority and query, plus the empty-path
-versus `/` distinction, so scheme, userinfo, port, host, query, or empty-path
-differences cannot collide at one member path.
+Release member IDs append the full resource URL's UTF-8 bytes as lowercase hex,
+so scheme, userinfo, port, host, repository path, query, or empty-path
+differences cannot collide at one member path. The hex suffix is deterministic,
+injective, and schema-compatible; the complete unencoded URL remains in the
+release record's typed `origin` for validation.
 Raw URLs are normalized like the corresponding client: Requests decodes
 unreserved path escapes, preserves reserved path escapes, and re-encodes existing
 query escapes with uppercase hex, while HTTPX preserves valid and invalid escape
 triplets and removes default HTTP/HTTPS ports. Both remove dot segments without
-collapsing duplicate slashes and use IDNA for Unicode hosts. They percent-encode
+collapsing duplicate slashes and use punycode for raw Unicode hosts. Requests
+decodes percent-encoded unreserved host letters, while HTTPX preserves them;
+both lowercase hosts and percent hex. They percent-encode
 raw Unicode, userinfo, tabs, `|`, `^`, and control characters according to their
 own rules: Requests adds `/` for an empty path and encodes backslashes and square
 brackets; HTTPX leaves backslashes, `|`, `^`, valid reserved characters, and
@@ -3039,7 +3070,9 @@ revisions always require their callsite's typed resolver entry. Every statically
 known Python HTTP URL alternative emits its own URL/release record. Residual
 dynamic HTTP URLs carry a `resolution_key` of the form
 `path:http:line:column:expression`, so independent callsites require independent
-resolver entries. A legacy `path:expression` entry remains valid only for one
+resolver entries. Local helper calls use the outer invocation's line and column
+with the inner URL expression, and the same outer identity applies to
+`snapshot_download` helpers. A legacy `path:expression` entry remains valid only for one
 unresolved HTTP callsite; a legacy key colliding across callsites fails rather
 than silently sharing one URL. URL download and mutable
 content semantics are derived from each regex match's own source position, so

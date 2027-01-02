@@ -1627,6 +1627,12 @@ def _copy_memfd_to_path(descriptor: int, path: Path) -> None:
             offset += len(chunk)
 
 
+def _sealed_context_tar_filter(member: tarfile.TarInfo, destination: str) -> tarfile.TarInfo:
+    filtered = tarfile.tar_filter(member, destination)
+    filtered.mode = member.mode
+    return filtered
+
+
 def _sealed_context_archive(context: Path, expected_entries: list[dict[str, Any]], archive_path: Path) -> tuple[int, str, list[dict[str, Any]]]:
     descriptor = _new_sealed_memfd("rocm-build-context")
     try:
@@ -1671,7 +1677,7 @@ def _sealed_context_archive(context: Path, expected_entries: list[dict[str, Any]
             extracted.mkdir()
             with os.fdopen(os.dup(descriptor), "rb") as stream:
                 with tarfile.open(fileobj=stream, mode="r") as archive:
-                    archive.extractall(extracted, filter="tar")
+                    archive.extractall(extracted, filter=_sealed_context_tar_filter)
             _, archive_entries = _tree_identity(extracted)
         stable = lambda entries: [{key: value for key, value in entry.items() if key != "mtime_ns"} for entry in entries]
         if stable(archive_entries) != stable(expected_entries):
@@ -2116,19 +2122,49 @@ def _normalize_mounts(
     return result
 
 
+def _original_directory_mount_entries_match(original_entries: list[dict[str, Any]], sealed_entries: list[dict[str, Any]], *, original_root: Path, sealed_root: Path) -> bool:
+    def projected(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        result = []
+        for entry in entries:
+            ignored = set()
+            if entry["path"] == ".git":
+                ignored = {"mtime_ns"}
+            elif entry["path"] == ".git/index":
+                ignored = {"digest", "mode", "mtime_ns", "size"}
+            result.append({key: value for key, value in entry.items() if key not in ignored})
+        return result
+
+    def root_metadata(root: Path) -> dict[str, Any]:
+        details = root.lstat()
+        return {
+            "mode": stat.S_IMODE(details.st_mode), "uid": details.st_uid, "gid": details.st_gid,
+            "size": details.st_size, "mtime_ns": details.st_mtime_ns,
+        }
+
+    return root_metadata(original_root) == root_metadata(sealed_root) and projected(original_entries) == projected(sealed_entries)
+
+
 def _assert_mounts_unchanged(mounts: Iterable[Mapping[str, Any]]) -> None:
     for mount in mounts:
         if not mount["read_only"]:
             continue
         source = Path(str(mount["source"]))
-        current = file_digest(source) if mount["source_type"] == "file" else _tree_identity(source)[0]
+        source_entries = None
+        if mount["source_type"] == "file":
+            current = file_digest(source)
+        else:
+            current, source_entries = _tree_identity(source)
         if current != mount["source_digest"]:
             raise ValueError(f"bind mount source changed during container execution: {source}")
         original = mount.get("original_source")
         if original is not None:
             original_path = Path(original)
-            original_identity = file_digest(original_path) if mount["source_type"] == "file" else _tree_identity(original_path)[0]
-            if original_identity != mount["original_source_digest"]:
+            if mount["source_type"] == "file":
+                unchanged = file_digest(original_path) == mount["original_source_digest"]
+            else:
+                _, original_entries = _tree_identity(original_path)
+                unchanged = mount["original_source_digest"] == current and _original_directory_mount_entries_match(original_entries, source_entries, original_root=original_path, sealed_root=source)
+            if not unchanged:
                 raise ValueError(f"original bind mount {mount['source_type']} changed during container execution: {original}")
 
 
@@ -2947,9 +2983,6 @@ def _docker_import_changes(runtime: Mapping[str, Any]) -> list[str]:
         changes.extend(["--change", f"STOPSIGNAL {runtime['StopSignal']}"])
     if runtime.get("Shell") is not None:
         changes.extend(["--change", "SHELL " + json.dumps(runtime["Shell"], separators=(",", ":"))])
-    healthcheck = runtime.get("Healthcheck")
-    if healthcheck:
-        changes.extend(["--change", _docker_healthcheck_instruction(healthcheck)])
     for declaration in runtime.get("OnBuild") or []:
         changes.extend(["--change", f"ONBUILD {declaration}"])
     if runtime.get("Entrypoint") is not None:
@@ -2959,10 +2992,49 @@ def _docker_import_changes(runtime: Mapping[str, Any]) -> list[str]:
     return changes
 
 
+def _write_mount_healthcheck_image_archive(rootfs: Path, reference: str, imported_inspection: Mapping[str, Any], healthcheck: Mapping[str, Any], output: Path) -> dict[str, Any]:
+    diff_ids = imported_inspection.get("RootFS", {}).get("Layers")
+    if not isinstance(diff_ids, list) or len(diff_ids) != 1 or file_digest(rootfs) != diff_ids[0]:
+        raise ValueError("imported mount image rootfs identity mismatch")
+    runtime = copy.deepcopy(imported_inspection.get("Config") or {})
+    runtime["Healthcheck"] = copy.deepcopy(healthcheck)
+    document = {
+        "architecture": imported_inspection["Architecture"],
+        "config": runtime,
+        "created": imported_inspection["Created"],
+        "os": imported_inspection["Os"],
+        "rootfs": {"type": "layers", "diff_ids": diff_ids},
+    }
+    config_bytes = json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
+    config_digest = "sha256:" + hashlib.sha256(config_bytes).hexdigest()
+    config_name = config_digest.removeprefix("sha256:") + ".json"
+    manifest_bytes = json.dumps([{
+        "Config": config_name,
+        "RepoTags": [reference],
+        "Layers": ["rootfs.tar"],
+    }], sort_keys=True, separators=(",", ":")).encode()
+
+    def add_bytes(archive: tarfile.TarFile, name: str, content: bytes) -> None:
+        member = tarfile.TarInfo(name)
+        member.mode = 0o600
+        member.size = len(content)
+        archive.addfile(member, io.BytesIO(content))
+
+    with tarfile.open(output, "w", format=tarfile.PAX_FORMAT) as archive:
+        add_bytes(archive, "manifest.json", manifest_bytes)
+        add_bytes(archive, config_name, config_bytes)
+        member = tarfile.TarInfo("rootfs.tar")
+        member.mode = 0o600
+        member.size = rootfs.stat().st_size
+        with rootfs.open("rb") as stream:
+            archive.addfile(member, stream)
+    return {"path": str(output), "digest": file_digest(output), "config_digest": config_digest}
+
+
 def _write_mount_image_archive(original: Path, mounts: list[dict[str, Any]], inspection: Mapping[str, Any], output: Path) -> str:
     rootfs = {entry["path"]: entry for entry in inspection["rootfs_entries"]}
     targets = {
-        mount["target"]: _logical_layer_path(rootfs, mount["target"].lstrip("/"), follow_final=False)
+        mount["target"]: _logical_layer_path(rootfs, mount["target"].lstrip("/"), follow_final=True)
         for mount in mounts
     }
 
@@ -3159,12 +3231,32 @@ def _deliver_mount_image(
     finally:
         invoke([docker, "rm", "--force", helper_name], "export-remove")
     derived_digest = _write_mount_image_archive(export_path, mounts, archive_inspection["inspection"], derived_path)
+    original_healthcheck = (image_inspection.get("Config") or {}).get("Healthcheck")
     import_record, _, import_output, _ = invoke([
         docker, "import", *_docker_import_changes(image_inspection.get("Config") or {}), str(derived_path), derived_reference,
     ], "import")
-    derived_config_digest = import_output.decode().strip().splitlines()[-1]
-    if re.fullmatch(r"sha256:[0-9a-f]{64}", derived_config_digest) is None:
+    imported_config_digest = import_output.decode().strip().splitlines()[-1]
+    if re.fullmatch(r"sha256:[0-9a-f]{64}", imported_config_digest) is None:
         raise ValueError(f"derived mount image import did not return a config digest: {import_output!r}")
+    derived_config_digest = imported_config_digest
+    imported_inspection = None
+    imported_inspect_evidence = None
+    healthcheck_archive = None
+    if original_healthcheck:
+        _, imported_inspect_evidence, imported_inspect_output, _ = invoke([
+            docker, "image", "inspect", "--format", "{{json .}}", imported_config_digest,
+        ], "import-inspect")
+        imported_inspection = _json_output(imported_inspect_output, "imported mount image inspect")
+        if not isinstance(imported_inspection, dict) or imported_inspection.get("Id") != imported_config_digest:
+            raise ValueError("imported mount image identity mismatch")
+        if imported_inspection.get("RootFS", {}).get("Layers") != [derived_digest]:
+            raise ValueError("imported mount image does not have the authenticated flattened rootfs")
+        healthcheck_path = _require_new_output(evidence_root / f"{identity}.mount-healthcheck-image.tar", "mount healthcheck image archive")
+        healthcheck_archive = _write_mount_healthcheck_image_archive(
+            derived_path, derived_reference, imported_inspection, original_healthcheck, healthcheck_path,
+        )
+        derived_config_digest = healthcheck_archive["config_digest"]
+        invoke([docker, "load", "--input", str(healthcheck_path)], "load")
     _, inspect_evidence, inspect_output, _ = invoke([
         docker, "image", "inspect", "--format", "{{json .}}", derived_config_digest,
     ], "inspect")
@@ -3215,6 +3307,11 @@ def _deliver_mount_image(
         "image_inspection_stdout_digest": inspect_evidence["terminal"]["stdout_digest"],
         "image_manifest_digest": saved_inspection["image_manifest_digest"],
         "image_config_digest": derived_config_digest,
+        "imported_image_config_digest": imported_config_digest,
+        "imported_image_inspection": imported_inspection,
+        "imported_image_inspection_stdout_path": imported_inspect_evidence["terminal"]["stdout_path"] if imported_inspect_evidence else None,
+        "imported_image_inspection_stdout_digest": imported_inspect_evidence["terminal"]["stdout_digest"] if imported_inspect_evidence else None,
+        "healthcheck_image_archive": healthcheck_archive,
         "layer_digests": saved_inspection["layer_digests"],
         "diff_ids": saved_inspection["diff_ids"],
         "import_execution": import_record,
