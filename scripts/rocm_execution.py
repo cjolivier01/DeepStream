@@ -3505,6 +3505,12 @@ def _historical_image_reference(image: dict[str, Any]) -> dict[str, Any]:
 def _sealed_execution_mounts(invocation: dict[str, Any]) -> list[dict[str, Any]]:
     if invocation["execution_backend"] != "oci":
         return []
+    container_argv = invocation.get("container_argv")
+    if container_argv is None:
+        if invocation.get("container_command") != invocation["command"]:
+            return []
+    elif container_argv != invocation["argv"]:
+        return []
     records = invocation.get("mounts")
     if records is None:
         return []

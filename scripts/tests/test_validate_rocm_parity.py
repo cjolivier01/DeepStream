@@ -18128,6 +18128,22 @@ def _simulate_mounted_execution(record, target):
     return _rewrite_execution_envelopes(record, common_mutator=mutate)
 
 
+def test_oci_host_tool_does_not_resolve_through_container_mounts(tmp_path):
+    empty = tmp_path / "empty-mount"
+    empty.mkdir()
+    mount = _directory_mount(empty, "/bin")
+    record = execute(
+        ["/bin/sh", "-c", "printf host-tool-ok"], cwd=tmp_path, evidence_root=tmp_path,
+        execution_id="host-tool-launch", acceptance_run_id="acceptance", parent_execution_id="driver",
+        environment={"PATH": "/usr/bin:/bin"}, execution_backend="oci",
+        image_manifest_digest="sha256:" + "1" * 64, image_config_digest="sha256:" + "2" * 64,
+        container_command=["/bin/worker"], mounts=[mount],
+    )
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    assert evidence["invocation"]["executable_path"] == str(Path("/bin/sh").resolve())
+    assert evidence["invocation"]["container_argv"] == ["/bin/worker"]
+
+
 def test_oci_sealed_file_mount_resolves_physical_source_identity(tmp_path):
     mounted = tmp_path / "sealed-shell"
     shutil.copy2("/bin/sh", mounted)
@@ -18144,6 +18160,9 @@ def test_oci_sealed_file_mount_resolves_physical_source_identity(tmp_path):
     evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
     physical = evidence["invocation"]["execution_image"]["images"][0]["source"]
     assert physical["path"] == "/bin/sh" and physical["device"] == mounted.stat().st_dev and physical["inode"] == mounted.stat().st_ino
+    record = _rewrite_execution_envelopes(record, common_mutator=lambda document: document.__setitem__("container_argv", None))
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    assert evidence["invocation"]["container_argv"] is None
     host = Path("/bin/sh").stat()
 
     def substitute_host_identity(document):

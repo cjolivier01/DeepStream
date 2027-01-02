@@ -2720,8 +2720,10 @@ tracer, `--argv0`, and a successful initial sealed `execve`. Validation
 independently reparses digest-verified shebangs and checks source and memfd
 identities, launch and inherited-descriptor mappings, execution supervisor redirects,
 original-path restoration, and the final activity identity. OCI source paths
-are resolved through the invocation's normalized read-only sealed mounts. File
-mounts match only their exact target; directory mounts cover descendants, and
+are resolved through the invocation's normalized read-only sealed mounts when
+the full invocation argv is the in-container command; host-side OCI tooling
+keeps host resolution. File mounts match only their exact target; directory
+mounts cover descendants, and
 the longest canonical target wins over broader mount or explicit path mappings.
 A selected mount root is independently rehashed using its file or directory
 identity evidence before use, and mount-backed physical copies retain full
