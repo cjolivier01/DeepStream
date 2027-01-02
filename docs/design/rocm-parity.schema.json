@@ -17,7 +17,7 @@
       "type": "array", "minItems": 2,
       "items": {
         "type": "object",
-        "required": ["id", "backend", "architecture", "gpu", "os", "driver", "host", "host_id", "hardware_config_digest", "device_config_digest", "toolchain_digest"],
+        "required": ["id", "backend", "architecture", "gpu", "os", "driver", "host", "host_id", "hardware_config_digest", "device_config_digest", "toolchain_digest", "workload_profiler", "memory_profiler"],
         "properties": {
           "id": { "$ref": "#/$defs/id" },
           "backend": { "type": "string", "enum": ["amd", "nvidia"] },
@@ -31,6 +31,8 @@
           "hardware_config_digest": { "$ref": "#/$defs/digest" },
           "device_config_digest": { "$ref": "#/$defs/digest" },
           "toolchain_digest": { "$ref": "#/$defs/digest" },
+          "workload_profiler": { "$ref": "#/$defs/authenticated_profiler" },
+          "memory_profiler": { "$ref": "#/$defs/authenticated_profiler" },
           "physical_evidence": {
             "type": "object",
             "required": ["info", "smoke", "runtime_library", "device", "marketing_name", "driver_version", "host", "host_id"],
@@ -149,22 +151,37 @@
       "type": "object",
       "additionalProperties": {
         "type": "object",
-        "required": ["evidence_path", "tool", "version", "protocol", "production", "activities", "observations"],
+        "required": ["evidence_path", "format", "tool", "version", "protocol", "production", "activities", "observations"],
         "properties": {
           "evidence_path": { "type": "string", "minLength": 1 },
+          "format": { "const": "deepstream-memory-profiler-json-v1" },
           "production": {
             "type": "object",
-            "required": ["execution_id", "process_id", "device_id"],
+            "required": ["execution_id", "process_id", "device_id", "producer_execution_id", "version_execution_id", "capture_execution_id", "output_path", "sampling_interval_ns"],
             "properties": {
               "execution_id": { "$ref": "#/$defs/id" },
               "process_id": { "type": "string", "minLength": 1 },
-              "device_id": { "type": "string", "minLength": 1 }
+              "device_id": { "type": "string", "minLength": 1 },
+              "producer_execution_id": { "$ref": "#/$defs/id" },
+              "version_execution_id": { "$ref": "#/$defs/id" },
+              "capture_execution_id": { "$ref": "#/$defs/id" },
+              "output_path": { "type": "string", "pattern": "^/" },
+              "sampling_interval_ns": { "type": "integer", "minimum": 1, "maximum": 1000000000 }
             },
             "additionalProperties": false
           },
           "tool": { "type": "string", "minLength": 1 },
           "version": { "type": "string", "minLength": 1 },
-          "protocol": { "type": "object" },
+          "protocol": {
+            "type": "object",
+            "required": ["clock", "aggregation", "max_sampling_interval_ns"],
+            "properties": {
+              "clock": { "const": "monotonic" },
+              "aggregation": { "const": "independent-peaks-v1" },
+              "max_sampling_interval_ns": { "const": 1000000000 }
+            },
+            "additionalProperties": false
+          },
           "activities": {
             "type": "array", "minItems": 1,
             "items": {
@@ -1031,6 +1048,46 @@
       "type": "array", "minItems": 2, "maxItems": 2,
       "items": { "type": "string", "minLength": 1 }, "uniqueItems": true
     },
+    "profiler_identity": {
+      "type": "object",
+      "required": ["name", "version", "format", "path", "digest", "producer_kind", "approved_by"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "version": { "type": "string", "minLength": 1 },
+        "format": { "type": "string", "enum": ["rocprofiler-sdk-json-v1", "cupti-activity-json-v1", "deepstream-memory-profiler-json-v1"] },
+        "path": { "type": "string", "pattern": "^/" },
+        "digest": { "$ref": "#/$defs/digest" },
+        "producer_kind": { "type": "string", "enum": ["rocprofv3", "cupti", "rocm-memory", "cupti-memory", "validator-fixture"] },
+        "approved_by": { "$ref": "#/$defs/reviewers" }
+      },
+      "additionalProperties": false
+    },
+    "authenticated_profiler": {
+      "type": "object",
+      "required": ["name", "version", "format", "path", "digest", "producer_kind", "approved_by", "version_execution"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "version": { "type": "string", "minLength": 1 },
+        "format": { "type": "string", "enum": ["rocprofiler-sdk-json-v1", "cupti-activity-json-v1", "deepstream-memory-profiler-json-v1"] },
+        "path": { "type": "string", "pattern": "^/" },
+        "digest": { "$ref": "#/$defs/digest" },
+        "producer_kind": { "type": "string", "enum": ["rocprofv3", "cupti", "rocm-memory", "cupti-memory", "validator-fixture"] },
+        "approved_by": { "$ref": "#/$defs/reviewers" },
+        "version_execution": { "$ref": "#/$defs/execution_record" }
+      },
+      "additionalProperties": false
+    },
+    "memory_profiler_binding": {
+      "type": "object",
+      "required": ["producer_execution", "output_capture", "output_path", "output_digest"],
+      "properties": {
+        "producer_execution": { "$ref": "#/$defs/execution_record" },
+        "output_capture": { "$ref": "#/$defs/execution_record" },
+        "output_path": { "type": "string", "pattern": "^/" },
+        "output_digest": { "$ref": "#/$defs/digest" }
+      },
+      "additionalProperties": false
+    },
     "evidence_reference": {
       "type": "object",
       "required": ["path", "digest"],
@@ -1392,7 +1449,7 @@
             "throughput", "measured_frames", "measured_seconds", "peak_host_bytes", "peak_device_bytes",
             "retained_host_bytes", "retained_device_bytes", "source_ids",
             "throughput_unit", "latency_start", "latency_end", "percentile_algorithm",
-            "sample_digest", "clock_id", "profiler_digest", "profiler_protocol_digest"
+            "sample_digest", "clock_id", "profiler_digest", "profiler_protocol_digest", "memory_profiler"
           ],
           "properties": {
             "throughput": { "type": "number", "exclusiveMinimum": 0 },
@@ -1413,7 +1470,8 @@
             "sample_digest": { "$ref": "#/$defs/digest" },
             "clock_id": { "type": "string", "const": "monotonic" },
             "profiler_digest": { "$ref": "#/$defs/digest" },
-            "profiler_protocol_digest": { "$ref": "#/$defs/digest" }
+            "profiler_protocol_digest": { "$ref": "#/$defs/digest" },
+            "memory_profiler": { "$ref": "#/$defs/memory_profiler_binding" }
           },
           "additionalProperties": false
         },
@@ -1442,7 +1500,7 @@
           "type": "object",
           "required": [
               "runtime_version", "compiler", "inference_engine_version", "driver_version",
-              "runtime_root", "compiler_path", "compiler_digest", "runtime_headers", "runtime_libraries"
+              "runtime_root", "compiler_path", "compiler_digest", "runtime_headers", "runtime_libraries", "workload_profiler", "memory_profiler"
             ],
           "properties": {
             "runtime_version": { "type": "string", "minLength": 1 },
@@ -1452,6 +1510,8 @@
             "runtime_root": { "type": "string", "minLength": 1 },
             "compiler_path": { "type": "string", "minLength": 1 },
             "compiler_digest": { "$ref": "#/$defs/digest" },
+            "workload_profiler": { "$ref": "#/$defs/profiler_identity" },
+            "memory_profiler": { "$ref": "#/$defs/profiler_identity" },
             "version_execution": { "$ref": "#/$defs/execution_record" },
             "version_output": { "type": "string", "minLength": 1 },
             "runtime_headers": {
@@ -1902,7 +1962,7 @@
           "type": "object",
           "required": [
               "runtime_version", "compiler", "inference_engine_version", "driver_version",
-              "runtime_root", "compiler_path", "compiler_digest", "runtime_headers", "runtime_libraries"
+              "runtime_root", "compiler_path", "compiler_digest", "runtime_headers", "runtime_libraries", "workload_profiler", "memory_profiler"
             ],
           "properties": {
             "runtime_version": { "type": "string", "minLength": 1 },
@@ -1912,6 +1972,8 @@
             "runtime_root": { "type": "string", "minLength": 1 },
             "compiler_path": { "type": "string", "minLength": 1 },
             "compiler_digest": { "$ref": "#/$defs/digest" },
+            "workload_profiler": { "$ref": "#/$defs/profiler_identity" },
+            "memory_profiler": { "$ref": "#/$defs/profiler_identity" },
             "version_execution": { "$ref": "#/$defs/execution_record" },
             "version_output": { "type": "string", "minLength": 1 },
             "runtime_headers": {
@@ -2365,7 +2427,7 @@
         "warmup_seconds", "measured_seconds", "warmup_frames", "measured_frames",
         "sample_digest", "clock_id", "percentile_algorithm", "latency_start", "latency_end",
         "throughput_unit", "minimum_latency_samples", "baseline", "profiler_digest",
-        "profiler_protocol_digest", "results", "memory_records", "expected_memory_consumers", "per_stream", "budget"
+        "profiler_protocol_digest", "memory_profiler", "results", "memory_records", "expected_memory_consumers", "per_stream", "budget"
       ],
       "properties": {
         "warmup_seconds": { "type": "number", "exclusiveMinimum": 0 },
@@ -2405,6 +2467,7 @@
         },
         "profiler_digest": { "$ref": "#/$defs/digest" },
         "profiler_protocol_digest": { "$ref": "#/$defs/digest" },
+        "memory_profiler": { "$ref": "#/$defs/memory_profiler_binding" },
         "per_stream": {
           "type": "object", "minProperties": 1,
           "additionalProperties": {
@@ -2701,23 +2764,14 @@
         "execution": { "$ref": "#/$defs/execution_record" },
         "workload_gpu_activity": {
           "type": "object",
-          "required": ["path", "digest", "profiler", "profiler_execution", "execution_id", "process_id", "device", "result_digest", "workload_argv", "workload_process", "workload_process_observation", "records"],
+          "required": ["path", "digest", "profiler", "profiler_execution", "profiler_version_execution_id", "profiler_output_capture", "execution_id", "process_id", "device", "result_digest", "workload_argv", "workload_process", "workload_process_observation", "records"],
           "properties": {
             "path": { "type": "string", "minLength": 1 },
             "digest": { "$ref": "#/$defs/digest" },
-            "profiler": {
-              "type": "object",
-              "required": ["name", "version", "format", "path", "digest"],
-              "properties": {
-                "name": { "type": "string", "minLength": 1 },
-                "format": { "type": "string", "enum": ["rocprofiler-sdk-json-v1", "cupti-activity-json-v1"] },
-                "version": { "type": "string", "minLength": 1 },
-                "path": { "type": "string", "minLength": 1 },
-                "digest": { "$ref": "#/$defs/digest" }
-              },
-              "additionalProperties": false
-            },
+            "profiler": { "$ref": "#/$defs/profiler_identity" },
             "profiler_execution": { "$ref": "#/$defs/execution_record" },
+            "profiler_version_execution_id": { "$ref": "#/$defs/id" },
+            "profiler_output_capture": { "$ref": "#/$defs/execution_record" },
             "execution_id": { "$ref": "#/$defs/id" },
             "process_id": { "type": "integer", "minimum": 1 },
             "device": { "$ref": "#/$defs/gpu_device" },

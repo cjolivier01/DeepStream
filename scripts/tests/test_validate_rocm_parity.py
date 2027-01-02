@@ -40,6 +40,7 @@ from scripts.rocm_oci_evidence import _apply_layer, _final_regular_content, insp
 from scripts.rocm_numerical import _hota_assignments, _match_frame, _structured_field_datatypes, _tracker_backend, _tracker_records, _validate_structured_values, compute_metric
 from scripts.rocm_loader import loader_dependencies, resolve_library
 from scripts.rocm_results import build_result_artifact, build_result_manifest, validate_class_scopes, validate_coverage, validate_result_manifest
+from scripts.rocm_profiler import MEMORY_PROFILER_FORMAT, MEMORY_PROFILER_PROTOCOL, execute_memory_profiler, execute_post_profile_capture, execute_profiler_version, execute_workload_profiler, file_digest as profiler_file_digest, workload_profiler_argv
 from scripts.validate_rocm_parity import (
     CATALOG_RELPATH,
     SOURCE4_COMMAND,
@@ -51,6 +52,8 @@ from scripts.validate_rocm_parity import (
     _unique,
     _check_junit,
     _check_memory_production,
+    _check_platform_profilers,
+    _check_approved_profiler,
     _profiler_consumers,
     _dependency_mirror_digest,
     _dependency_lock_identity,
@@ -169,6 +172,7 @@ ELF_FIXTURES = {}
 ELF_FIXTURE_ROOTS = {}
 FRONTEND_DIGESTS = {}
 PERFORMANCE_BINDINGS = {}
+MEMORY_FIXTURE_VALUES = {}
 STRESS_ORCHESTRATIONS = {}
 HOST_RUNTIME_INPUTS = {
     "/usr/lib/locale/C.utf8/LC_CTYPE",
@@ -272,10 +276,20 @@ def component():
 def memory_evidence():
     return {
         "evidence_path": "profiler.json",
-        "tool": "rocprofiler",
+        "format": MEMORY_PROFILER_FORMAT,
+        "tool": "fixture-memory-profiler",
         "version": "1",
-        "protocol": {"clock": "monotonic", "aggregation": "independent-peaks-v1"},
-        "production": {"execution_id": "pending", "process_id": "process0", "device_id": "device0"},
+        "protocol": copy.deepcopy(MEMORY_PROFILER_PROTOCOL),
+        "production": {
+            "execution_id": "pending",
+            "process_id": "process0",
+            "device_id": "device0",
+            "producer_execution_id": "pending-producer",
+            "version_execution_id": "pending-version",
+            "capture_execution_id": "pending-capture",
+            "output_path": "/pending/profiler.json",
+            "sampling_interval_ns": MEMORY_PROFILER_PROTOCOL["max_sampling_interval_ns"],
+        },
         "activities": [{"process_id": "process0", "device_id": "device0", "kind": "compute"}],
         "observations": [
             {
@@ -668,8 +682,8 @@ def ledger():
         "schema_version": 4,
         "evaluation_commit": COMMIT,
         "evaluation_platforms": [
-            {"id": "amd-test", "backend": "amd", "architecture": "x86_64", "gpu": "gfx1200", "os": "linux", "driver": "amdgpu", "host": "amd-host"},
-            {"id": "nvidia-test", "backend": "nvidia", "architecture": "x86_64", "gpu": "sm_86", "os": "linux", "driver": "nvidia", "host": "nvidia-host"},
+            {"id": "amd-test", "backend": "amd", "architecture": "x86_64", "gpu": "gfx1200", "os": "linux", "driver": "amdgpu", "host": "amd-host", "device": {"uuid": "device0", "pci_bdf": "0000:01:00.0", "ordinal": 0, "architecture": "gfx1200", "marketing_name": "AMD Fixture GPU"}},
+            {"id": "nvidia-test", "backend": "nvidia", "architecture": "x86_64", "gpu": "sm_86", "os": "linux", "driver": "nvidia", "host": "nvidia-host", "device": {"uuid": "device0", "pci_bdf": "0000:02:00.0", "ordinal": 0, "architecture": "sm_86", "marketing_name": "NVIDIA Fixture GPU"}},
         ],
         "baseline_catalog": catalog_record,
         "acceptance_run": {
@@ -1401,6 +1415,8 @@ def _refresh_profiler_files(data, force=False, target_run=None):
             evidence = data.get(registry_name, {}).get(digest)
             if evidence is None or _digest(evidence) != digest:
                 continue
+            if registry_name == "memory_evidence" and "output_capture" in performance.get("memory_profiler", {}):
+                continue
             path = Path(run["evidence_root"]) / evidence["evidence_path"]
             path.parent.mkdir(parents=True, exist_ok=True)
             content = json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()
@@ -1408,7 +1424,47 @@ def _refresh_profiler_files(data, force=False, target_run=None):
                 path.write_bytes(content)
 
 
-def _bind_performance_execution(data, run, workload_pid):
+def _bind_memory_profiler(data, run, workload_pid):
+    performance = run.get("performance")
+    if not performance:
+        return
+    baseline = next((reference for reference in data["baseline_runs"] if reference is run), None)
+    execution_id = f"baseline-{run['run_id']}" if baseline is not None else f"run-{run['run_id']}"
+    platform = next(item for item in data["evaluation_platforms"] if item["id"] == run["platform_id"])
+    identity = platform["memory_profiler"]
+    output_path = Path(run["evidence_root"]) / f"{run['run_id']}-profiler.json"
+    production = {
+        "execution_id": execution_id,
+        "process_id": str(workload_pid),
+        "device_id": platform["device"]["uuid"],
+        "version_execution_id": identity["version_execution"]["execution_id"],
+        "output_path": str(output_path),
+        "sampling_interval_ns": MEMORY_PROFILER_PROTOCOL["max_sampling_interval_ns"],
+    }
+    binding = execute_memory_profiler(
+        identity,
+        production,
+        cwd=Path(run["evidence_root"]),
+        evidence_root=Path(run["evidence_root"]),
+        execution_id=f"{execution_id}-memory-profiler",
+        capture_execution_id=f"{execution_id}-memory-capture",
+        acceptance_run_id="baseline-registry" if baseline is not None else run["acceptance_run_id"],
+        parent_execution_id=execution_id,
+        environment={"PATH": "/usr/bin:/bin", "FIXTURE_MEMORY_BYTES": str(MEMORY_FIXTURE_VALUES.get(run["run_id"], 100))},
+        **_source_identity(data),
+    )
+    profiler = json.loads(output_path.read_text())
+    profiler_digest = _digest(profiler)
+    data.setdefault("memory_evidence", {})[profiler_digest] = profiler
+    performance["profiler_digest"] = profiler_digest
+    performance["profiler_protocol_digest"] = _digest({key: profiler[key] for key in ("tool", "version", "protocol")})
+    performance["memory_profiler"] = binding
+    for record in [*performance.get("memory_records", []), *performance.get("expected_memory_consumers", [])]:
+        record["process_id"] = production["process_id"]
+        record["device_id"] = production["device_id"]
+
+
+def _bind_performance_execution(data, run, _workload_pid):
     performance = run.get("performance")
     if not performance or "performance_samples" not in data:
         return
@@ -1432,25 +1488,6 @@ def _bind_performance_execution(data, run, workload_pid):
     sample_digest = _digest(sample)
     data["performance_samples"][sample_digest] = sample
     performance["sample_digest"] = sample_digest
-    profiler_digest = performance["profiler_digest"]
-    profiler = data["memory_evidence"].pop(profiler_digest, None)
-    if profiler is None:
-        profiler = copy.deepcopy(next(iter(data["memory_evidence"].values())))
-    for index, observation in enumerate(profiler["observations"], 1):
-        observation["timestamp_ns"] = started + index
-    platform = next(item for item in data["evaluation_platforms"] if item["id"] == run["platform_id"])
-    profiler["production"] = {
-        "execution_id": execution_id,
-        "process_id": str(workload_pid),
-        "device_id": platform.get("device", {}).get("uuid", "device0"),
-    }
-    for record in [*profiler["activities"], *profiler["observations"], *performance.get("memory_records", []), *performance.get("expected_memory_consumers", [])]:
-        record["process_id"] = profiler["production"]["process_id"]
-        record["device_id"] = profiler["production"]["device_id"]
-    profiler["evidence_path"] = f"{run['run_id']}-profiler.json"
-    profiler_digest = _digest(profiler)
-    data["memory_evidence"][profiler_digest] = profiler
-    performance["profiler_digest"] = profiler_digest
     if baseline is not None:
         refresh_baseline(baseline)
     deadline = max(record["end_ns"] for record in sample["samples"])
@@ -2244,6 +2281,7 @@ def _refresh_execution_evidence(data):
         path.write_text(
             '#!/bin/sh\n'
             'printf "%s\\n" "$*"\n'
+            'if [ "$1" = "performance" ] || [ "$1" = "baseline" ] || [ "$1" = "cuda-reference" ]; then sleep 0.2; fi\n'
             'for argument in "$@"; do\n'
             '  if [ "$argument" = "--fail" ] || [ "$argument" = "--reject" ]; then exit 1; fi\n'
             'done\n'
@@ -2394,6 +2432,9 @@ def _refresh_execution_evidence(data):
                                 f"baseline-{reference['run_id']}", reference["output_digest"], force=True,
                             )
 
+        def start_reference(process):
+            _bind_memory_profiler(data, reference, process.pid)
+
         def complete_reference(process):
             produce_reference(process)
             _bind_performance_execution(data, reference, process.pid)
@@ -2406,9 +2447,14 @@ def _refresh_execution_evidence(data):
             acceptance_run_id="baseline-registry",
             environment=environment,
             **_source_identity(data),
+            on_spawn=start_reference,
             on_complete=complete_reference,
         )
         reference["output_digest"] = "sha256:" + hashlib.sha256(stdout_path.read_bytes()).hexdigest()
+        if reference["execution"]["exit_code"] != 0:
+            terminal = json.loads(Path(reference["execution"]["terminal_path"]).read_text())
+            stderr = Path(terminal["stderr_path"]).read_text(errors="replace")
+            raise RuntimeError(f"baseline fixture {reference['run_id']} exited {reference['execution']['exit_code']}: {terminal.get('observer_error')}: {stderr}")
     stress_runs = [
         run
         for component in _iter_leaves(data["components"])
@@ -2472,6 +2518,10 @@ def _refresh_execution_evidence(data):
             else:
                 run.pop("oci_runtime", None)
 
+                def start_run(_process):
+                    if run.get("performance"):
+                        _bind_memory_profiler(data, run, _process.pid)
+
                 def complete_run(_process):
                     if run.get("performance"):
                         _bind_performance_execution(data, run, _process.pid)
@@ -2487,6 +2537,7 @@ def _refresh_execution_evidence(data):
                     parent_execution_id="driver",
                     environment=run_environment,
                     **_source_identity(data),
+                    on_spawn=start_run,
                     on_complete=complete_run,
                 )
             for test in run["test_results"]:
@@ -2976,7 +3027,7 @@ def _refresh_confinement(data):
         path.write_text("#!/bin/sh\nexit 1\n")
         path.chmod(0o755)
     executable_paths = {
-        "/usr/bin/bash", "/bin/sh", "/usr/bin/cc", "/usr/bin/strace", "/usr/bin/docker", "/usr/bin/python3", "/bin/cp", "/usr/bin/strip", "/bin/chmod", "/usr/bin/as", "/usr/bin/ld", "/usr/bin/gpg", str(Path("/sbin/ldconfig").resolve()), acceptance["inventory_frontend"]["path"],
+        "/usr/bin/bash", "/bin/sh", "/usr/bin/cc", "/usr/bin/strace", "/usr/bin/docker", "/usr/bin/python3", "/usr/bin/sha256sum", "/bin/cp", "/usr/bin/strip", "/bin/chmod", "/usr/bin/as", "/usr/bin/ld", "/usr/bin/gpg", str(Path("/sbin/ldconfig").resolve()), acceptance["inventory_frontend"]["path"],
         *(str(Path(manifest["root"]) / SOURCE4_APP_PATH) for manifest in data["install_manifests"] if (Path(manifest["root"]) / SOURCE4_APP_PATH).is_file()),
         *(manifest["toolchain"]["compiler_path"] for manifest in data["install_manifests"]),
         *(str(root / "commands" / name) for name in ("run", "make", "deepstream-app", "runtime-inventory")),
@@ -2989,6 +3040,7 @@ def _refresh_confinement(data):
             if replacement["disposition"] == "build-only"
         ),
         *(tool_path for platform in data["evaluation_platforms"] if "physical_evidence" in platform for tool_path in (platform["physical_evidence"]["info"]["tool_path"], platform["physical_evidence"]["info"]["device_tool_path"])),
+        *(platform[f"{purpose}_profiler"]["path"] for platform in data["evaluation_platforms"] for purpose in ("workload", "memory")),
     }
     for value in HOST_RUNTIME_INPUTS:
         candidate = Path(value)
@@ -3510,6 +3562,94 @@ def _prepare_host_tools(data):
     return root
 
 
+def _refresh_profiler_platforms(data):
+    for platform in data["evaluation_platforms"]:
+        backend = platform["backend"]
+        root = _shared_fixture_root() / f"profiler-tools-{backend}"
+        root.mkdir(parents=True, exist_ok=True)
+        for purpose in ("workload", "memory"):
+            name = f"fixture-{purpose}-profiler-{backend}"
+            path = root / name
+            if purpose == "workload":
+                source = (
+                    "#!/usr/bin/python3\n"
+                    "import sys\n"
+                    f"assert sys.argv[1:]==['--version']\nprint({name!r}+' 1')\n"
+                )
+            else:
+                source = (
+                    "#!/usr/bin/python3\n"
+                    "import json,os,sys,time\n"
+                    "from pathlib import Path\n"
+                    f"name={name!r}\n"
+                    "memory_bytes=int(os.environ.get('FIXTURE_MEMORY_BYTES','100'))\n"
+                    "arguments=sys.argv[1:]\n"
+                    "if arguments==['--version']:\n"
+                    "    print(name+' 1')\n"
+                    "    raise SystemExit(0)\n"
+                    "def value(flag):\n"
+                    "    return arguments[arguments.index(flag)+1]\n"
+                    "output=value('--output-file')\n"
+                    "interval=int(value('--interval-ns'))\n"
+                    "started=time.monotonic_ns()\n"
+                    "timestamps=[started,max(started+1,time.monotonic_ns())]\n"
+                    "production={\n"
+                    "    'execution_id':value('--workload-execution-id'),\n"
+                    "    'process_id':value('--pid'),\n"
+                    "    'device_id':value('--device'),\n"
+                    "    'producer_execution_id':value('--producer-execution-id'),\n"
+                    "    'version_execution_id':value('--version-execution-id'),\n"
+                    "    'capture_execution_id':value('--capture-execution-id'),\n"
+                    "    'output_path':output,\n"
+                    "    'sampling_interval_ns':interval,\n"
+                    "}\n"
+                    "observations=[{'timestamp_ns':timestamp,'process_id':production['process_id'],'device_id':production['device_id'],'peak_host_bytes':memory_bytes,'peak_device_bytes':memory_bytes,'retained_host_bytes':memory_bytes,'retained_device_bytes':memory_bytes} for timestamp in timestamps]\n"
+                    f"document={{'evidence_path':Path(output).name,'format':{MEMORY_PROFILER_FORMAT!r},'tool':name,'version':'1','protocol':{MEMORY_PROFILER_PROTOCOL!r},'production':production,'activities':[{{'process_id':production['process_id'],'device_id':production['device_id'],'kind':'compute'}}],'observations':observations}}\n"
+                    "Path(output).write_bytes(json.dumps(document,sort_keys=True,separators=(',',':')).encode())\n"
+                )
+            if not path.is_file() or path.read_text() != source:
+                path.write_text(source)
+                path.chmod(0o755)
+            identity = {
+                "name": name,
+                "version": "1",
+                "format": MEMORY_PROFILER_FORMAT if purpose == "memory" else "rocprofiler-sdk-json-v1" if backend == "amd" else "cupti-activity-json-v1",
+                "path": str(path),
+                "digest": profiler_file_digest(path),
+                "producer_kind": "validator-fixture",
+                "approved_by": ["test", "reviewer-b"],
+            }
+            key = f"{purpose}_profiler"
+            current = platform.get(key)
+            reusable = False
+            if isinstance(current, dict) and all(current.get(field) == value for field, value in identity.items()):
+                invocation_path = Path(current["version_execution"]["invocation_path"])
+                terminal_path = Path(current["version_execution"]["terminal_path"])
+                if invocation_path.is_file() and terminal_path.is_file():
+                    invocation = json.loads(invocation_path.read_text())
+                    reusable = invocation.get("source_commit") == data["evaluation_commit"] and invocation.get("source_tree_digest") == data["baseline_catalog"]["source_tree_digest"]
+            if reusable:
+                authenticated = current
+            else:
+                version_execution = execute_profiler_version(
+                    identity,
+                    cwd=root,
+                    evidence_root=_evidence_root(data),
+                    execution_id=f"{platform['id']}-{purpose}-profiler-version",
+                    acceptance_run_id=data["acceptance_run"]["id"],
+                    parent_execution_id="driver",
+                    environment={"PATH": "/usr/bin:/bin"},
+                    **_source_identity(data),
+                )
+                authenticated = {**identity, "version_execution": version_execution}
+            platform[key] = authenticated
+            manifest = next(item for item in data["install_manifests"] if item["backend"] == backend)
+            manifest["toolchain"][key] = copy.deepcopy(identity)
+            for package in data["package_records"]:
+                if package["backend"] == backend:
+                    package["toolchain"][key] = copy.deepcopy(identity)
+
+
 def _refresh_toolchains(data):
     for manifest in data["install_manifests"]:
         backend = manifest["backend"]
@@ -3671,6 +3811,7 @@ def refresh_acceptance(data):
     _refresh_package_legal_metadata(data)
     _prepare_host_tools(data)
     _refresh_toolchains(data)
+    _refresh_profiler_platforms(data)
     _refresh_dependency_roots(data)
     _refresh_execution_evidence(data)
     _refresh_configurations(data)
@@ -11027,6 +11168,157 @@ def test_memory_profiler_requires_authenticated_workload_identity():
         validate_ledger(data)
 
 
+def _memory_context(data, run_id):
+    run = next(
+        run for run in [*data["baseline_runs"], *[run for component in _iter_leaves(data["components"]) for run in component["validation_runs"]]]
+        if run["run_id"] == run_id
+    )
+    execution = validate_execution_record(
+        run["execution"], acceptance_run_id=run.get("acceptance_run_id", run["execution"]["acceptance_run_id"]), parent_execution_id=run["execution"]["parent_execution_id"],
+    )
+    platform = next(item for item in data["evaluation_platforms"] if item["id"] == run["platform_id"])
+    profiler = data["memory_evidence"][run["performance"]["profiler_digest"]]
+    return run, execution, platform, profiler
+
+
+def _check_memory_context(run, execution, platform, profiler):
+    _check_memory_production(profiler, _profiler_consumers(profiler, run["run_id"]), run, execution, platform)
+
+
+def _replace_execution_argv(record, argv):
+    originals = {}
+    for kind in ("invocation", "terminal"):
+        path = Path(record[f"{kind}_path"])
+        originals[kind] = (path.read_bytes(), record[f"{kind}_digest"])
+        document = json.loads(path.read_text())
+        document["argv"] = argv
+        document["command"] = shlex.join(argv)
+        document["record_digest"] = _digest({key: value for key, value in document.items() if key != "record_digest"})
+        path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+        record[f"{kind}_digest"] = profiler_file_digest(path)
+    return originals
+
+
+def _restore_execution(record, originals):
+    for kind, (content, digest) in originals.items():
+        Path(record[f"{kind}_path"]).write_bytes(content)
+        record[f"{kind}_digest"] = digest
+
+
+def test_memory_profiler_rejects_unauthenticated_fabrication_and_capture():
+    data = ledger()
+    set_performance_required(data)
+    mark_passing(data, "performance")
+    for run_id in ("amd-performance", "baseline", "cuda-reference"):
+        _check_memory_context(*_memory_context(data, run_id))
+
+    manifest = next(item for item in data["install_manifests"] if item["backend"] == "amd")
+    original_identity = copy.deepcopy(manifest["toolchain"]["workload_profiler"])
+    manifest["toolchain"]["workload_profiler"]["version"] = "substituted"
+    with pytest.raises(ParityError, match="install toolchain identity mismatch"):
+        _check_platform_profilers(data)
+    manifest["toolchain"]["workload_profiler"] = original_identity
+    data["acceptance_run"]["evidence_mode"] = "production"
+    with pytest.raises(ParityError, match="unapproved workload profiler.*producer"):
+        _check_platform_profilers(data)
+    data["acceptance_run"]["evidence_mode"] = "validator-fixture"
+    for fixture_platform in data["evaluation_platforms"]:
+        authenticated = fixture_platform["memory_profiler"]
+        identity = {key: authenticated[key] for key in ("name", "version", "format", "path", "digest", "producer_kind", "approved_by")}
+        with pytest.raises(ParityError, match="unapproved memory profiler.*producer"):
+            _check_approved_profiler(identity, fixture_platform["backend"], "memory", "production", f"memory profiler for {fixture_platform['id']}")
+
+    run, execution, platform, profiler = _memory_context(data, "amd-performance")
+    for field, value in (("process_id", "copied-production-pid"), ("device_id", "copied-production-device")):
+        invalid = copy.deepcopy(profiler)
+        invalid["production"][field] = value
+        with pytest.raises(ParityError, match="memory profiler production identity mismatch"):
+            _check_memory_context(run, execution, platform, invalid)
+    invalid = copy.deepcopy(profiler)
+    invalid["tool"] = "unapproved-profiler"
+    with pytest.raises(ParityError, match="memory profiler tool identity mismatch"):
+        _check_memory_context(run, execution, platform, invalid)
+    invalid = copy.deepcopy(profiler)
+    invalid["production"]["sampling_interval_ns"] = MEMORY_PROFILER_PROTOCOL["max_sampling_interval_ns"] + 1
+    with pytest.raises(ParityError, match="memory profiler sampling interval mismatch"):
+        _check_memory_context(run, execution, platform, invalid)
+
+    missing_platform = copy.deepcopy(platform)
+    missing_platform["memory_profiler"] = None
+    with pytest.raises(ParityError, match="memory profiler platform evidence missing"):
+        _check_memory_context(run, execution, missing_platform, profiler)
+    for key, message in (("producer_execution", "producer execution missing"), ("output_capture", "output capture missing")):
+        invalid_run = copy.deepcopy(run)
+        invalid_run["performance"]["memory_profiler"].pop(key)
+        with pytest.raises(ParityError, match=message):
+            _check_memory_context(invalid_run, execution, platform, profiler)
+
+    wrong_tool = copy.deepcopy(platform)
+    wrong_tool["memory_profiler"]["path"] = "/bin/sh"
+    wrong_tool["memory_profiler"]["digest"] = profiler_file_digest("/bin/sh")
+    with pytest.raises(ParityError, match="memory profiler executable mismatch"):
+        _check_memory_context(run, execution, wrong_tool, profiler)
+    wrong_version = copy.deepcopy(platform)
+    wrong_version["memory_profiler"]["version"] = "substituted-version"
+    version_claim = copy.deepcopy(profiler)
+    version_claim["version"] = "substituted-version"
+    with pytest.raises(ParityError, match="authenticated version mismatch"):
+        _check_memory_context(run, execution, wrong_version, version_claim)
+
+    binding = run["performance"]["memory_profiler"]
+    producer_record = binding["producer_execution"]
+    original_argv = json.loads(Path(producer_record["invocation_path"]).read_text())["argv"]
+    wrong_argv = list(original_argv)
+    wrong_argv[wrong_argv.index("--pid") + 1] = str(int(wrong_argv[wrong_argv.index("--pid") + 1]) + 1)
+    originals = _replace_execution_argv(producer_record, wrong_argv)
+    try:
+        with pytest.raises(ParityError, match="memory profiler argv mismatch"):
+            _check_memory_context(run, execution, platform, profiler)
+    finally:
+        _restore_execution(producer_record, originals)
+
+    output_path = Path(binding["output_path"])
+    original_output = output_path.read_bytes()
+    original_times = output_path.stat().st_atime_ns, output_path.stat().st_mtime_ns
+    fabricated = copy.deepcopy(profiler)
+    for observation in fabricated["observations"]:
+        for field in ("peak_host_bytes", "peak_device_bytes", "retained_host_bytes", "retained_device_bytes"):
+            observation[field] = 1
+    fabricated_digest = _digest(fabricated)
+    try:
+        output_path.write_bytes(json.dumps(fabricated, sort_keys=True, separators=(",", ":")).encode())
+        os.utime(output_path, ns=original_times)
+        with pytest.raises(ParityError, match="current raw output digest mismatch"):
+            _check_memory_context(run, execution, platform, profiler)
+        fabricated_run = copy.deepcopy(run)
+        fabricated_run["performance"]["profiler_digest"] = fabricated_digest
+        fabricated_run["performance"]["memory_profiler"]["output_digest"] = fabricated_digest
+        with pytest.raises(ParityError, match="capture stdout mismatch"):
+            _check_memory_context(fabricated_run, execution, platform, fabricated)
+    finally:
+        output_path.write_bytes(original_output)
+        os.utime(output_path, ns=original_times)
+
+    capture_id = binding["output_capture"]["execution_id"]
+    substituted = execute(
+        ["/usr/bin/python3", "-c", "import json;print(json.dumps({'capture':'substituted'}))"],
+        cwd=Path(run["evidence_root"]), evidence_root=Path(run["evidence_root"]), execution_id=capture_id,
+        acceptance_run_id=run["acceptance_run_id"], parent_execution_id=producer_record["execution_id"],
+        environment={"PATH": "/usr/bin:/bin"}, **_source_identity(data),
+    )
+    try:
+        substituted_run = copy.deepcopy(run)
+        substituted_run["performance"]["memory_profiler"]["output_capture"] = substituted
+        with pytest.raises(ParityError, match="capture argv mismatch"):
+            _check_memory_context(substituted_run, execution, platform, profiler)
+    finally:
+        binding["output_capture"] = execute_post_profile_capture(
+            binding["output_path"], cwd=Path(run["evidence_root"]), evidence_root=Path(run["evidence_root"]),
+            execution_id=capture_id, acceptance_run_id=run["acceptance_run_id"],
+            parent_execution_id=producer_record["execution_id"], environment={"PATH": "/usr/bin:/bin"}, **_source_identity(data),
+        )
+
+
 def test_memory_consumers_cannot_be_omitted():
     data = ledger()
     make_full_acceptance(data)
@@ -11034,6 +11326,13 @@ def test_memory_consumers_cannot_be_omitted():
     perf["expected_memory_consumers"].append({"process_id": "worker", "device_id": "device0"})
     with pytest.raises(ParityError, match="memory consumer coverage mismatch"):
         validate_ledger(data)
+    perf["expected_memory_consumers"].pop()
+    ledger_path = Path(data["acceptance_run"]["populated_ledger_path"])
+    original_times = ledger_path.stat().st_atime_ns, ledger_path.stat().st_mtime_ns
+    os.utime(ledger_path, ns=(1, 1))
+    with pytest.raises(ParityError, match="profiler capture postdates ledger generation"):
+        validate_ledger(data, full_parity=True)
+    os.utime(ledger_path, ns=original_times)
 
 
 def test_restart_delta_cannot_hide_in_final_surge():
@@ -12044,22 +12343,17 @@ def test_baseline_profiler_evidence_is_independent():
     data = ledger()
     make_full_acceptance(data)
     reference = next(record for record in data["baseline_runs"] if record["run_id"] == "baseline")
-    profiler = copy.deepcopy(data["memory_evidence"][reference["performance"]["profiler_digest"]])
-    profiler["evidence_path"] = "baseline-profiler.json"
-    for observation in profiler["observations"]:
-        for field in ("peak_host_bytes", "peak_device_bytes", "retained_host_bytes", "retained_device_bytes"):
-            observation[field] = 50
     for field in ("peak_host_bytes", "peak_device_bytes", "retained_host_bytes", "retained_device_bytes"):
         reference["performance"][field] = 50
-    digest = _digest(profiler)
-    data["memory_evidence"][digest] = profiler
-    reference["performance"]["profiler_digest"] = digest
-    refresh_baseline(reference)
     run = next(run for run in data["components"][0]["validation_runs"] if run["run_id"] == "amd-performance")
     run["performance"]["baseline"]["peak_host_bytes"] = 50
     run["performance"]["baseline"]["peak_device_bytes"] = 50
-    refresh_acceptance(data)
-    validate_ledger(data, full_parity=True)
+    MEMORY_FIXTURE_VALUES[reference["run_id"]] = 50
+    try:
+        refresh_acceptance(data)
+        validate_ledger(data, full_parity=True)
+    finally:
+        MEMORY_FIXTURE_VALUES.pop(reference["run_id"], None)
 
 
 def test_semantic_configuration_difference_is_rejected():
@@ -15977,6 +16271,9 @@ def _nvidia_activity_fixture(root):
         "import json,os,socket,subprocess,sys,time\n"
         "from pathlib import Path\n"
         "arguments=sys.argv[1:]\n"
+        "if arguments==['--version']:\n"
+        "    print('cupti-json-runner 1')\n"
+        "    raise SystemExit(0)\n"
         "output=arguments[arguments.index('--output-file')+1]\n"
         "target=arguments[arguments.index('--')+1:]\n"
         "started=time.monotonic_ns()\n"
@@ -16012,12 +16309,28 @@ def _nvidia_activity_fixture(root):
         }
         process_observation_path.write_bytes(json.dumps(observation, sort_keys=True, separators=(",", ":")).encode())
 
-    execution = execute(
-        [str(runner), "--trace=cuda", "--output-file", str(output), "--", *target],
+    identity = {
+        "name": "cupti-json-runner",
+        "version": "1",
+        "format": "cupti-activity-json-v1",
+        "path": str(runner),
+        "digest": profiler_file_digest(runner),
+        "producer_kind": "validator-fixture",
+        "approved_by": ["test", "reviewer-b"],
+    }
+    version_execution = execute_profiler_version(
+        identity, cwd=root, evidence_root=root, execution_id="nvidia-workload-profiler-version",
+        acceptance_run_id="production-test", parent_execution_id="driver", environment={"PATH": "/usr/bin:/bin"},
+    )
+    execution, capture = execute_workload_profiler(
+        workload_profiler_argv(identity, str(output), workload_argv=target),
+        output,
         cwd=root,
         evidence_root=root,
         execution_id="nvidia-workload",
+        capture_execution_id="nvidia-workload-capture",
         acceptance_run_id="production-test",
+        parent_execution_id="driver",
         environment={"PATH": "/usr/bin:/bin"},
         on_complete=observe_workload,
     )
@@ -16028,14 +16341,10 @@ def _nvidia_activity_fixture(root):
     activity = {
         "path": str(output),
         "digest": "sha256:" + hashlib.sha256(output.read_bytes()).hexdigest(),
-        "profiler": {
-            "name": "cupti-json-runner",
-            "version": "1",
-            "format": "cupti-activity-json-v1",
-            "path": str(runner),
-            "digest": "sha256:" + hashlib.sha256(runner.read_bytes()).hexdigest(),
-        },
+        "profiler": identity,
         "profiler_execution": execution,
+        "profiler_version_execution_id": version_execution["execution_id"],
+        "profiler_output_capture": capture,
         "execution_id": execution["execution_id"],
         "process_id": document["metadata"]["pid"],
         "device": device,
@@ -16055,7 +16364,7 @@ def _nvidia_activity_fixture(root):
         "result_digests": {"test": DIGEST},
         "workload_gpu_activity": activity,
     }
-    platform = {"id": "nvidia-test", "backend": "nvidia", "device": device, "host": host, "host_id": host_id}
+    platform = {"id": "nvidia-test", "backend": "nvidia", "device": device, "host": host, "host_id": host_id, "workload_profiler": {**identity, "version_execution": version_execution}}
     return run, platform
 
 
@@ -16659,12 +16968,29 @@ def test_workload_gpu_activity_binds_profiler_process(tmp_path):
         }
         process_observation_path.write_bytes(json.dumps(observation, sort_keys=True, separators=(",", ":")).encode())
 
-    run_execution = execute(
+    identity = {
+        "name": "rocprofv3",
+        "version": "1.6.0",
+        "format": "rocprofiler-sdk-json-v1",
+        "path": profiler_path,
+        "digest": profiler_file_digest(profiler_path),
+        "producer_kind": "rocprofv3",
+        "approved_by": ["test", "reviewer-b"],
+    }
+    argv = workload_profiler_argv(identity, prefix, workload_argv=workload_argv)
+    version_execution = execute_profiler_version(
+        identity, cwd=tmp_path, evidence_root=tmp_path, execution_id="workload-profiler-version",
+        acceptance_run_id="production-test", parent_execution_id="driver", environment=_gpu_environment("amd"),
+    )
+    run_execution, capture = execute_workload_profiler(
         argv,
+        trace_path,
         cwd=tmp_path,
         evidence_root=tmp_path,
         execution_id="workload",
+        capture_execution_id="workload-capture",
         acceptance_run_id="production-test",
+        parent_execution_id="driver",
         environment=_gpu_environment("amd"),
         on_complete=observe_workload,
     )
@@ -16674,14 +17000,10 @@ def test_workload_gpu_activity_binds_profiler_process(tmp_path):
     activity = {
         "path": trace_path,
         "digest": "sha256:" + hashlib.sha256(Path(trace_path).read_bytes()).hexdigest(),
-        "profiler": {
-            "name": "rocprofv3",
-            "version": "1.6.0",
-            "format": "rocprofiler-sdk-json-v1",
-            "path": profiler_path,
-            "digest": "sha256:" + hashlib.sha256(Path(profiler_path).read_bytes()).hexdigest(),
-        },
+        "profiler": identity,
         "profiler_execution": run_execution,
+        "profiler_version_execution_id": version_execution["execution_id"],
+        "profiler_output_capture": capture,
         "execution_id": "workload",
         "process_id": metadata["pid"],
         "device": device,
@@ -16702,14 +17024,59 @@ def test_workload_gpu_activity_binds_profiler_process(tmp_path):
         "workload_gpu_activity": activity,
     }
     data = {
-        "evaluation_platforms": [{"id": "amd-test", "backend": "amd", "device": device, "host": probe["host"], "host_id": probe["host_id"]}],
+        "evaluation_platforms": [{"id": "amd-test", "backend": "amd", "device": device, "host": probe["host"], "host_id": probe["host_id"], "workload_profiler": {**identity, "version_execution": version_execution}}],
         "components": [{"node_type": "leaf", "children": [], "validation_runs": [run]}],
     }
-    _check_workload_gpu_activity(data)
+    _check_workload_gpu_activity(data, evidence_mode="production")
+    capture_invocation = json.loads(Path(capture["invocation_path"]).read_text())
+    run_terminal = json.loads(Path(run_execution["terminal_path"]).read_text())
+    assert run_terminal["ended_monotonic_ns"] <= capture_invocation["started_monotonic_ns"]
+    missing_capture = copy.deepcopy(data)
+    missing_capture["components"][0]["validation_runs"][0]["workload_gpu_activity"].pop("profiler_output_capture")
+    with pytest.raises(ParityError, match="workload GPU profiler output capture missing"):
+        _check_workload_gpu_activity(missing_capture, evidence_mode="production")
+    wrong_name = copy.deepcopy(data)
+    wrong_name["components"][0]["validation_runs"][0]["workload_gpu_activity"]["profiler"]["name"] = "substituted-profiler"
+    with pytest.raises(ParityError, match="workload GPU profiler approved identity mismatch"):
+        _check_workload_gpu_activity(wrong_name, evidence_mode="production")
+    wrong_version = copy.deepcopy(data)
+    wrong_version["evaluation_platforms"][0]["workload_profiler"]["version"] = "substituted-version"
+    wrong_version["components"][0]["validation_runs"][0]["workload_gpu_activity"]["profiler"]["version"] = "substituted-version"
+    with pytest.raises(ParityError, match="authenticated version mismatch"):
+        _check_workload_gpu_activity(wrong_version, evidence_mode="production")
+    stale = copy.deepcopy(data)
+    stale_activity = stale["components"][0]["validation_runs"][0]["workload_gpu_activity"]
+    activity_path = Path(stale_activity["path"])
+    original_activity = activity_path.read_bytes()
+    original_activity_times = activity_path.stat().st_atime_ns, activity_path.stat().st_mtime_ns
+    try:
+        activity_path.write_bytes(original_activity + b"\n")
+        stale_activity["digest"] = profiler_file_digest(activity_path)
+        with pytest.raises(ParityError, match="raw output freshness mismatch"):
+            _check_workload_gpu_activity(stale, evidence_mode="production")
+    finally:
+        activity_path.write_bytes(original_activity)
+        os.utime(activity_path, ns=original_activity_times)
+    substituted_capture = execute(
+        ["/usr/bin/python3", "-c", "import json;print(json.dumps({'capture':'substituted'}))"],
+        cwd=tmp_path, evidence_root=tmp_path, execution_id="workload-capture",
+        acceptance_run_id="production-test", parent_execution_id="workload", environment=_gpu_environment("amd"),
+    )
+    try:
+        substituted = copy.deepcopy(data)
+        substituted["components"][0]["validation_runs"][0]["workload_gpu_activity"]["profiler_output_capture"] = substituted_capture
+        with pytest.raises(ParityError, match="capture argv mismatch"):
+            _check_workload_gpu_activity(substituted, evidence_mode="production")
+    finally:
+        data["components"][0]["validation_runs"][0]["workload_gpu_activity"]["profiler_output_capture"] = execute_post_profile_capture(
+            trace_path, cwd=tmp_path, evidence_root=tmp_path, execution_id="workload-capture",
+            acceptance_run_id="production-test", parent_execution_id="workload", environment=_gpu_environment("amd"),
+        )
     invalid = copy.deepcopy(data)
     invalid_activity = invalid["components"][0]["validation_runs"][0]["workload_gpu_activity"]
     trace_path = Path(invalid_activity["path"])
     original_trace = trace_path.read_bytes()
+    original_trace_times = trace_path.stat().st_atime_ns, trace_path.stat().st_mtime_ns
     document = json.loads(original_trace)
     copy_record = next(
         record for record in document["rocprofiler-sdk-tool"][0]["buffer_records"]["hip_api"]
@@ -16721,6 +17088,7 @@ def test_workload_gpu_activity_binds_profiler_process(tmp_path):
     with pytest.raises(ParityError, match="copy device association missing"):
         _parse_rocprof_activity(document, device, probe["host"], probe["host_id"])
     trace_path.write_bytes(original_trace)
+    os.utime(trace_path, ns=original_trace_times)
     trace_document = json.loads(original_trace)
     host_only = copy.deepcopy(trace_document)
     tool = host_only["rocprofiler-sdk-tool"][0]
@@ -16756,6 +17124,9 @@ def test_workload_gpu_activity_binds_profiler_process(tmp_path):
     with pytest.raises(ParityError, match="direct-child ancestry mismatch"):
         _check_workload_gpu_activity(unrelated)
     nvidia_run, nvidia_platform = _nvidia_activity_fixture(tmp_path)
+    nvidia_only = {"evaluation_platforms": [nvidia_platform], "components": [{"node_type": "leaf", "children": [], "validation_runs": [nvidia_run]}]}
+    with pytest.raises(ParityError, match="unapproved workload GPU profiler.*producer"):
+        _check_workload_gpu_activity(nvidia_only, evidence_mode="production")
     data["evaluation_platforms"].append(nvidia_platform)
     data["components"][0]["validation_runs"].append(nvidia_run)
     _check_workload_gpu_activity(data)
@@ -16779,26 +17150,35 @@ def test_post_workload_profiler_is_rejected(tmp_path):
         "/home/colivier/.local/rocm/bin/rocprofv3", "--runtime-trace", "--output-format", "json", "--output-file", prefix, "--",
         "/usr/bin/python3", "-c", _gpu_smoke_code("amd", "/home/colivier/.local/rocm/lib/libamdhip64.so", device),
     ]
-    profiler_execution = execute(
+    trace_path = prefix + "_results.json"
+    identity = {
+        "name": "rocprofv3", "version": "1.6.0", "format": "rocprofiler-sdk-json-v1", "path": argv[0],
+        "digest": profiler_file_digest(argv[0]), "producer_kind": "rocprofv3", "approved_by": ["test", "reviewer-b"],
+    }
+    version_execution = execute_profiler_version(
+        identity, cwd=tmp_path, evidence_root=tmp_path, execution_id="posthoc-profiler-version",
+        acceptance_run_id="production-test", parent_execution_id="driver", environment=_gpu_environment("amd"),
+    )
+    profiler_execution, capture = execute_workload_profiler(
         argv,
+        trace_path,
         cwd=tmp_path,
         evidence_root=tmp_path,
         execution_id="posthoc-profiler",
+        capture_execution_id="posthoc-profiler-capture",
         acceptance_run_id="production-test",
         parent_execution_id="posthoc",
         environment=_gpu_environment("amd"),
     )
-    trace_path = prefix + "_results.json"
     document = json.loads(Path(trace_path).read_text())
     metadata, records = _parse_rocprof_activity(document, device, probe["host"], probe["host_id"])
     activity = {
         "path": trace_path,
         "digest": "sha256:" + hashlib.sha256(Path(trace_path).read_bytes()).hexdigest(),
-        "profiler": {
-            "name": "rocprofv3", "version": "1.6.0", "format": "rocprofiler-sdk-json-v1", "path": argv[0],
-            "digest": "sha256:" + hashlib.sha256(Path(argv[0]).read_bytes()).hexdigest(),
-        },
+        "profiler": identity,
         "profiler_execution": profiler_execution,
+        "profiler_version_execution_id": version_execution["execution_id"],
+        "profiler_output_capture": capture,
         "execution_id": "posthoc",
         "process_id": metadata["pid"],
         "device": device,
@@ -16810,7 +17190,7 @@ def test_post_workload_profiler_is_rejected(tmp_path):
         "execution": post_run, "result_digests": {"test": DIGEST}, "workload_gpu_activity": activity,
     }
     data = {
-        "evaluation_platforms": [{"id": "amd-test", "backend": "amd", "device": device, "host": probe["host"], "host_id": probe["host_id"]}],
+        "evaluation_platforms": [{"id": "amd-test", "backend": "amd", "device": device, "host": probe["host"], "host_id": probe["host_id"], "workload_profiler": {**identity, "version_execution": version_execution}}],
         "components": [{"node_type": "leaf", "children": [], "validation_runs": [run]}],
     }
     with pytest.raises(ParityError, match="workload GPU profiler outside execution interval"):
@@ -24213,6 +24593,9 @@ def _oci_activity_fixture(root):
         "import json,socket,sys,time\n"
         "from pathlib import Path\n"
         "arguments=sys.argv[1:]\n"
+        "if arguments==['--version']:\n"
+        "    print('cupti-oci-runner 1')\n"
+        "    raise SystemExit(0)\n"
         "pid=int(arguments[arguments.index('--pid')+1])\n"
         "output=arguments[arguments.index('--output-file')+1]\n"
         "started=time.monotonic_ns()\n"
@@ -24223,6 +24606,16 @@ def _oci_activity_fixture(root):
         "Path(output).write_text(json.dumps(document,sort_keys=True,separators=(',',':')))\n"
     )
     runner.chmod(0o755)
+    identity = {
+        "name": "cupti-oci-runner", "version": "1", "format": "cupti-activity-json-v1",
+        "path": str(runner), "digest": profiler_file_digest(runner),
+        "producer_kind": "validator-fixture", "approved_by": ["test", "reviewer-b"],
+    }
+    version_execution = execute_profiler_version(
+        identity, cwd=root, evidence_root=root, execution_id="oci-workload-profiler-version",
+        acceptance_run_id="acceptance", parent_execution_id="driver", environment=_runtime_probe_environment(),
+        source_commit=COMMIT, source_tree_digest=DIGEST,
+    )
     execution_id = "oci-workload"
     observation_id = "oci-workload-observation"
     terminal_path = root / (hashlib.sha256(execution_id.encode()).hexdigest()[:24] + ".terminal.json")
@@ -24257,9 +24650,11 @@ def _oci_activity_fixture(root):
             time.sleep(0.005)
         else:
             pytest.fail("OCI observation did not become ready")
-        observations["profiler"] = execute(
-            [str(runner), "--trace=cuda", "--output-file", str(output), "--pid", str(info["process_id"])],
+        observations["profiler"], observations["capture"] = execute_workload_profiler(
+            workload_profiler_argv(identity, str(output), process_id=info["process_id"]),
+            output,
             cwd=root, evidence_root=root, execution_id="oci-workload-profiler",
+            capture_execution_id="oci-workload-profiler-capture",
             acceptance_run_id="acceptance", parent_execution_id=execution_id,
             environment=_runtime_probe_environment(), source_commit=COMMIT, source_tree_digest=DIGEST,
         )
@@ -24296,11 +24691,10 @@ def _oci_activity_fixture(root):
     activity = {
         "path": str(output),
         "digest": "sha256:" + hashlib.sha256(output.read_bytes()).hexdigest(),
-        "profiler": {
-            "name": "cupti-oci-json-runner", "version": "1", "format": "cupti-activity-json-v1",
-            "path": str(runner), "digest": "sha256:" + hashlib.sha256(runner.read_bytes()).hexdigest(),
-        },
+        "profiler": identity,
         "profiler_execution": profiler_record,
+        "profiler_version_execution_id": version_execution["execution_id"],
+        "profiler_output_capture": observations["capture"],
         "execution_id": execution_id,
         "process_id": process["process_id"],
         "device": device,
@@ -24322,7 +24716,7 @@ def _oci_activity_fixture(root):
         "result_digests": {"test": DIGEST},
         "workload_gpu_activity": activity,
     }
-    platform = {"id": "oci-activity-platform", "backend": "nvidia", "device": device, "host": host, "host_id": host_id}
+    platform = {"id": "oci-activity-platform", "backend": "nvidia", "device": device, "host": host, "host_id": host_id, "workload_profiler": {**identity, "version_execution": version_execution}}
     data = {"evaluation_platforms": [platform], "components": [{"node_type": "leaf", "children": [], "validation_runs": [run]}]}
     execution_evidence = validate_execution_record(runtime["execution"], acceptance_run_id="acceptance", parent_execution_id="driver")
     profiler_evidence = validate_execution_record(profiler_record, acceptance_run_id="acceptance", parent_execution_id=execution_id)
@@ -24346,6 +24740,9 @@ def test_oci_workload_profiler_authenticates_real_container_observation(tmp_path
     assert process["container_id"] == data["components"][0]["validation_runs"][0]["oci_runtime"]["container_id"]
     assert process["process_start_ticks"] > 0
     assert Path(activity["workload_process_observation"]["path"] + ".ready").read_bytes() == b"ready\n"
+    capture_invocation = json.loads(Path(activity["profiler_output_capture"]["invocation_path"]).read_text())
+    profiler_terminal = json.loads(Path(activity["profiler_execution"]["terminal_path"]).read_text())
+    assert profiler_terminal["ended_monotonic_ns"] <= capture_invocation["started_monotonic_ns"]
 
 
 def test_oci_workload_observation_rejects_missing_posthoc_stale_and_invalid_evidence(tmp_path):

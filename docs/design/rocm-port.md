@@ -176,7 +176,9 @@ through its recorded `PATH` into the physical host allowlist. One execution
 census is completed before source identity and uniqueness checks. Identical
 records shared by a run/profiler or archive/conversion loader-cache path are
 deduplicated, conflicting duplicate IDs fail, and driver-image loader-cache
-executions are included from the start.
+executions are included from the start. Platform profiler version executions,
+post-profile output captures, and current/baseline memory producer and capture
+executions are included with their declared parents from the same first census.
 
 Groups own no source targets, assets, or installed artifacts. A source-less
 disposition does not waive the build record for a built implementation;
@@ -462,6 +464,35 @@ add `copy_kind` and the relevant `source_device_uuid` and
 endpoint UUIDs to be present and equal to the selected device; missing or
 cross-device endpoints fail.
 
+Each platform carries an authenticated `workload_profiler` record containing the
+approved `name`, `version`, `format`, executable `path`/`digest`, `producer_kind`,
+two distinct `approved_by` reviewers, and a successful `version_execution`. The
+same identity, excluding the execution envelope, is pinned in the corresponding
+install manifest's `toolchain.workload_profiler`; the existing toolchain digest
+therefore covers the approved producer. Production AMD requires producer kind
+and tool name `rocprofv3` and direct profiling. Production NVIDIA requires an
+explicitly approved `cupti` producer; `validator-fixture` producers are accepted
+only in fixture evidence. The version execution invokes exactly
+`<profiler.path> --version`, authenticates the same executable path and digest,
+and binds its captured stdout. For `rocprofv3`, exactly one `version:` line must
+equal the approved version. Other producers emit exactly `<name> <version>\n`.
+The activity references this platform version execution by ID rather than
+substituting its own tool declaration.
+
+After the profiler terminates, the runner executes
+`/usr/bin/sha256sum -- <activity.path>` as a successful child of the profiler
+execution. This post-profile capture starts no earlier than the profiler
+terminal record; it need not run while a separately attached profiler or the
+workload remains alive. Its argv and exact `<hex>  <path>\n` stdout are checked,
+and that digest must equal both `activity.digest` and the digest of the current
+raw activity file. The raw file must have been written during the authenticated
+profiler interval, and the capture terminal must predate the populated ledger.
+Missing captures, arbitrary JSON-writing substitutes,
+changed paths, stale output, and post-capture mutations fail. The capture joins
+execution ancestry, source identity, allowlist, and census checks. Runner
+helpers for these version, profile, and capture executions live in
+`scripts/rocm_profiler.py`.
+
 The profiler's semantic target must equal `workload_argv` and the workload
 command. Direct profiling on a host uses the argv following `--`; attach-style
 profiling uses the exact traced PID and runner-observed ancestry. Host
@@ -497,7 +528,9 @@ This is the runtime
 producer interface required for every positive AMD and NVIDIA workload; a
 separate platform smoke operation or unrelated concurrent profiler cannot
 prove workload GPU usage. Validator fixtures exercise the schema and negative
-gates and cannot substantiate a production parity claim.
+gates and cannot substantiate a production parity claim. In particular, the
+fixtures do not demonstrate that `rocprofv3` attach works in a container;
+production AMD workload evidence uses direct `rocprofv3` profiling.
 
 `evaluation_platforms` permits multiple AMD hosts. ROCm UCX/RDMA behaviors
 require an ordered pair of AMD endpoint platform IDs, distinct physical host
@@ -3208,17 +3241,45 @@ Then run the complete ledger, including:
   process/device activities determine the complete consumer set, and timestamped
   observations determine independent peaks and final retained memory; an
   expected-consumer array cannot omit a worker. Each current and baseline
-  profiler document carries a `production` identity binding its execution ID,
-  actual workload PID, and selected device UUID. That pair must occur in the
-  consumer set and match `workload_gpu_activity` when present, preventing an
-  unrelated low-memory process or GPU from satisfying the budget. Protocol
-  identity is separate from run-specific profiler bytes. Summed independent
-  peaks are explicitly a
-  conservative metric. All streams share the measured interval: aggregate
+  profiler document uses `deepstream-memory-profiler-json-v1` and carries a
+  `production` identity binding the workload execution ID, actual workload PID,
+  selected device UUID, producer/version/capture execution IDs, exact absolute
+  output path, and sampling interval. That pair must occur in the consumer set
+  and match `workload_gpu_activity` when present, preventing an unrelated
+  low-memory process or GPU from satisfying the budget.
+
+  The corresponding platform `memory_profiler` authenticates the approved tool
+  identity and version exactly as for workload profiling, and the same identity
+  is covered by `toolchain.memory_profiler` and its digest. Production AMD and
+  NVIDIA require explicitly approved `rocm-memory` and `cupti-memory` producer
+  kinds respectively. The profiler execution is a successful child of the
+  workload execution and invokes exactly:
+  `<path> --pid <PID> --device <UUID> --interval-ns <N> --output-file <PATH>
+  --workload-execution-id <ID> --producer-execution-id <ID>
+  --version-execution-id <ID> --capture-execution-id <ID>`.
+  The producer starts before host workload exit and finishes inside the workload
+  execution interval. Observations occur inside both lifetimes, and consecutive
+  samples for each PID/device are separated by more than zero and at most `N`
+  nanoseconds, with `0 < N <= 1,000,000,000`. Raw activities and observations
+  are accepted only from this digest-bound producer output. Execution envelopes
+  live in `performance.memory_profiler` and platform evidence; raw production
+  identity contains only their IDs, avoiding recursive execution records in the
+  hashed raw output.
+
+  `performance.memory_profiler.output_capture` is the same runner-issued
+  post-profile `/usr/bin/sha256sum -- <PATH>` protocol used for workload
+  activity, parented to the memory-producer execution. Its stdout digest must
+  match `performance.profiler_digest`,
+  `performance.memory_profiler.output_digest`, and the current raw file. Wrong
+  producer/version, copied production IDs without the authenticated executions,
+  wrong PID/device, excessive intervals, stale output, and substituted capture
+  fail on AMD and NVIDIA alike. Protocol identity is separate from run-specific
+  profiler bytes. Summed independent peaks are explicitly a conservative metric.
+  All streams share the measured interval: aggregate
   throughput equals
   frames/time and the sum of per-stream frames/time within the pinned arithmetic
-  tolerance. Record peak/retained per-process/device memory from
-  ROCprofiler/ROCtx and reconcile their sums with aggregate results. Fixed
+  tolerance. Record peak/retained per-process/device memory from the
+  authenticated AMD/NVIDIA memory producers and reconcile their sums with aggregate results. Fixed
   reference hosts enforce explicit regression, peak, and retained memory budgets
   with `retained <= peak`; cross-GPU CUDA comparisons are informational and
   subject to the license publication rule;

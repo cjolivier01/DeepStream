@@ -46,6 +46,7 @@ from scripts.rocm_loader import DEFAULT_LIBRARY_PATHS, loader_dependencies, reso
 from scripts.rocm_oci_evidence import _canonical_container_working_dir, _logical_layer_path, inspect_oci_layout
 from scripts.rocm_oci_runtime import _denial_observed, _docker_base_inspection_matches, _docker_container_not_found, _docker_digest_reference, _docker_entry_build_reference, _docker_import_changes, _docker_onbuild_external_references, _docker_userns_remapping, _materialize_oci_rootfs, _original_directory_mount_entries_match, _prepare_oci_archive_layout, _probe_events, _sealed_context_tar_filter, _tree_identity, _validate_docker_oci_equivalence, _verify_userns_confinement, _write_mount_config_image_archive, _write_mount_image_archive, docker_external_image_references, docker_logical_instructions, docker_pin_build_definition, docker_stages, docker_syntax_references, docker_target_stage
 from scripts.rocm_results import validate_class_scopes, validate_coverage, validate_result_manifest
+from scripts.rocm_profiler import MEMORY_PROFILER_FORMAT, MEMORY_PROFILER_PROTOCOL, memory_profiler_argv
 
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "docs/design/rocm-parity.schema.json"
 STRESS_DURATION_SECONDS = 2
@@ -386,6 +387,70 @@ def _profiler_consumers(profiler: dict[str, Any], label: str) -> list[dict[str, 
     return consumers
 
 
+def _profiler_identity(evidence: dict[str, Any]) -> dict[str, Any]:
+    return {key: evidence[key] for key in ("name", "version", "format", "path", "digest", "producer_kind", "approved_by")}
+
+
+def _check_approved_profiler(identity: dict[str, Any], backend: str, purpose: str, evidence_mode: str, label: str) -> None:
+    expected_format = MEMORY_PROFILER_FORMAT if purpose == "memory" else "rocprofiler-sdk-json-v1" if backend == "amd" else "cupti-activity-json-v1"
+    expected_kind = ("rocm-memory" if backend == "amd" else "cupti-memory") if purpose == "memory" else "rocprofv3" if backend == "amd" else "cupti"
+    _fail(identity.get("format") == expected_format, f"{label} format mismatch")
+    _fail(identity.get("producer_kind") == expected_kind or evidence_mode != "production" and identity.get("producer_kind") == "validator-fixture", f"unapproved {label} producer")
+    _fail(backend != "amd" or purpose != "workload" or evidence_mode != "production" or identity.get("name") == "rocprofv3" and Path(identity.get("path", "")).name == "rocprofv3", f"production AMD {label} requires direct rocprofv3")
+    reviewers = identity.get("approved_by")
+    _fail(isinstance(reviewers, list) and len(reviewers) == 2 and len(set(reviewers)) == 2 and all(isinstance(reviewer, str) and reviewer for reviewer in reviewers), f"{label} requires two producer approvers")
+    path = Path(identity["path"])
+    _fail(path.is_absolute() and path.is_file() and _file_digest(path) == identity["digest"], f"{label} executable identity mismatch")
+
+
+def _check_profiler_version(
+    authenticated: dict[str, Any],
+    identity: dict[str, Any],
+    parent_execution_id: str | None,
+    acceptance_run_id: str,
+    label: str,
+) -> dict[str, Any]:
+    _fail(_profiler_identity(authenticated) == identity, f"{label} platform identity mismatch")
+    record = authenticated["version_execution"]
+    execution = _check_execution(
+        {"execution": record}, parent_execution_id, acceptance_run_id=acceptance_run_id, check_command=False,
+    )
+    invocation = execution["invocation"]
+    _fail(invocation["argv"] == [identity["path"], "--version"], f"{label} version argv mismatch")
+    _fail(Path(invocation["executable_path"]).resolve() == Path(identity["path"]).resolve() and invocation["executable_digest"] == identity["digest"], f"{label} version executable mismatch")
+    output = Path(execution["terminal"]["stdout_path"]).read_text()
+    if identity["producer_kind"] == "rocprofv3":
+        versions = re.findall(r"(?m)^\s*version:\s*(\S+)\s*$", output)
+        _fail(versions == [identity["version"]], f"{label} authenticated version mismatch")
+    else:
+        _fail(output == f"{identity['name']} {identity['version']}\n", f"{label} authenticated version mismatch")
+    return execution
+
+
+def _check_profiler_output_capture(
+    record: dict[str, Any],
+    producer_execution: dict[str, Any],
+    output_path: str,
+    expected_digest: str,
+    acceptance_run_id: str,
+    label: str,
+) -> dict[str, Any]:
+    _fail("\n" not in output_path and "\r" not in output_path and "\\" not in output_path, f"{label} output path is not capture-safe")
+    capture = _check_execution(
+        {"execution": record}, producer_execution["invocation"]["execution_id"], acceptance_run_id=acceptance_run_id, check_command=False,
+    )
+    invocation = capture["invocation"]
+    terminal = capture["terminal"]
+    _fail(invocation["argv"] == ["/usr/bin/sha256sum", "--", output_path], f"{label} capture argv mismatch")
+    _fail(Path(invocation["executable_path"]).resolve() == Path("/usr/bin/sha256sum").resolve(), f"{label} capture executable mismatch")
+    _fail(producer_execution["terminal"]["ended_monotonic_ns"] <= invocation["started_monotonic_ns"], f"{label} capture ordering mismatch")
+    _fail(producer_execution["invocation"]["started_wall_ns"] <= Path(output_path).stat().st_mtime_ns <= producer_execution["terminal"]["ended_wall_ns"], f"{label} raw output freshness mismatch")
+    expected_stdout = f"{expected_digest.removeprefix('sha256:')}  {output_path}\n"
+    _fail(Path(terminal["stdout_path"]).read_text() == expected_stdout, f"{label} capture stdout mismatch")
+    _fail(_file_digest(Path(output_path)) == expected_digest, f"{label} current raw output digest mismatch")
+    return capture
+
+
 def _check_memory_production(
     profiler: dict[str, Any],
     consumers: list[dict[str, Any]],
@@ -393,21 +458,85 @@ def _check_memory_production(
     execution: dict[str, Any],
     platform: dict[str, Any],
 ) -> None:
+    run_id = run["run_id"]
+    acceptance_run_id = run.get("acceptance_run_id", run["execution"]["acceptance_run_id"])
+    label = f"memory profiler for {run_id}"
     production = profiler.get("production")
-    _fail(isinstance(production, dict), f"memory profiler production identity missing for {run['run_id']}")
+    _fail(isinstance(production, dict), f"memory profiler production identity missing for {run_id}")
+    authenticated = platform.get("memory_profiler")
+    _fail(isinstance(authenticated, dict), f"memory profiler platform evidence missing for {run_id}")
+    identity = _profiler_identity(authenticated)
+    _fail(profiler.get("tool") == identity["name"] and profiler.get("version") == identity["version"] and profiler.get("format") == identity["format"], f"memory profiler tool identity mismatch for {run_id}")
+    _fail(profiler.get("protocol") == MEMORY_PROFILER_PROTOCOL, f"memory profiler protocol mismatch for {run_id}")
+    version = authenticated["version_execution"]
+    binding = run["performance"].get("memory_profiler")
+    _fail(isinstance(binding, dict), f"memory profiler execution evidence missing for {run_id}")
+    producer_record = binding.get("producer_execution")
+    capture_record = binding.get("output_capture")
+    _fail(isinstance(producer_record, dict), f"memory profiler producer execution missing for {run_id}")
+    _fail(isinstance(capture_record, dict), f"memory profiler output capture missing for {run_id}")
+    _fail(
+        production.get("producer_execution_id") == producer_record["execution_id"]
+        and production.get("version_execution_id") == version["execution_id"]
+        and production.get("capture_execution_id") == capture_record["execution_id"],
+        f"memory profiler producer execution IDs mismatch for {run_id}",
+    )
     activity = run.get("workload_gpu_activity")
     expected_process = str(activity["process_id"]) if activity is not None else str(execution["terminal"]["process_id"])
-    expected_device = (activity or {}).get("device", {}).get("uuid") or platform.get("device", {}).get("uuid") or production.get("device_id")
+    expected_device = (activity or {}).get("device", {}).get("uuid") or platform.get("device", {}).get("uuid")
+    _fail(expected_device is not None, f"memory profiler target device missing for {run_id}")
     _fail(
         production.get("execution_id") == run["execution"]["execution_id"]
         and production.get("process_id") == expected_process
         and production.get("device_id") == expected_device,
-        f"memory profiler production identity mismatch for {run['run_id']}",
+        f"memory profiler production identity mismatch for {run_id}",
     )
     pair = (production["process_id"], production["device_id"])
-    _fail(pair in {(record["process_id"], record["device_id"]) for record in consumers}, f"memory profiler workload consumer missing for {run['run_id']}")
+    _fail(pair in {(record["process_id"], record["device_id"]) for record in consumers}, f"memory profiler workload consumer missing for {run_id}")
     if activity is not None:
-        _fail(pair == (str(activity["process_id"]), activity["device"]["uuid"]), f"memory profiler workload activity identity mismatch for {run['run_id']}")
+        _fail(pair == (str(activity["process_id"]), activity["device"]["uuid"]), f"memory profiler workload activity identity mismatch for {run_id}")
+    output_path = str(Path(run["evidence_root"]) / profiler["evidence_path"])
+    _fail(production.get("output_path") == output_path and binding.get("output_path") == output_path, f"memory profiler output path mismatch for {run_id}")
+    _fail(binding.get("output_digest") == run["performance"]["profiler_digest"], f"memory profiler output digest mismatch for {run_id}")
+    interval = production.get("sampling_interval_ns")
+    _fail(isinstance(interval, int) and not isinstance(interval, bool) and 0 < interval <= MEMORY_PROFILER_PROTOCOL["max_sampling_interval_ns"], f"memory profiler sampling interval mismatch for {run_id}")
+    producer = _check_execution(
+        {"execution": producer_record}, run["execution"]["execution_id"], acceptance_run_id=acceptance_run_id, check_command=False,
+    )
+    _fail(Path(producer["invocation"]["executable_path"]).resolve() == Path(identity["path"]).resolve() and producer["invocation"]["executable_digest"] == identity["digest"], f"memory profiler executable mismatch for {run_id}")
+    _fail(producer["invocation"]["argv"] == memory_profiler_argv(identity, production), f"memory profiler argv mismatch for {run_id}")
+    _fail(execution["invocation"]["started_monotonic_ns"] <= producer["invocation"]["started_monotonic_ns"] and producer["terminal"]["ended_monotonic_ns"] <= execution["terminal"]["ended_monotonic_ns"], f"memory profiler execution outside workload interval for {run_id}")
+    if execution["invocation"]["execution_backend"] == "host":
+        _fail(producer["invocation"]["started_monotonic_ns"] <= execution["terminal"]["process_exit_monotonic_ns"], f"memory profiler started after workload exit for {run_id}")
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for observation in profiler["observations"]:
+        timestamp = observation["timestamp_ns"]
+        _fail(producer["invocation"]["started_monotonic_ns"] <= timestamp <= producer["terminal"]["ended_monotonic_ns"], f"memory profiler observation outside producer interval for {run_id}")
+        if execution["invocation"]["execution_backend"] == "host":
+            _fail(timestamp <= execution["terminal"]["process_exit_monotonic_ns"], f"memory profiler observation after workload exit for {run_id}")
+        grouped.setdefault((observation["process_id"], observation["device_id"]), []).append(observation)
+    for observations in grouped.values():
+        observations.sort(key=lambda observation: observation["timestamp_ns"])
+        for previous, current in zip(observations, observations[1:]):
+            _fail(0 < current["timestamp_ns"] - previous["timestamp_ns"] <= interval, f"memory profiler sampling interval exceeded for {run_id}")
+    _check_profiler_output_capture(capture_record, producer, output_path, run["performance"]["profiler_digest"], acceptance_run_id, label)
+    _check_profiler_version(authenticated, identity, version["parent_execution_id"], version["acceptance_run_id"], label)
+
+
+def _check_platform_profilers(data: dict[str, Any]) -> None:
+    acceptance = data["acceptance_run"]
+    manifests = {manifest["backend"]: manifest for manifest in data["install_manifests"]}
+    for platform in data["evaluation_platforms"]:
+        backend = platform["backend"]
+        for purpose in ("workload", "memory"):
+            key = f"{purpose}_profiler"
+            label = f"{purpose} profiler for platform {platform['id']}"
+            authenticated = platform.get(key)
+            _fail(isinstance(authenticated, dict), f"{label} platform evidence missing")
+            identity = _profiler_identity(authenticated)
+            _check_approved_profiler(identity, backend, purpose, acceptance["evidence_mode"], label)
+            _fail(manifests[backend]["toolchain"].get(key) == identity, f"{label} install toolchain identity mismatch")
+            _check_profiler_version(authenticated, identity, acceptance["driver_execution"]["execution_id"], acceptance["id"], label)
 
 
 def _check_raw_latency_interval(
@@ -527,6 +656,7 @@ def _check_baseline_runs(data: dict[str, Any], platforms: dict[str, Any]) -> dic
         profiler = _resolve_raw_document(data["memory_evidence"], perf["profiler_digest"], run["evidence_root"], run["run_id"])
         _fail(perf["profiler_protocol_digest"] == _digest({key: profiler[key] for key in ("tool", "version", "protocol")}), f"baseline profiler protocol mismatch for {run['run_id']}")
         consumers = _profiler_consumers(profiler, run["run_id"])
+        _check_memory_production(profiler, consumers, run, execution, platform)
         for field in ("peak_host_bytes", "peak_device_bytes", "retained_host_bytes", "retained_device_bytes"):
             _fail(perf[field] == sum(consumer[field] for consumer in consumers), f"baseline memory aggregate mismatch for {run['run_id']}:{field}")
         _check_raw_latency_interval(samples, perf, set(perf["source_ids"]), run["run_id"])
@@ -1385,7 +1515,7 @@ def _check_workload_process(
         _check_oci_workload_process_observation(run, activity, execution, process, metadata)
 
 
-def _check_workload_gpu_activity(data: dict[str, Any]) -> None:
+def _check_workload_gpu_activity(data: dict[str, Any], evidence_mode: str = "validator-fixture") -> None:
     platforms = {platform["id"]: platform for platform in data["evaluation_platforms"]}
     for component in _leaves(data):
         for run in component["validation_runs"]:
@@ -1394,6 +1524,12 @@ def _check_workload_gpu_activity(data: dict[str, Any]) -> None:
             document = _json_evidence(activity["path"], activity["digest"], f"workload GPU activity for {run['run_id']}")
             profiler = activity["profiler"]
             platform = platforms[run["platform_id"]]
+            authenticated = platform.get("workload_profiler")
+            _fail(isinstance(authenticated, dict), f"workload GPU profiler platform evidence missing for {run['run_id']}")
+            identity = _profiler_identity(authenticated)
+            _fail(profiler == identity, f"workload GPU profiler approved identity mismatch for {run['run_id']}")
+            _check_approved_profiler(identity, run["backend"], "workload", evidence_mode, f"workload GPU profiler for {run['run_id']}")
+            _fail(activity.get("profiler_version_execution_id") == authenticated["version_execution"]["execution_id"], f"workload GPU profiler version execution mismatch for {run['run_id']}")
             device = platform.get("device")
             _fail(device is not None and activity["device"] == device, f"workload GPU device mismatch for {run['run_id']}")
             if run["backend"] == "amd":
@@ -1420,6 +1556,10 @@ def _check_workload_gpu_activity(data: dict[str, Any]) -> None:
             else:
                 _fail("--trace=cuda" in argv and "--output-file" in argv and argv[argv.index("--output-file") + 1] == activity["path"], f"NVIDIA workload GPU profiler command mismatch for {run['run_id']}")
             _fail(execution["invocation"]["started_monotonic_ns"] <= profiler_execution["invocation"]["started_monotonic_ns"] and profiler_execution["terminal"]["ended_monotonic_ns"] <= execution["terminal"]["ended_monotonic_ns"], f"workload GPU profiler outside execution interval for {run['run_id']}")
+            _fail(evidence_mode != "production" or run["backend"] != "amd" or _uses_direct_workload_profiler(run), f"production AMD workload profiler must be direct for {run['run_id']}")
+            _fail(isinstance(activity.get("profiler_output_capture"), dict), f"workload GPU profiler output capture missing for {run['run_id']}")
+            _check_profiler_output_capture(activity["profiler_output_capture"], profiler_execution, activity["path"], activity["digest"], run["acceptance_run_id"], f"workload GPU profiler for {run['run_id']}")
+            _check_profiler_version(authenticated, identity, authenticated["version_execution"]["parent_execution_id"], authenticated["version_execution"]["acceptance_run_id"], f"workload GPU profiler for {run['run_id']}")
             _check_workload_process(run, activity, execution, profiler_execution, metadata, platform)
             _fail(Path(profiler["path"]).is_file() and _file_digest(Path(profiler["path"])) == profiler["digest"], f"workload GPU profiler identity mismatch for {run['run_id']}")
 
@@ -10917,7 +11057,8 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
     platforms = {platform["id"]: platform for platform in data["evaluation_platforms"]}
     _fail({platform["backend"] for platform in platforms.values()} == {"amd", "nvidia"}, "evaluation platform coverage mismatch")
     if full_parity and data["acceptance_run"]["evidence_mode"] == "production":
-        _check_workload_gpu_activity(data)
+        _check_workload_gpu_activity(data, evidence_mode="production")
+    _check_platform_profilers(data)
     physical_evidence_declared = "host_observation" in data["acceptance_run"] and all("physical_evidence" in platform for platform in data["evaluation_platforms"])
     if full_parity and physical_evidence_declared:
         _check_physical_gpu_evidence(data)
@@ -11082,7 +11223,16 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             for alias in (str(Path(executable["path"])), str(Path(executable["path"]).resolve()))
         }
         execution_records = [*data["baseline_runs"]]
+        execution_records.extend(
+            {"execution": run["performance"]["memory_profiler"][key]}
+            for run in data["baseline_runs"] if "memory_profiler" in run.get("performance", {})
+            for key in ("producer_execution", "output_capture")
+        )
         execution_records.extend({"execution": manifest["toolchain"]["version_execution"]} for manifest in data["install_manifests"])
+        execution_records.extend(
+            {"execution": platform[f"{purpose}_profiler"]["version_execution"]}
+            for platform in data["evaluation_platforms"] for purpose in ("workload", "memory")
+        )
         production_input = _json_evidence(acceptance["production_manifest_path"], acceptance["production_manifest_digest"], "acceptance production methods")
         production_output_path = Path(production_input["production_path"])
         production_document = _json_evidence(production_output_path, _file_digest(production_output_path), "acceptance production executions")
@@ -11127,6 +11277,11 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             execution_records.extend(_json_evidence(acceptance[f"{prefix}_path"], acceptance[f"{prefix}_digest"], prefix)["executions"])
         execution_records.extend(_json_evidence(acceptance["failure_shims_path"], acceptance["failure_shims_digest"], "failure shims")["shims"])
         execution_records.extend(run for component in leaves for run in component["validation_runs"])
+        execution_records.extend(
+            {"execution": run["performance"]["memory_profiler"][key]}
+            for component in leaves for run in component["validation_runs"] if "memory_profiler" in run.get("performance", {})
+            for key in ("producer_execution", "output_capture")
+        )
         execution_records.extend(test for component in leaves for run in component["validation_runs"] for test in run["test_results"])
         execution_records.extend(
             {"execution": observation[key]}
@@ -11142,6 +11297,11 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             {"execution": run["workload_gpu_activity"]["workload_process_observation_execution"]}
             for component in leaves for run in component["validation_runs"]
             if "workload_gpu_activity" in run and not _uses_direct_workload_profiler(run)
+        )
+        execution_records.extend(
+            {"execution": run["workload_gpu_activity"]["profiler_output_capture"]}
+            for component in leaves for run in component["validation_runs"]
+            if "workload_gpu_activity" in run
         )
         execution_records.extend(
             {"execution": endpoint_execution}
@@ -11165,6 +11325,19 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         execution_records.extend(verification_records)
         execution_records.extend(record for session in data.get("stress_sessions", {}).values() for record in _stress_session_execution_records(session))
         execution_records = _execution_census([{"execution": acceptance["driver_execution"]}, *execution_records])
+        ledger_mtime = Path(acceptance["populated_ledger_path"]).stat().st_mtime_ns
+        profiler_captures = [
+            run["performance"]["memory_profiler"]["output_capture"]
+            for run in [*data["baseline_runs"], *[run for component in leaves for run in component["validation_runs"]]]
+            if "memory_profiler" in run.get("performance", {})
+        ]
+        profiler_captures.extend(
+            run["workload_gpu_activity"]["profiler_output_capture"]
+            for component in leaves for run in component["validation_runs"] if "workload_gpu_activity" in run
+        )
+        for capture in profiler_captures:
+            terminal = _json_evidence(capture["terminal_path"], capture["terminal_digest"], f"profiler capture ledger ordering for {capture['execution_id']}")
+            _fail(terminal["ended_wall_ns"] <= ledger_mtime, f"profiler capture postdates ledger generation for {capture['execution_id']}")
         for execution in [record["execution"] for record in execution_records]:
             invocation = _json_evidence(execution["invocation_path"], execution["invocation_digest"], f"execution source identity for {execution['execution_id']}")
             _fail(invocation["acceptance_run_id"] in {acceptance["id"], "baseline-registry"}, f"unexpected execution acceptance identity for {execution['execution_id']}")
@@ -11445,6 +11618,10 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                 execution = platform["physical_evidence"]["info" if probe in {"gpu", "device"} else probe][f"{probe}_execution" if probe in {"gpu", "device"} else "execution"]
                 evidence = _check_execution({"execution": execution}, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False)
                 _check_allowed_executable(evidence, allowed_paths)
+            for purpose in ("workload", "memory"):
+                execution = platform[f"{purpose}_profiler"]["version_execution"]
+                evidence = _check_execution({"execution": execution}, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False)
+                _check_allowed_executable(evidence, allowed_paths)
         for record in verification_records:
             _check_allowed_executable(_check_execution(record, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False), allowed_paths)
         for session in data.get("stress_sessions", {}).values():
@@ -11464,14 +11641,30 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                         acceptance_run_id=acceptance["id"],
                     )
                     _check_allowed_executable(execution, allowed_paths)
+        for run in data["baseline_runs"]:
+            if "memory_profiler" in run.get("performance", {}):
+                binding = run["performance"]["memory_profiler"]
+                baseline_acceptance_id = run["execution"]["acceptance_run_id"]
+                producer = _check_execution({"execution": binding["producer_execution"]}, run["execution"]["execution_id"], acceptance_run_id=baseline_acceptance_id, check_command=False)
+                _check_allowed_executable(producer, allowed_paths)
+                capture = _check_execution({"execution": binding["output_capture"]}, producer["invocation"]["execution_id"], acceptance_run_id=baseline_acceptance_id, check_command=False)
+                _check_allowed_executable(capture, allowed_paths)
         for component in leaves:
             for run in component["validation_runs"]:
                 _check_allowed_executable(_check_execution(run, acceptance["driver_execution"]["execution_id"], all(test["outcome"] != "failed" for test in run["test_results"]), run["acceptance_run_id"], check_command=not _uses_direct_workload_profiler(run)), allowed_paths)
+                if "memory_profiler" in run.get("performance", {}):
+                    binding = run["performance"]["memory_profiler"]
+                    producer = _check_execution({"execution": binding["producer_execution"]}, run["execution"]["execution_id"], acceptance_run_id=run["acceptance_run_id"], check_command=False)
+                    _check_allowed_executable(producer, allowed_paths)
+                    capture = _check_execution({"execution": binding["output_capture"]}, producer["invocation"]["execution_id"], acceptance_run_id=run["acceptance_run_id"], check_command=False)
+                    _check_allowed_executable(capture, allowed_paths)
                 if "workload_gpu_activity" in run:
                     activity = run["workload_gpu_activity"]
                     parent_id = run["execution"]["parent_execution_id"] if activity["profiler_execution"]["execution_id"] == run["execution"]["execution_id"] else run["execution"]["execution_id"]
                     profiler_execution = _check_execution({"execution": activity["profiler_execution"]}, parent_id, acceptance_run_id=run["acceptance_run_id"], check_command=False)
                     _check_allowed_executable(profiler_execution, allowed_paths)
+                    capture_execution = _check_execution({"execution": activity["profiler_output_capture"]}, profiler_execution["invocation"]["execution_id"], acceptance_run_id=run["acceptance_run_id"], check_command=False)
+                    _check_allowed_executable(capture_execution, allowed_paths)
                     if "workload_process_observation_execution" in activity:
                         observation_execution = activity["workload_process_observation_execution"]
                         _check_allowed_executable(_check_execution({"execution": observation_execution}, observation_execution["parent_execution_id"], acceptance_run_id=observation_execution["acceptance_run_id"], check_command=False), allowed_paths)
