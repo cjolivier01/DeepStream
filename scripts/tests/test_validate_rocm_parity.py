@@ -16,6 +16,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -18143,6 +18144,17 @@ def test_oci_sealed_file_mount_resolves_physical_source_identity(tmp_path):
     evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
     physical = evidence["invocation"]["execution_image"]["images"][0]["source"]
     assert physical["path"] == "/bin/sh" and physical["device"] == mounted.stat().st_dev and physical["inode"] == mounted.stat().st_ino
+    host = Path("/bin/sh").stat()
+
+    def substitute_host_identity(document):
+        source = document["execution_image"]["images"][0]["source"]
+        source["device"] = host.st_dev
+        source["inode"] = host.st_ino
+        source["mode"] = stat.S_IMODE(host.st_mode)
+
+    record = _rewrite_execution_envelopes(record, common_mutator=substitute_host_identity)
+    with pytest.raises(ValueError, match="sealed execution image 0 source filesystem identity mismatch"):
+        validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
 
 
 def test_oci_sealed_directory_mount_resolves_physical_source_identity(tmp_path):
@@ -18186,6 +18198,30 @@ def test_oci_mount_resolution_uses_longest_canonical_target(tmp_path):
     evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
     source = evidence["invocation"]["execution_image"]["images"][0]["source"]
     assert source["inode"] == mounted.stat().st_ino and source["inode"] != (directory / "sh").stat().st_ino
+
+
+def test_oci_mount_resolution_preserves_explicit_mapping_on_target_tie(tmp_path):
+    sealed = tmp_path / "sealed-workspace"
+    relocated = tmp_path / "relocated-workspace"
+    sealed.mkdir()
+    relocated.mkdir()
+    shutil.copy2("/bin/sh", sealed / "script")
+    shutil.copy2("/bin/sh", relocated / "script")
+    mount = _directory_mount(sealed, "/workspace")
+    record = execute(
+        [str(sealed / "script"), "-c", "printf workspace-mapping-ok"], cwd=tmp_path, evidence_root=tmp_path,
+        execution_id="workspace-mounted-shell", acceptance_run_id="acceptance", parent_execution_id="driver",
+        environment={"PATH": "/usr/bin:/bin"}, execution_backend="oci",
+        image_manifest_digest="sha256:" + "1" * 64, image_config_digest="sha256:" + "2" * 64,
+        mounts=[mount],
+    )
+    record = _simulate_mounted_execution(record, "/workspace/script")
+    evidence = validate_execution_record(
+        record, acceptance_run_id="acceptance", parent_execution_id="driver",
+        path_mappings={"/workspace": str(relocated)},
+    )
+    source = evidence["invocation"]["execution_image"]["images"][0]["source"]
+    assert source["inode"] == (sealed / "script").stat().st_ino != (relocated / "script").stat().st_ino
 
 
 @pytest.mark.parametrize("consistent_wrong_digest", [False, True], ids=["stale-digest", "wrong-root-digest"])
