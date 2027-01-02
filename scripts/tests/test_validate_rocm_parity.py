@@ -79,6 +79,9 @@ from scripts.validate_rocm_parity import (
     _check_oci_execution_aliases,
     _check_oci_launch_state,
     _check_oci_mount_identities,
+    _check_mount_delivery,
+    _check_mount_delivery_timestamps,
+    _mount_image_config_matches,
     _check_host_driver_confinement_record,
     _probe_execution_events,
     _check_dynamic_inventory_coverage,
@@ -111,6 +114,7 @@ from scripts.validate_rocm_parity import (
     _source_offer_text,
     _snapshot_api_url,
     _snapshot_tree_source_code,
+    _git,
     _git_blob_oid,
     _check_oci_native_closure,
     _check_oci_device_policy,
@@ -2245,7 +2249,7 @@ def _refresh_execution_evidence(data):
             'done\n'
         )
         path.chmod(0o755)
-    environment = {"PATH": f"{command_root}:/usr/bin:/bin"}
+    environment = {"PATH": f"{command_root}:/usr/bin:/bin", "GIT_OPTIONAL_LOCKS": "0"}
     repository = Path(acceptance["repository_root"])
     cwd = repository if repository.is_dir() else root
     container = next((item for item in data["container_records"] if item.get("build_execution")), None)
@@ -4282,6 +4286,7 @@ def _test_git(root, *args):
     environment.update({
         "GIT_AUTHOR_DATE": "2001-01-01T00:00:00+00:00",
         "GIT_COMMITTER_DATE": "2001-01-01T00:00:00+00:00",
+        "GIT_OPTIONAL_LOCKS": "0",
     })
     return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True, env=environment).stdout.strip()
 
@@ -8103,6 +8108,9 @@ def _new_repository(data):
             path.chmod(0o755)
         else:
             path.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
+    index_path = root / ".git/index"
+    index_details = index_path.stat()
+    index_before = (index_path.read_bytes(), index_details.st_mode, index_details.st_size, index_details.st_mtime_ns)
     _materialize_installs(data)
     commit = _test_git(root, "rev-parse", "HEAD")
     _bind_commit(data, commit)
@@ -8113,6 +8121,8 @@ def _new_repository(data):
     refresh_acceptance(data)
     _materialize_container_manifests(data)
     _refresh_repository_metadata(data)
+    index_details = index_path.stat()
+    assert (index_path.read_bytes(), index_details.st_mode, index_details.st_size, index_details.st_mtime_ns) == index_before
 
 
 def refresh_catalog(data):
@@ -8357,7 +8367,12 @@ def make_full_acceptance(data):
 def test_valid_full_parity_validator_fixture():
     data = ledger()
     make_full_acceptance(data)
+    index_path = Path(data["acceptance_run"]["repository_root"]) / ".git/index"
+    index_details = index_path.stat()
+    index_before = (index_path.read_bytes(), index_details.st_mode, index_details.st_size, index_details.st_mtime_ns)
     validate_ledger(data, full_parity=True)
+    index_details = index_path.stat()
+    assert (index_path.read_bytes(), index_details.st_mode, index_details.st_size, index_details.st_mtime_ns) == index_before
 
 
 def _driver_image_evidence_fixture(root):
@@ -12270,6 +12285,7 @@ def test_amd_oci_runner_revalidates_complete_runtime_evidence(tmp_path):
         parent_execution_id="driver",
         container_environment={"GPU_VENDOR": "amd"},
         working_dir="/",
+        stop_timeout=17,
         rocm_devices=True,
         image_manifest_digest=build["image_manifest_digest"],
         image_config_digest=build["image_config_digest"],
@@ -12281,6 +12297,12 @@ def test_amd_oci_runner_revalidates_complete_runtime_evidence(tmp_path):
     _check_oci_device_policy("amd", {device["source"] for device in result["devices"]})
     assert result["container_user"] == f"{os.getuid()}:{os.getgid()}"
     assert {int(group) for group in result["container_groups"]} == set(os.getgroups()) | {os.getgid()}
+    assert result["container_stop_timeout"] == 17
+    container_inspection = json.loads(Path(result["container_inspection_path"]).read_text())["inspection"]
+    assert container_inspection["Config"]["StopTimeout"] == 17
+    assert result["host_argv"].count("--stop-timeout") == 1
+    stop_index = result["host_argv"].index("--stop-timeout")
+    assert result["host_argv"][stop_index:stop_index + 2] == ["--stop-timeout", "17"]
     _check_oci_runtime_evidence(result, "acceptance", {result["runtime_identity"]["docker_cli_path"]})
     launch_invocation = json.loads(Path(result["execution"]["invocation_path"]).read_text())
     wrong_cli = execute(
@@ -13657,23 +13679,40 @@ def test_initial_mount_seal_rejects_copy_time_mutation_and_restore(tmp_path, mon
     assert payload.read_bytes() == original
 
 
-def test_original_git_index_metadata_is_distinguished_from_payload_substitution(tmp_path):
+@pytest.mark.parametrize("mutation", ["digest", "mode", "size", "mtime_ns"])
+def test_original_git_index_metadata_is_checked_and_restorable(tmp_path, mutation):
     source = tmp_path / "source"
     (source / ".git").mkdir(parents=True)
-    (source / ".git" / "index").write_bytes(b"initial index\n")
-    (source / ".git" / "index").chmod(0o644)
+    initial = b"initial index\n"
+    original_index = source / ".git" / "index"
+    original_index.write_bytes(initial)
+    original_index.chmod(0o644)
     (source / "payload").write_bytes(b"tracked payload\n")
     mounts = oci_runtime_module._normalize_mounts(oci_runtime_module._seal_directory_mounts(
         [{"source": str(source), "target": "/workspace", "read_only": True}], tmp_path / "evidence",
     ))
-    mount = mounts[0]
-    sealed = Path(mount["source"])
-    original_index = source / ".git" / "index"
-    original_index.write_bytes(b"updated index with different length\n")
-    original_index.chmod(0o600)
-    os.utime(source / ".git", ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
-    assert (sealed / ".git" / "index").read_bytes() == b"initial index\n"
-    assert (sealed / ".git" / "index").stat().st_mode & 0o777 == 0o644
+    sealed = Path(mounts[0]["source"])
+    sealed_index = sealed / ".git" / "index"
+    if mutation == "digest":
+        original_index.write_bytes(b"X" * len(initial))
+    elif mutation == "size":
+        original_index.write_bytes(b"updated index with different length\n")
+    elif mutation == "mode":
+        original_index.chmod(0o600)
+    else:
+        timestamp = sealed_index.stat().st_mtime_ns + 123_456_789
+        os.utime(original_index, ns=(timestamp, timestamp))
+    assert sealed_index.read_bytes() == initial
+    assert sealed_index.stat().st_mode & 0o777 == 0o644
+    with pytest.raises(ValueError, match="original bind mount directory changed during container execution"):
+        oci_runtime_module._assert_mounts_unchanged(mounts)
+    with pytest.raises(ParityError, match="OCI original mount identity mismatch"):
+        _check_oci_mount_identities({"requested_mounts": mounts})
+
+    original_index.write_bytes(initial)
+    original_index.chmod(sealed_index.stat().st_mode)
+    timestamp = sealed_index.stat().st_mtime_ns
+    os.utime(original_index, ns=(timestamp, timestamp))
     oci_runtime_module._assert_mounts_unchanged(mounts)
     _check_oci_mount_identities({"requested_mounts": mounts})
     _, original_entries = _tree_identity(source)
@@ -13681,17 +13720,46 @@ def test_original_git_index_metadata_is_distinguished_from_payload_substitution(
     forged_ownership = copy.deepcopy(original_entries)
     next(entry for entry in forged_ownership if entry["path"] == ".git/index")["uid"] += 1
     assert not oci_runtime_module._original_directory_mount_entries_match(forged_ownership, sealed_entries, original_root=source, sealed_root=sealed)
-    (source / "payload").write_bytes(b"substituted payload\n")
-    with pytest.raises(ValueError, match="original bind mount directory changed during container execution"):
+
+
+def test_validator_git_status_does_not_refresh_index(tmp_path):
+    _test_git(tmp_path, "init", "-q")
+    _test_git(tmp_path, "config", "user.name", "Parity Test")
+    _test_git(tmp_path, "config", "user.email", "parity@example.invalid")
+    payload = tmp_path / "payload"
+    payload.write_bytes(b"tracked payload\n")
+    _test_git(tmp_path, "add", "payload")
+    _test_git(tmp_path, "commit", "-q", "-m", "base")
+    os.utime(payload, ns=(1_700_000_000_123_456_789, 1_700_000_000_123_456_789))
+    index = tmp_path / ".git/index"
+    details = index.stat()
+    before = (index.read_bytes(), details.st_mode, details.st_size, details.st_mtime_ns)
+    assert _git(tmp_path, "status", "--porcelain") == b""
+    details = index.stat()
+    assert (index.read_bytes(), details.st_mode, details.st_size, details.st_mtime_ns) == before
+
+
+def test_original_git_directory_and_mount_root_metadata_are_checked(tmp_path):
+    source = tmp_path / "source"
+    (source / ".git").mkdir(parents=True)
+    (source / ".git" / "index").write_bytes(b"initial index\n")
+    mounts = oci_runtime_module._normalize_mounts(oci_runtime_module._seal_directory_mounts(
+        [{"source": str(source), "target": "/workspace", "read_only": True}], tmp_path / "evidence",
+    ))
+    sealed = Path(mounts[0]["source"])
+    for relative in (Path(), Path(".git")):
+        original = source / relative
+        sealed_directory = sealed / relative
+        timestamp = sealed_directory.stat().st_mtime_ns + 123_456_789
+        os.utime(original, ns=(timestamp, timestamp))
+        with pytest.raises(ValueError, match="original bind mount directory changed during container execution"):
+            oci_runtime_module._assert_mounts_unchanged(mounts)
+        with pytest.raises(ParityError, match="OCI original mount identity mismatch"):
+            _check_oci_mount_identities({"requested_mounts": mounts})
+        restored = sealed_directory.stat().st_mtime_ns
+        os.utime(original, ns=(restored, restored))
         oci_runtime_module._assert_mounts_unchanged(mounts)
-    with pytest.raises(ParityError, match="OCI original mount identity mismatch"):
         _check_oci_mount_identities({"requested_mounts": mounts})
-    sealed_payload = sealed / "payload"
-    (source / "payload").write_bytes(sealed_payload.read_bytes())
-    timestamp = sealed_payload.stat().st_mtime_ns
-    os.utime(source / "payload", ns=(timestamp, timestamp))
-    oci_runtime_module._assert_mounts_unchanged(mounts)
-    _check_oci_mount_identities({"requested_mounts": mounts})
 
 
 @pytest.mark.parametrize("checker", ["runtime", "independent"])
@@ -14348,19 +14416,19 @@ def test_symlinked_nested_mounts_match_direct_docker_bytes_and_providers(tmp_pat
         _check_oci_runtime_evidence(result, "acceptance", {result["runtime_identity"]["docker_cli_path"]})
 
 
-def _load_healthcheck_base(build, reference, healthcheck, tmp_path, execution_id):
+def _load_config_base(build, reference, config_update, tmp_path, execution_id):
     converted = _docker_archive_from_oci(
         Path(build["oci_archive_path"]), reference,
         evidence_root=tmp_path, execution_id=execution_id, acceptance_run_id="acceptance",
         expected_manifest_digest=build["image_manifest_digest"], expected_config_digest=build["image_config_digest"],
         archive_evidence=build["archive_inspection"],
     )
-    output = tmp_path / f"{execution_id}-healthcheck.tar"
+    output = tmp_path / f"{execution_id}-config.tar"
     with tarfile.open(converted["docker_archive_path"], "r:*") as source:
         manifest = json.loads(source.extractfile("manifest.json").read())
         config_name = manifest[0]["Config"]
         config = json.loads(source.extractfile(config_name).read())
-        config["config"]["Healthcheck"] = healthcheck
+        config["config"].update(copy.deepcopy(config_update))
         config_bytes = json.dumps(config, sort_keys=True, separators=(",", ":")).encode()
         updated_config_name = hashlib.sha256(config_bytes).hexdigest() + ".json"
         manifest[0]["Config"] = updated_config_name
@@ -14382,6 +14450,11 @@ def _load_healthcheck_base(build, reference, healthcheck, tmp_path, execution_id
     subprocess.run(["/usr/bin/docker", "load", "--input", str(output)], check=True, capture_output=True)
     layout = tmp_path / f"{execution_id}-layout"
     _prepare_oci_archive_layout(output, reference, layout)
+    return layout, output
+
+
+def _load_healthcheck_base(build, reference, healthcheck, tmp_path, execution_id):
+    layout, _ = _load_config_base(build, reference, {"Healthcheck": healthcheck}, tmp_path, execution_id)
     return layout
 
 
@@ -14451,6 +14524,273 @@ def test_derived_mount_image_preserves_healthcheck_semantics(tmp_path, form):
     assert derived["Interval"] == 1_000_000_000 and derived["Timeout"] == 2_000_000_000
     assert derived["StartPeriod"] == 3_000_000_000 and derived["StartInterval"] == 4_000_000_000 and derived["Retries"] == 5
     _check_oci_runtime_evidence(result, "acceptance", {result["runtime_identity"]["docker_cli_path"]})
+
+
+def test_mount_image_config_comparison_only_omits_container_stop_timeout():
+    original = {
+        "Env": ["PATH=/usr/bin:/bin", "REVIEW=value with spaces"],
+        "Entrypoint": ["/deepstream-app"],
+        "Cmd": ["--health"],
+        "Labels": {"review.example/label": "value with spaces"},
+        "WorkingDir": "/work",
+        "User": "1000:1000",
+        "OnBuild": ["LABEL review.onbuild=preserved"],
+        "Shell": ["/deepstream-app", "--shell"],
+        "Healthcheck": {"Test": ["CMD", "/deepstream-app", "--health"], "StartPeriod": 3, "StartInterval": 4, "Retries": 5},
+        "ExposedPorts": {"8080/tcp": {}},
+        "Volumes": {"/data": {}},
+        "StopSignal": "SIGTERM",
+        "StopTimeout": 17,
+    }
+    expected = copy.deepcopy(original)
+    expected.pop("StopTimeout")
+    assert _mount_image_config_matches(original, expected)
+    for key in original:
+        if key == "StopTimeout":
+            continue
+        changed = copy.deepcopy(expected)
+        changed[key] = "unexpected"
+        assert not _mount_image_config_matches(original, changed), key
+    assert not _mount_image_config_matches(original, {**expected, "StopTimeout": 17})
+    assert not _mount_image_config_matches(original, {**expected, "Unexpected": "value"})
+    for invalid in (-1, True, "17"):
+        assert not _mount_image_config_matches({**original, "StopTimeout": invalid}, expected)
+
+
+def test_derived_mount_image_preserves_complete_config_and_container_stop_timeout(tmp_path):
+    context = tmp_path / "context"
+    (context / "work").mkdir(parents=True)
+    application = context / "deepstream-app"
+    application.write_bytes(_static_app_fixture("amd"))
+    application.chmod(0o755)
+    (context / "work" / ".keep").write_bytes(b"")
+    (context / "Dockerfile").write_text(f"FROM scratch\nCOPY --chown={os.getuid()}:{os.getgid()} . /\n")
+    reference = f"parity-complete-config:{hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16]}"
+    base = build_image_classic(
+        context_path=context, definition_path=context / "Dockerfile",
+        output_archive=tmp_path / "base.tar", output_layout=tmp_path / "base-layout",
+        evidence_root=tmp_path, execution_id="complete-config-base", acceptance_run_id="acceptance",
+        parent_execution_id="driver", environment={"PATH": "/usr/bin:/bin"},
+        image_reference=reference, image_id="complete-config-base", source_commit=COMMIT, source_tree_digest=DIGEST,
+    )
+    config_update = {
+        "Env": ["PATH=/usr/bin:/bin", "REVIEW=value with spaces"],
+        "Labels": {"review.example/z": "last", "review.example/a": "value with spaces"},
+        "WorkingDir": "/work",
+        "User": f"{os.getuid()}:{os.getgid()}",
+        "Entrypoint": ["/deepstream-app"],
+        "Cmd": ["--health"],
+        "OnBuild": ["LABEL review.onbuild=preserved", "ENV REVIEW_ONBUILD=value"],
+        "Shell": ["/deepstream-app", "--shell"],
+        "Healthcheck": {
+            "Test": ["CMD-SHELL", "printf 'first\\nsecond\\n'\n/bin/true"],
+            "Interval": 1_000_000_000, "Timeout": 2_000_000_000,
+            "StartPeriod": 3_000_000_000, "StartInterval": 4_000_000_000, "Retries": 5,
+        },
+        "ExposedPorts": {"8080/tcp": {}},
+        "StopSignal": "SIGTERM",
+    }
+    layout, archive = _load_config_base(base, reference, config_update, tmp_path, "complete-config-fixture")
+    inspection = inspect_oci_layout(layout)
+    payload = tmp_path / "payload"
+    payload.write_bytes(b"sealed\n")
+    result = run_container(
+        image=reference, evidence_root=tmp_path, execution_id="complete-config-run",
+        acceptance_run_id="acceptance", parent_execution_id="driver", stop_timeout=17, rocm_devices=True,
+        mounts=[{"source": str(payload), "target": "/payload", "read_only": True}],
+        image_manifest_digest=inspection["manifest_digest"], image_config_digest=inspection["config_digest"],
+        image_archive=archive, environment={"PATH": "/usr/bin:/bin"},
+        source_commit=COMMIT, source_tree_digest=DIGEST, require_success=True,
+    )
+    original_config = result["image_inspection"]["Config"]
+    derived_config = result["mount_delivery"]["image_inspection"]["Config"]
+    for key, value in config_update.items():
+        assert original_config[key] == value, key
+    assert derived_config == original_config
+    assert "StopTimeout" not in original_config and "StopTimeout" not in derived_config
+    assert result["container_stop_timeout"] == 17
+    assert result["container_working_dir"] == "/work"
+    assert result["container_user"] == f"{os.getuid()}:{os.getgid()}"
+    assert result["container_argv"] == ["/deepstream-app", "--health"]
+    container_inspection = json.loads(Path(result["container_inspection_path"]).read_text())["inspection"]
+    assert container_inspection["Config"]["StopTimeout"] == 17
+    assert result["host_argv"].count("--stop-timeout") == 1
+    stop_index = result["host_argv"].index("--stop-timeout")
+    assert result["host_argv"][stop_index:stop_index + 2] == ["--stop-timeout", "17"]
+    delivery = result["mount_delivery"]
+    assert set(delivery["executions"]) == {"create", "export", "export-remove", "import", "import-inspect", "load", "inspect", "save"}
+    assert "healthcheck_image_archive" not in delivery
+    with tarfile.open(delivery["config_image_archive"]["path"], "r:*") as config_archive:
+        manifest = json.loads(config_archive.extractfile("manifest.json").read())
+        config_document = json.loads(config_archive.extractfile(manifest[0]["Config"]).read())
+    assert config_document["config"] == original_config
+    stop_archive_path = tmp_path / "complete-config-stop-timeout.tar"
+    stop_archive = oci_runtime_module._write_mount_config_image_archive(
+        Path(delivery["derived_rootfs_path"]), delivery["derived_reference"] + "-stop-timeout",
+        delivery["imported_image_inspection"], {**original_config, "StopTimeout": 17}, stop_archive_path,
+    )
+    with tarfile.open(stop_archive_path, "r:*") as archive:
+        manifest = json.loads(archive.extractfile("manifest.json").read())
+        stop_document = json.loads(archive.extractfile(manifest[0]["Config"]).read())
+    assert stop_document["config"]["StopTimeout"] == 17
+    subprocess.run(["/usr/bin/docker", "load", "--input", str(stop_archive_path)], check=True, capture_output=True)
+    loaded_stop = json.loads(subprocess.run(
+        ["/usr/bin/docker", "image", "inspect", "--format", "{{json .}}", stop_archive["config_digest"]],
+        check=True, capture_output=True, text=True,
+    ).stdout)
+    assert loaded_stop["Id"] == stop_archive["config_digest"]
+    assert loaded_stop["Config"] == original_config
+    assert "StopTimeout" not in loaded_stop["Config"]
+    assert _mount_image_config_matches(stop_document["config"], loaded_stop["Config"])
+    _check_oci_runtime_evidence(result, "acceptance", {result["runtime_identity"]["docker_cli_path"]})
+
+    for kind in ("invocation", "terminal"):
+        path = Path(result["execution"][f"{kind}_path"])
+        document = json.loads(path.read_text())
+        stop_index = document["argv"].index("--stop-timeout")
+        document["argv"][stop_index + 1] = "18"
+        document["command"] = shlex.join(document["argv"])
+        document["record_digest"] = _digest({key: value for key, value in document.items() if key != "record_digest"})
+        path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+        result["execution"][f"{kind}_digest"] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    _synchronize_oci_runtime_execution(result)
+    with pytest.raises(ParityError, match="OCI launch stop-timeout argv mismatch"):
+        _check_oci_runtime_evidence(result, "acceptance", {result["runtime_identity"]["docker_cli_path"]})
+
+
+def test_mount_archive_preserves_original_and_mounted_hardlinks_with_exact_pax_mtime(tmp_path):
+    timestamp_ns = 1_700_000_000_123_456_789
+    seconds, nanoseconds = divmod(timestamp_ns, 1_000_000_000)
+    pax_mtime = f"{seconds}.{nanoseconds:09d}"
+    original = tmp_path / "original.tar"
+    with tarfile.open(original, "w", format=tarfile.PAX_FORMAT) as archive:
+        member = tarfile.TarInfo("keep")
+        content = b"original hardlink payload\n"
+        member.size = len(content)
+        member.mode = 0o640
+        member.mtime = seconds
+        member.pax_headers["mtime"] = pax_mtime
+        archive.addfile(member, io.BytesIO(content))
+        link = tarfile.TarInfo("keep-link")
+        link.type = tarfile.LNKTYPE
+        link.linkname = "keep"
+        link.mode = 0o640
+        link.mtime = seconds
+        link.pax_headers["mtime"] = pax_mtime
+        archive.addfile(link)
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "first").write_bytes(b"mounted hardlink payload\n")
+    os.link(source / "first", source / "second")
+    for path in (source, source / "first", source / "second"):
+        os.utime(path, ns=(timestamp_ns, timestamp_ns))
+    _, entries = _tree_identity(source)
+    details = source.lstat()
+    delivery_entries = [{
+        "path": "", "type": "directory", "mode": details.st_mode & 0o7777,
+        "uid": details.st_uid, "gid": details.st_gid, "size": details.st_size, "mtime_ns": details.st_mtime_ns,
+    }, *entries]
+    mounts = [{
+        "source": str(source), "target": "/mounted", "source_type": "directory",
+        "read_only": True, "sealed": True, "delivery_entries": delivery_entries,
+    }]
+    derived = tmp_path / "derived.tar"
+    oci_runtime_module._write_mount_image_archive(original, mounts, {"rootfs_entries": []}, derived)
+    with tarfile.open(derived, "r:*") as archive:
+        for name in ("keep", "keep-link"):
+            assert archive.getmember(name).pax_headers["mtime"] == pax_mtime
+        assert archive.getmember("keep-link").islnk() and archive.getmember("keep-link").linkname == "keep"
+        first = archive.getmember("mounted/first")
+        second = archive.getmember("mounted/second")
+        assert first.isfile() and archive.extractfile(first).read() == b"mounted hardlink payload\n"
+        assert second.islnk() and second.linkname == "mounted/first"
+        for member in (archive.getmember("mounted"), first, second):
+            assert member.pax_headers["mtime"] == pax_mtime
+    _check_mount_delivery_timestamps(derived, mounts, {"rootfs_entries": []})
+
+
+def test_mount_archive_and_real_container_preserve_exact_mtime_nanoseconds(tmp_path):
+    timestamp_ns = 1_700_000_000_123_456_789
+    integral_timestamp_ns = 1_700_000_000_000_000_000
+    context = tmp_path / "context"
+    context.mkdir()
+    (context / "worker.c").write_text(
+        "#include <sys/stat.h>\n#include <unistd.h>\n#include <stdio.h>\n"
+        "static int emit(const char *path) {\n"
+        "    struct stat details;\n"
+        "    if (lstat(path, &details) != 0) return 1;\n"
+        "    char buffer[256];\n"
+        "    int length = snprintf(buffer, sizeof(buffer), \"%s:%lld:%ld\\n\", path, (long long)details.st_mtim.tv_sec, details.st_mtim.tv_nsec);\n"
+        "    if (length <= 0 || (size_t)length >= sizeof(buffer)) return 2;\n"
+        "    const char *remaining = buffer;\n"
+        "    size_t left = (size_t)length;\n"
+        "    while (left) {\n"
+        "        ssize_t written = write(STDOUT_FILENO, remaining, left);\n"
+        "        if (written <= 0) return 3;\n"
+        "        remaining += written;\n"
+        "        left -= (size_t)written;\n"
+        "    }\n"
+        "    return 0;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    if (emit(\"/mounted\") != 0) return 1;\n"
+        "    if (emit(\"/mounted/payload\") != 0) return 2;\n"
+        "    if (emit(\"/mounted/link\") != 0) return 3;\n"
+        "    return 0;\n"
+        "}\n"
+    )
+    subprocess.run(["/usr/bin/cc", "-static", "-O2", str(context / "worker.c"), "-o", str(context / "worker")], check=True, capture_output=True)
+    (context / "worker").chmod(0o755)
+    os.utime(context / "worker", ns=(timestamp_ns, timestamp_ns))
+    (context / "Dockerfile").write_text("FROM scratch\nCOPY worker /worker\n")
+    reference = f"parity-mount-mtime:{hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16]}"
+    build = build_image_classic(
+        context_path=context, definition_path=context / "Dockerfile",
+        output_archive=tmp_path / "image.tar", output_layout=tmp_path / "layout",
+        evidence_root=tmp_path, execution_id="mount-mtime-image", acceptance_run_id="acceptance",
+        parent_execution_id="driver", environment={"PATH": "/usr/bin:/bin"},
+        image_reference=reference, image_id="mount-mtime-image", source_commit=COMMIT, source_tree_digest=DIGEST,
+    )
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "payload").write_bytes(b"timestamp payload\n")
+    (source / "link").symlink_to("payload")
+    os.utime(source / "payload", ns=(timestamp_ns, timestamp_ns))
+    os.utime(source / "link", ns=(integral_timestamp_ns, integral_timestamp_ns), follow_symlinks=False)
+    os.utime(source, ns=(timestamp_ns, timestamp_ns))
+    result = run_container(
+        image=reference, evidence_root=tmp_path, execution_id="mount-mtime-run",
+        acceptance_run_id="acceptance", parent_execution_id="driver",
+        command=["/worker"], working_dir="/", user=f"{os.getuid()}:{os.getgid()}", rocm_devices=True,
+        mounts=[{"source": str(source), "target": "/mounted", "read_only": True}],
+        image_manifest_digest=build["image_manifest_digest"], image_config_digest=build["image_config_digest"],
+        image_archive=Path(build["oci_archive_path"]), environment={"PATH": "/usr/bin:/bin"},
+        source_commit=COMMIT, source_tree_digest=DIGEST, require_success=True,
+    )
+    assert Path(result["in_container_output"]["stdout_path"]).read_text() == (
+        "/mounted:1700000000:123456789\n"
+        "/mounted/payload:1700000000:123456789\n"
+        "/mounted/link:1700000000:0\n"
+    )
+    delivery = result["mount_delivery"]
+    with tarfile.open(delivery["derived_rootfs_path"], "r:*") as archive:
+        for name in ("mounted", "mounted/payload"):
+            member = archive.getmember(name)
+            assert member.pax_headers["mtime"] == "1700000000.123456789"
+        link = archive.getmember("mounted/link")
+        assert "mtime" not in link.pax_headers and link.mtime == 1_700_000_000
+    with tarfile.open(delivery["rootfs_export_path"], "r:*") as original, tarfile.open(delivery["derived_rootfs_path"], "r:*") as derived:
+        original_worker = original.getmember("worker")
+        derived_worker = derived.getmember("worker")
+        for attribute in ("type", "mode", "uid", "gid", "size", "mtime", "linkname", "pax_headers"):
+            assert getattr(derived_worker, attribute) == getattr(original_worker, attribute), attribute
+        assert derived.extractfile(derived_worker).read() == original.extractfile(original_worker).read()
+    _check_oci_runtime_evidence(result, "acceptance", {result["runtime_identity"]["docker_cli_path"]})
+
+    forged = copy.deepcopy(result["requested_mounts"])
+    next(entry for entry in forged[0]["delivery_entries"] if entry["path"] == "payload")["mtime_ns"] += 1
+    with pytest.raises(ParityError, match="mounted PAX mtime mismatch for mounted/payload"):
+        _check_mount_delivery_timestamps(Path(delivery["derived_rootfs_path"]), forged, result["archive_inspection"]["inspection"])
 
 
 @pytest.mark.parametrize("kind", ["copy", "run"])
@@ -15287,7 +15627,7 @@ def _rewrite_oci_daemon_inspection(runtime, update):
     record["container_inspect_execution"] = copy.deepcopy(inspect_execution)
     record["container_inspection_digest"] = runtime["container_inspection_digest"]
     record["namespace_evidence"] = copy.deepcopy(runtime["namespace_evidence"])
-    for key in ("container_argv", "container_command", "container_environment", "container_working_dir", "container_user", "requested_mounts", "devices"):
+    for key in ("container_argv", "container_command", "container_environment", "container_working_dir", "container_user", "container_stop_timeout", "requested_mounts", "devices"):
         record[key] = copy.deepcopy(runtime[key])
     record["record_digest"] = _digest({key: value for key, value in record.items() if key != "record_digest"})
     record_path.write_bytes(json.dumps(record, sort_keys=True, separators=(",", ":")).encode())
@@ -15431,6 +15771,7 @@ def _launch_state_fixture():
         "container_environment": {"MODE": "test"},
         "container_working_dir": "/work",
         "container_user": "1000:1000",
+        "container_stop_timeout": 17,
         "requested_mounts": mounts,
         "devices": devices,
     }
@@ -15446,7 +15787,7 @@ def _launch_state_fixture():
     inspection = {
         "Path": "/bin/workload",
         "Args": ["--flag"],
-        "Config": {"Env": ["MODE=test"], "WorkingDir": "/work", "User": "1000:1000"},
+        "Config": {"Env": ["MODE=test"], "WorkingDir": "/work", "User": "1000:1000", "StopTimeout": 17},
     }
     return runtime, invocation, inspection
 
@@ -15465,6 +15806,14 @@ def test_oci_launch_outer_and_daemon_state_must_match(field, value, message):
     _check_oci_launch_state(runtime, invocation, inspection)
     invocation[field] = value
     with pytest.raises(ParityError, match=message):
+        _check_oci_launch_state(runtime, invocation, inspection)
+
+
+def test_oci_launch_outer_and_daemon_stop_timeout_must_match():
+    runtime, invocation, inspection = _launch_state_fixture()
+    _check_oci_launch_state(runtime, invocation, inspection)
+    runtime["container_stop_timeout"] = 18
+    with pytest.raises(ParityError, match="stop timeout mismatch"):
         _check_oci_launch_state(runtime, invocation, inspection)
 
 
@@ -15556,6 +15905,12 @@ def test_detached_oci_execution_sync_preserves_derived_image_and_census(tmp_path
         source_commit=COMMIT, source_tree_digest=DIGEST, require_success=True,
     )
     _check_oci_runtime_evidence(runtime, "acceptance", {runtime["runtime_identity"]["docker_cli_path"]})
+    assert set(runtime["mount_delivery"]["executions"]) == {"create", "export", "export-remove", "import", "import-inspect", "load", "inspect", "save"}
+    for missing in ("import-inspect", "load"):
+        forged = copy.deepcopy(runtime)
+        del forged["mount_delivery"]["executions"][missing]
+        with pytest.raises(ParityError, match="mount delivery execution census mismatch"):
+            _check_mount_delivery(forged, "acceptance")
     identities = {
         key: runtime[key]
         for key in ("image_manifest_digest", "image_config_digest", "execution_image_manifest_digest", "execution_image_config_digest")

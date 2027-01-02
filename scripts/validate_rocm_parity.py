@@ -44,7 +44,7 @@ from scripts.rocm_execution import activity_behavior_metadata_inputs, activity_s
 from scripts.rocm_numerical import compute_metric, normalized_elementwise_error, validate_tensor_datatype
 from scripts.rocm_loader import DEFAULT_LIBRARY_PATHS, loader_dependencies, resolve_library
 from scripts.rocm_oci_evidence import _canonical_container_working_dir, _logical_layer_path, inspect_oci_layout
-from scripts.rocm_oci_runtime import _denial_observed, _docker_base_inspection_matches, _docker_container_not_found, _docker_digest_reference, _docker_entry_build_reference, _docker_import_changes, _docker_onbuild_external_references, _docker_userns_remapping, _materialize_oci_rootfs, _original_directory_mount_entries_match, _prepare_oci_archive_layout, _probe_events, _sealed_context_tar_filter, _tree_identity, _validate_docker_oci_equivalence, _verify_userns_confinement, _write_mount_healthcheck_image_archive, _write_mount_image_archive, docker_external_image_references, docker_logical_instructions, docker_pin_build_definition, docker_stages, docker_syntax_references, docker_target_stage
+from scripts.rocm_oci_runtime import _denial_observed, _docker_base_inspection_matches, _docker_container_not_found, _docker_digest_reference, _docker_entry_build_reference, _docker_import_changes, _docker_onbuild_external_references, _docker_userns_remapping, _materialize_oci_rootfs, _original_directory_mount_entries_match, _prepare_oci_archive_layout, _probe_events, _sealed_context_tar_filter, _tree_identity, _validate_docker_oci_equivalence, _verify_userns_confinement, _write_mount_config_image_archive, _write_mount_image_archive, docker_external_image_references, docker_logical_instructions, docker_pin_build_definition, docker_stages, docker_syntax_references, docker_target_stage
 from scripts.rocm_results import validate_class_scopes, validate_coverage, validate_result_manifest
 
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "docs/design/rocm-parity.schema.json"
@@ -1723,6 +1723,7 @@ def _check_oci_launch_state(runtime: dict[str, Any], invocation: dict[str, Any],
     _fail(invocation.get("container_environment") == runtime.get("container_environment") == environment, "OCI launch/outer/daemon environment mismatch")
     _fail(invocation.get("container_working_dir") == runtime.get("container_working_dir") == (inspected_config.get("WorkingDir") or "/"), "OCI launch/outer/daemon working directory mismatch")
     _fail(invocation.get("container_user") == runtime.get("container_user") == (inspected_config.get("User") or ""), "OCI launch/outer/daemon user mismatch")
+    _fail(runtime.get("container_stop_timeout") == inspected_config.get("StopTimeout"), "OCI outer/daemon stop timeout mismatch")
     _fail(invocation.get("mounts") == runtime.get("requested_mounts"), "OCI launch/outer requested mount mismatch")
     _fail(invocation.get("devices") == runtime.get("devices"), "OCI launch/outer requested device mismatch")
 
@@ -1750,6 +1751,46 @@ def _check_oci_mount_identities(runtime: dict[str, Any]) -> None:
         _fail(unchanged, f"OCI original mount identity mismatch for {original_path}")
 
 
+def _mount_image_config_matches(original_config: dict[str, Any], derived_config: dict[str, Any]) -> bool:
+    expected = dict(original_config)
+    stop_timeout = expected.pop("StopTimeout", None)
+    if stop_timeout is not None and (not isinstance(stop_timeout, int) or isinstance(stop_timeout, bool) or stop_timeout < 0):
+        return False
+    return derived_config == expected
+
+
+def _check_mount_delivery_timestamps(derived_path: Path, sealed: list[dict[str, Any]], archive_inspection: dict[str, Any]) -> None:
+    rootfs = {entry["path"]: entry for entry in archive_inspection["rootfs_entries"]}
+    targets = {
+        mount["target"]: _logical_layer_path(rootfs, mount["target"].lstrip("/"), follow_final=True)
+        for mount in sealed
+    }
+    expected_entries = {}
+    for mount in sealed:
+        entries = mount.get("delivery_entries")
+        _fail(isinstance(entries, list), f"missing construction-time mount metadata for {mount['target']}")
+        target = targets[mount["target"]]
+        for path in list(expected_entries):
+            if path == target or path.startswith(target + "/"):
+                del expected_entries[path]
+        for entry in entries:
+            path = target if not entry["path"] else target + "/" + entry["path"]
+            expected_entries[path] = entry
+    with tarfile.open(derived_path, "r:*") as archive:
+        members = {member.name: member for member in archive.getmembers()}
+    for path, entry in expected_entries.items():
+        member = members.get(path)
+        _fail(member is not None, f"missing mounted archive member {path}")
+        mtime_ns = entry.get("mtime_ns")
+        _fail(isinstance(mtime_ns, int) and not isinstance(mtime_ns, bool), f"invalid mounted mtime_ns for {path}")
+        seconds, nanoseconds = divmod(mtime_ns, 1_000_000_000)
+        if nanoseconds:
+            expected = f"{seconds}.{nanoseconds:09d}"
+            _fail(member.pax_headers.get("mtime") == expected, f"mounted PAX mtime mismatch for {path}")
+        else:
+            _fail("mtime" not in member.pax_headers and member.mtime == seconds, f"mounted integral mtime mismatch for {path}")
+
+
 def _check_mount_delivery(runtime: dict[str, Any], acceptance_run_id: str, backend: str = "amd") -> None:
     sealed = [mount for mount in runtime.get("requested_mounts", []) if mount.get("sealed") is True and mount["read_only"] is True]
     delivery = runtime.get("mount_delivery")
@@ -1758,13 +1799,10 @@ def _check_mount_delivery(runtime: dict[str, Any], acceptance_run_id: str, backe
         return
     _fail(isinstance(delivery, dict), "missing immutable mount image delivery")
     original_config = runtime["image_inspection"].get("Config") or {}
-    original_healthcheck = original_config.get("Healthcheck")
     expected_parent = runtime.get("parent_execution_id") or runtime["execution"]["parent_execution_id"]
     docker = runtime["runtime_identity"]["docker_cli_path"]
     executions = delivery.get("executions") or {}
-    execution_names = {"create", "export", "export-remove", "import", "inspect", "save"}
-    if original_healthcheck:
-        execution_names.update({"import-inspect", "load"})
+    execution_names = {"create", "export", "export-remove", "import", "import-inspect", "load", "inspect", "save"}
     _fail(set(executions) == execution_names, "mount delivery execution census mismatch")
     for record in executions.values():
         _check_execution({"execution": record}, expected_parent, acceptance_run_id=acceptance_run_id, check_command=False)
@@ -1776,23 +1814,24 @@ def _check_mount_delivery(runtime: dict[str, Any], acceptance_run_id: str, backe
     derived_path = Path(delivery["derived_rootfs_path"])
     _fail(_file_digest(export_path) == delivery["rootfs_export_digest"], "mount delivery rootfs export identity mismatch")
     _fail(_file_digest(derived_path) == delivery["derived_rootfs_digest"], "mount delivery derived rootfs identity mismatch")
+    _check_mount_delivery_timestamps(derived_path, sealed, runtime["archive_inspection"]["inspection"])
     with tempfile.TemporaryDirectory(prefix="rocm-mount-delivery-") as temporary:
         recomputed = Path(temporary) / "rootfs.tar"
         digest = _write_mount_image_archive(export_path, sealed, runtime["archive_inspection"]["inspection"], recomputed)
         _fail(digest == delivery["derived_rootfs_digest"] and _file_digest(recomputed) == digest, "mount delivery archive recomputation mismatch")
     imported_config_digest = delivery.get("imported_image_config_digest")
-    healthcheck_archive = delivery.get("healthcheck_image_archive")
+    config_archive = delivery.get("config_image_archive")
+    _fail(isinstance(config_archive, dict), "missing mount config image archive")
+    _fail("healthcheck_image_archive" not in delivery, "legacy mount healthcheck image archive field")
     expected = {
         "export": [docker, "export", "--output", str(export_path), helper],
         "export-remove": [docker, "rm", "--force", helper],
         "import": [docker, "import", *_docker_import_changes(original_config), str(derived_path), delivery["derived_reference"]],
+        "import-inspect": [docker, "image", "inspect", "--format", "{{json .}}", imported_config_digest],
+        "load": [docker, "load", "--input", config_archive["path"]],
         "inspect": [docker, "image", "inspect", "--format", "{{json .}}", delivery["image_config_digest"]],
         "save": [docker, "image", "save", "--output", delivery["image_archive"]["path"], delivery["image_config_digest"]],
     }
-    if original_healthcheck:
-        _fail(isinstance(healthcheck_archive, dict), "missing mount healthcheck image archive")
-        expected["import-inspect"] = [docker, "image", "inspect", "--format", "{{json .}}", imported_config_digest]
-        expected["load"] = [docker, "load", "--input", healthcheck_archive["path"]]
     for key, argv in expected.items():
         invocation = json.loads(Path(executions[key]["invocation_path"]).read_text())
         _fail(invocation["argv"] == argv, f"mount delivery {key} argv mismatch")
@@ -1800,29 +1839,25 @@ def _check_mount_delivery(runtime: dict[str, Any], acceptance_run_id: str, backe
     import_stdout = Path(import_terminal["stdout_path"]).read_text()
     _fail(import_stdout.strip().splitlines()[-1] == imported_config_digest, "mount delivery import identity mismatch")
     imported_inspection = delivery.get("imported_image_inspection")
-    if original_healthcheck:
-        imported_stdout = Path(delivery["imported_image_inspection_stdout_path"])
-        _fail(_file_digest(imported_stdout) == delivery["imported_image_inspection_stdout_digest"], "mount delivery imported inspection output identity mismatch")
-        _fail(json.loads(imported_stdout.read_text()) == imported_inspection, "mount delivery imported inspection content mismatch")
-        _fail(imported_inspection.get("Id") == imported_config_digest, "mount delivery imported config identity mismatch")
-        _fail(imported_inspection.get("RootFS", {}).get("Layers") == [delivery["derived_rootfs_digest"]], "mount delivery imported rootfs mismatch")
-        _fail((imported_inspection.get("Config") or {}).get("Healthcheck") is None, "mount delivery import retained a healthcheck")
-        with tempfile.TemporaryDirectory(prefix="rocm-mount-healthcheck-") as temporary:
-            recomputed = _write_mount_healthcheck_image_archive(
-                derived_path, delivery["derived_reference"], imported_inspection, original_healthcheck, Path(temporary) / "image.tar",
-            )
-        _fail(recomputed["digest"] == healthcheck_archive.get("digest") == _file_digest(Path(healthcheck_archive["path"])), "mount healthcheck archive recomputation mismatch")
-        _fail(recomputed["config_digest"] == healthcheck_archive.get("config_digest") == delivery["image_config_digest"], "mount healthcheck config identity mismatch")
-    else:
-        _fail(imported_config_digest == delivery["image_config_digest"], "mount delivery import/final config identity mismatch")
-        _fail(imported_inspection is None and delivery.get("imported_image_inspection_stdout_path") is None and delivery.get("imported_image_inspection_stdout_digest") is None, "unexpected imported mount inspection evidence")
-        _fail(healthcheck_archive is None, "unexpected mount healthcheck image archive")
+    _fail(isinstance(imported_inspection, dict), "missing imported mount image inspection")
+    imported_stdout = Path(delivery["imported_image_inspection_stdout_path"])
+    _fail(_file_digest(imported_stdout) == delivery["imported_image_inspection_stdout_digest"], "mount delivery imported inspection output identity mismatch")
+    _fail(json.loads(imported_stdout.read_text()) == imported_inspection, "mount delivery imported inspection content mismatch")
+    _fail(imported_inspection.get("Id") == imported_config_digest, "mount delivery imported config identity mismatch")
+    _fail(imported_inspection.get("RootFS", {}).get("Layers") == [delivery["derived_rootfs_digest"]], "mount delivery imported rootfs mismatch")
+    _fail((imported_inspection.get("Config") or {}).get("Healthcheck") is None, "mount delivery import retained a healthcheck")
+    with tempfile.TemporaryDirectory(prefix="rocm-mount-config-") as temporary:
+        recomputed = _write_mount_config_image_archive(
+            derived_path, delivery["derived_reference"], imported_inspection, original_config, Path(temporary) / "image.tar",
+        )
+    _fail(recomputed["digest"] == config_archive.get("digest") == _file_digest(Path(config_archive["path"])), "mount config archive recomputation mismatch")
+    _fail(recomputed["config_digest"] == config_archive.get("config_digest") == delivery["image_config_digest"], "mount config identity mismatch")
     inspect_stdout = Path(delivery["image_inspection_stdout_path"])
     _fail(_file_digest(inspect_stdout) == delivery["image_inspection_stdout_digest"], "mount delivery inspection output identity mismatch")
     _fail(json.loads(inspect_stdout.read_text()) == delivery["image_inspection"], "mount delivery inspection content mismatch")
     _fail(delivery["image_inspection"].get("Id") == delivery["image_config_digest"] == runtime["execution_image_config_digest"], "mount delivery config identity mismatch")
     derived_config = delivery["image_inspection"].get("Config") or {}
-    _fail(derived_config.get("Healthcheck") == original_healthcheck, "mount delivery healthcheck mismatch")
+    _fail(_mount_image_config_matches(original_config, derived_config), "mount delivery complete image config mismatch, with only container-scoped StopTimeout omitted by Docker load")
     _fail(delivery["image_inspection"].get("RootFS", {}).get("Layers") == delivery["diff_ids"] == [delivery["derived_rootfs_digest"]], "mount delivery flattened rootfs mismatch")
     _fail(delivery["image_manifest_digest"] == runtime["execution_image_manifest_digest"] and delivery["layer_digests"] == runtime["execution_layer_digests"] and delivery["diff_ids"] == runtime["execution_diff_ids"], "mount delivery execution layer identity mismatch")
     archive = delivery["archive_inspection"]
@@ -1938,6 +1973,17 @@ def _check_oci_runtime_evidence(runtime: dict[str, Any], acceptance_run_id: str,
     _fail(launch_argv.count(selected_image) == 1, "OCI launch image argument mismatch")
     image_index = launch_argv.index(selected_image)
     _fail(image_index > 2 and launch_argv[1] == "run", "OCI launch is not a container run")
+    stop_timeout = runtime.get("container_stop_timeout")
+    _fail(stop_timeout is None or isinstance(stop_timeout, int) and not isinstance(stop_timeout, bool) and stop_timeout >= 0, "OCI invalid container stop timeout")
+    stop_timeout_arguments = []
+    for index, argument in enumerate(launch_argv[:image_index]):
+        if argument == "--stop-timeout" and index + 1 < image_index:
+            stop_timeout_arguments.extend([argument, launch_argv[index + 1]])
+        elif argument.startswith("--stop-timeout=") or argument == "--stop-timeout":
+            stop_timeout_arguments.append(argument)
+    expected_stop_timeout_arguments = [] if stop_timeout is None else ["--stop-timeout", str(stop_timeout)]
+    _fail(stop_timeout_arguments == expected_stop_timeout_arguments, "OCI launch stop-timeout argv mismatch")
+    _fail(inspected_config.get("StopTimeout") == stop_timeout, "OCI inspected container stop timeout mismatch")
     launch_arguments = launch_argv[image_index + 1:]
     inspected_command = [inspection.get("Path"), *(inspection.get("Args") or [])]
     _fail(not launch_arguments or launch_arguments == inspected_command or launch_arguments == (inspection.get("Args") or []), "OCI launch command/image binding mismatch")
@@ -4943,7 +4989,8 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
 
 
 def _git(repository: Path, *args: str) -> bytes:
-    result = subprocess.run(["git", "-C", str(repository), *args], check=False, capture_output=True)
+    environment = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    result = subprocess.run(["git", "-C", str(repository), *args], check=False, capture_output=True, env=environment)
     _fail(result.returncode == 0, f"repository probe failed: {' '.join(args)}: {result.stderr.decode(errors='replace')}")
     return result.stdout
 

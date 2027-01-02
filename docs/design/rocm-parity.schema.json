@@ -2792,13 +2792,14 @@
         },
         "oci_runtime": {
           "type": "object",
-          "required": ["record_path", "record_digest", "execution", "container_inspection_path", "container_inspection_digest", "actual_devices", "actual_mounts", "confinement_verified"],
+          "required": ["record_path", "record_digest", "execution", "container_inspection_path", "container_inspection_digest", "container_stop_timeout", "actual_devices", "actual_mounts", "confinement_verified"],
           "properties": {
             "record_path": { "type": "string", "minLength": 1 },
             "record_digest": { "$ref": "#/$defs/digest" },
             "execution": { "$ref": "#/$defs/execution_record" },
             "container_inspection_path": { "type": "string", "minLength": 1 },
             "container_inspection_digest": { "$ref": "#/$defs/digest" },
+            "container_stop_timeout": { "type": ["integer", "null"], "minimum": 0 },
             "actual_devices": { "type": "array", "items": { "type": "object" } },
             "actual_mounts": { "type": "array", "items": { "type": "object" } },
             "confinement_verified": { "const": true }

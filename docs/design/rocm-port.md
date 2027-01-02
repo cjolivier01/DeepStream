@@ -2788,9 +2788,16 @@ the selected config digest and inspected container ID, the launch image argument
 must be that config digest, and the cidfile must contain the same container ID.
 Launch invocation, outer runtime, and daemon inspection must agree exactly on
 command and command string, environment, working directory, user, supplementary
-groups, requested mounts, and requested devices for ordinary and
-driver/confinement runs. A default numeric host UID/GID identity carries its
-supplementary GPU/device groups explicitly. Captured `docker info` and buildx
+groups, container stop timeout, requested mounts, and requested devices for
+ordinary and driver/confinement runs. An optional container-scoped stop-timeout
+override emits `docker run --stop-timeout N`; without an override, the runner
+inherits image `Config.StopTimeout` when present. The inspected container's
+`Config.StopTimeout` and the outer `container_stop_timeout` must both equal `N`.
+Docker 29.1.3 probes establish that `docker commit` and `docker load` drop
+`StopTimeout` from image config metadata, so it is delivered explicitly at
+container scope instead of being claimed as retained image metadata. A default
+numeric host UID/GID identity carries its supplementary GPU/device groups
+explicitly. Captured `docker info` and buildx
 inspection executions use the authenticated physical Docker CLI `argv[0]` and
 digest, the launch/build parent execution, the exact cwd, and the exact
 environment, including relative `DOCKER_CONFIG` and `BUILDX_CONFIG` values.
@@ -2809,22 +2816,34 @@ selected rootfs, and the runner writes a deterministic replacement archive that
 removes mounted targets, preserves unaffected original hardlink groups, and
 appends sealed trees with canonical hardlink groups. Original and derived
 image/archive identities remain separate, with exact
-create/export/import/save/inspect executions. Independent validation recomputes
-that archive byte-for-byte from the export and construction-time mount metadata
-and verifies the derived OCI config and flattened diff ID. Derived healthchecks
-preserve `StartPeriod`, `StartInterval`, and exact `CMD`/`CMD-SHELL` test forms,
-including multiline and JSON-looking shell strings. Healthcheck-bearing images
-add authenticated import-inspection and load executions with a deterministic
-config archive based on the inspected import result, avoiding Dockerfile
-reparse ambiguity. Independent validation recomputes that archive and compares
-the complete `Healthcheck` object. Host
-writes to the original or sealed mount therefore cannot alter container reads,
-even when restored before exit and validation. Initial sealing requires the
-original file digest or directory tree identity to equal the sealed identity,
-catching copy-time mutation. Post-run and independent validation still recompute
-both the sealed snapshot and the original file or complete original directory
-tree, covering permanent changes and mutations observed before a later restore.
-Every mounted ELF,
+create/export/import/import-inspect/load/inspect/save executions for every mount
+delivery. Independent validation recomputes that archive byte-for-byte from the
+export and construction-time mount metadata and verifies the derived OCI config
+and flattened diff ID. Every imported rootfs is inspected and followed by a
+deterministic `config_image_archive` load. That archive is recomputed from the
+complete original image Config and the inspected import result, avoiding
+Dockerfile reparse ambiguity. The final loaded image Config must equal the
+complete original Config, including healthchecks, `OnBuild`, labels, working
+directory, entrypoint/cmd, environment, and every other field, with
+`StopTimeout` as the sole intended omission caused by Docker load. Healthcheck
+preservation includes `StartPeriod`, `StartInterval`, and exact
+`CMD`/`CMD-SHELL` test forms, including multiline and JSON-looking shell
+strings. Mounted file, directory, and symlink `mtime_ns` values are encoded as
+integer seconds plus a PAX decimal `mtime` string for fractional nanoseconds.
+Independent validation compares the literal PAX string rather than converting
+through `tarfile`'s lossy float, and real-container `stat` checks exact
+nanoseconds; unaffected original archive members and nested/hardlink semantics
+are preserved. Host writes to the original or sealed mount therefore cannot
+alter container reads, even when restored before exit and validation. Initial
+sealing requires the original file digest or directory tree identity to equal
+the sealed identity, catching copy-time mutation. Post-run and independent
+validation still recompute both the sealed snapshot and the original file or
+complete original directory tree, covering permanent changes and mutations
+observed before a later restore. Every directory entry and the root metadata
+must match exactly, including `.git/index` digest, mode, size, and `mtime_ns`;
+there are no Git-index exemptions. Validator and acceptance-fixture Git probes
+use `GIT_OPTIONAL_LOCKS=0` so read-only status and inventory operations cannot
+refresh the mounted index. Every mounted ELF,
 including disconnected and cross-mount cycles, is inspected at its target-relative path; native inputs must be read-only and stale, shadowed, mutated, or unrecorded providers fail.
 Every `run.oci_runtime.execution` equals `run.execution`, and the confined
 driver execution equals `driver_confinement.driver.execution`. OCI launches join

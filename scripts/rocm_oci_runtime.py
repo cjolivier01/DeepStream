@@ -2957,9 +2957,10 @@ def _docker_archive_from_oci(
 def _docker_import_changes(runtime: Mapping[str, Any]) -> list[str]:
     changes = []
     for item in runtime.get("Env") or []:
-        changes.extend(["--change", f"ENV {shlex.join([item])}"])
+        key, value = item.split("=", 1)
+        changes.extend(["--change", f"ENV {key}={shlex.join([value])}"])
     for key, value in sorted((runtime.get("Labels") or {}).items()):
-        changes.extend(["--change", f"LABEL {shlex.join([f'{key}={value}'])}"])
+        changes.extend(["--change", f"LABEL {key}={shlex.join([value])}"])
     if runtime.get("WorkingDir"):
         changes.extend(["--change", f"WORKDIR {runtime['WorkingDir']}"])
     if runtime.get("User"):
@@ -2970,8 +2971,6 @@ def _docker_import_changes(runtime: Mapping[str, Any]) -> list[str]:
         changes.extend(["--change", "VOLUME " + json.dumps(sorted(runtime["Volumes"]), separators=(",", ":"))])
     if runtime.get("StopSignal"):
         changes.extend(["--change", f"STOPSIGNAL {runtime['StopSignal']}"])
-    if runtime.get("Shell") is not None:
-        changes.extend(["--change", "SHELL " + json.dumps(runtime["Shell"], separators=(",", ":"))])
     for declaration in runtime.get("OnBuild") or []:
         changes.extend(["--change", f"ONBUILD {declaration}"])
     if runtime.get("Entrypoint") is not None:
@@ -3261,7 +3260,7 @@ def _deliver_mount_image(
     expected_config = copy.deepcopy(original_config)
     stop_timeout = expected_config.pop("StopTimeout", None)
     if stop_timeout is not None and (not isinstance(stop_timeout, int) or isinstance(stop_timeout, bool) or stop_timeout < 0):
-        raise ValueError("original container StopTimeout must be a nonnegative integer")
+        raise ValueError("original image Config.StopTimeout must be a nonnegative integer")
     if derived_config != expected_config:
         raise ValueError("derived mount image does not preserve the original container config, with only Docker's container-scoped StopTimeout delivered at run time")
     invoke([docker, "image", "save", "--output", str(saved_path), derived_config_digest], "save")
