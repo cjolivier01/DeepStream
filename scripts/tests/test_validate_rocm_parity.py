@@ -11481,7 +11481,7 @@ def test_memory_profiler_rejects_unauthenticated_fabrication_and_capture():
     wrong_argv[wrong_argv.index("--pid") + 1] = str(int(wrong_argv[wrong_argv.index("--pid") + 1]) + 1)
     originals = _replace_execution_argv(producer_record, wrong_argv)
     try:
-        with pytest.raises(ParityError, match="memory profiler argv mismatch"):
+        with pytest.raises(ParityError, match="sealed execution logical argv mismatch"):
             _check_memory_context(run, execution, platform, profiler)
     finally:
         _restore_execution(producer_record, originals)
