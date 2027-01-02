@@ -40,7 +40,7 @@ import packaging
 
 from scripts.rocm_binary_evidence import debian_ar_members, inspect_archive, inspect_elf_bytes, inspect_wheel, snapshot_tree, source_input_digest
 from scripts.rocm_config import canonicalize_configuration, canonicalize_pair, canonicalizer_digest
-from scripts.rocm_execution import activity_behavior_metadata_inputs, activity_search_paths, auxiliary_shell_commands, compiler_argument_inputs, read_activity_trace, validate_activity_executions, validate_execution_record
+from scripts.rocm_execution import ACTIVITY_DEVICE_SEARCH_PATHS, activity_behavior_metadata_inputs, activity_search_paths, auxiliary_shell_commands, compiler_argument_inputs, read_activity_trace, script_activity_search_paths, validate_activity_executions, validate_execution_record
 from scripts.rocm_numerical import compute_metric, normalized_elementwise_error, validate_tensor_datatype
 from scripts.rocm_loader import DEFAULT_LIBRARY_PATHS, loader_dependencies, resolve_library
 from scripts.rocm_oci_evidence import _canonical_container_working_dir, _logical_layer_path, inspect_oci_layout
@@ -1765,11 +1765,23 @@ def _check_allowed_executable(execution: dict[str, Any], allowed_paths: set[str]
     _fail(candidate.is_absolute() and candidate.is_file() and os.access(candidate, os.X_OK), f"captured executable is not a regular executable: {candidate}")
     _fail(str(candidate) in allowed_paths, f"executable is not allowlisted: {candidate}")
     _fail(_file_digest(candidate) == invocation["executable_digest"], f"executable identity mismatch: {candidate}")
+
+    def check_sealed(image: dict[str, Any], label: str) -> None:
+        source = image["source"]
+        sealed = image["memfd"]
+        path = Path(source["path"])
+        _fail(path.is_absolute() and path.is_file() and os.access(path, os.X_OK), f"{label} is not a regular executable: {path}")
+        _fail(str(path) in allowed_paths or str(path.resolve()) in allowed_paths, f"{label} is not allowlisted: {path}")
+        _fail(_file_digest(path) == source["digest"] == sealed["digest"], f"{label} sealed identity mismatch: {path}")
+
+    for image in invocation["execution_image"]["images"]:
+        check_sealed(image, "sealed executable/interpreter")
     trace = invocation.get("activity_trace")
     if trace is not None:
         tracer = Path(trace["tool_path"])
         _fail(str(tracer) in allowed_paths or str(tracer.resolve()) in allowed_paths, f"activity tracer is not allowlisted: {tracer}")
         _fail(_file_digest(tracer) == trace["tool_digest"], f"activity tracer identity mismatch: {tracer}")
+        check_sealed(trace["tool_sealed_image"], "activity tracer sealed image")
 
 
 def _check_container_cleanup(run: dict[str, Any], acceptance_run_id: str, allowed_paths: set[str]) -> None:
@@ -10341,7 +10353,11 @@ def _check_production_source_closure(record: dict[str, Any], method: dict[str, A
         Path(activity["path"]), Path(invocation["cwd"]), invocation["argv"], preexisting_paths,
         activity["symlinks"], activity["symlink_inodes"], activity["non_symlinks"], activity["inherited_descriptors"], activity.get("sealed_directories"),
         (Path(evidence["terminal"]["stdout_path"]), Path(evidence["terminal"]["stderr_path"])),
-        activity_search_paths(Path(invocation["cwd"]), invocation["environment"]),
+        [
+            *activity_search_paths(Path(invocation["cwd"]), invocation["environment"]),
+            *script_activity_search_paths(invocation["execution_image"]["images"]),
+            *ACTIVITY_DEVICE_SEARCH_PATHS,
+        ],
     )
     root = Path(os.path.normpath(record["root"]))
     declared_dependency_file = record.get("dependency_file")

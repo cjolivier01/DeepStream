@@ -172,7 +172,14 @@ build, package, baseline, test, and probe invocation has a runner-issued
 invocation and terminal envelope with exact argv, environment, timing, output,
 parent execution, and final status; expected-rejection tests and denial shims
 must fail, while positive executions must succeed. Every executable resolves
-through its recorded `PATH` into the physical host allowlist. One execution
+through its recorded `PATH` into the physical host allowlist. Schema-3
+invocation/terminal envelopes bind the logical command to sealed memfd images
+and actual descriptor-based argv, including every shebang interpreter and the
+activity tracer. Independent validation recomputes source and sealed-readback
+digests, the shebang chain, launch mappings, and the libseccomp policy, and
+checks the terminal process-image and seccomp observations. A descendant-
+inherited no-new-privileges filter denies `io_uring_setup`, `io_uring_enter`,
+and `io_uring_register` with `EPERM` before every direct or traced exec. One execution
 census is completed before source identity and uniqueness checks. Identical
 records shared by a run/profiler or archive/conversion loader-cache path are
 deduplicated, conflicting duplicate IDs fail, and driver-image loader-cache
@@ -2638,11 +2645,48 @@ sysroot. Record that dependency-production-to-acceptance transition explicitly.
 Also include offline-cache and host-allowlist digests, failure shims,
 topological schedule, package/runtime closure digests, and container build/test
 records. Every build record references that acceptance run and its source tree.
-`rocm_execution.py` emits a separate invocation and terminal envelope for the
-driver and every child, including exact argv/environment, parent execution,
-monotonic/wall timestamps, raw stdout/stderr, and final status. Host executions
-and their `strace` launch environment reject `LD_PRELOAD` and `LD_AUDIT`, so a
-loader constructor cannot alter the tracer or its evidence. Each production
+`rocm_execution.py` emits a separate schema-3 invocation and terminal envelope
+for the driver and every child, including exact argv/environment, parent
+execution, monotonic/wall timestamps, raw stdout/stderr, and final status. It
+copies each opened executable into a write/grow/shrink/seal-locked memfd,
+hashes the sealed bytes on readback, and executes only that inherited
+descriptor. The original logical argv and environment remain distinct from
+the actual sealed-descriptor launch. Digest-bound ELF RPATH/RUNPATH entries
+containing `$ORIGIN` are expanded from the sealed source's original directory
+into separate target and tracer library-path environments; `strace -E` keeps
+those environments distinct. Shebang scripts seal each script and interpreter,
+record the final ELF interpreter as the process image, and preserve every
+original absolute script pathname in argv. A sealed `strace` execution supervisor delays
+`open`/`openat`/`openat2`, rewrites only an exact original script pathname to
+its sealed memfd before the initial read, proves a new descriptor with the
+sealed device/inode, and restores the original pathname before the interpreter
+resumes. After the required sealed read is traced, a supervised handoff stops
+the descendants, replaces the delayed tracer with an appended attached tracer,
+and removes open delays for the remaining workload while preserving proc-exe
+supervision. Handoff PIDs, stopped-descendant census, argv, and replacement
+policy/image observations are mandatory evidence. This preserves `$0`,
+`__file__`, FindBin-style sibling lookup, nested shebangs, and `/usr/bin/env`
+descendants while bounding supervision with timeout and process-tree cleanup.
+For origin-sensitive ELFs, the memfd link
+length equals the original executable pathname length; delayed proc-exe
+readlinks restore the original returned bytes without changing the return
+length, preserving application-level origin discovery as well as RPATH/RUNPATH
+lookup. Activity-v2 evidence uses the same sealed
+tracer, `--argv0`, and a successful initial sealed `execve`. Validation
+independently reparses digest-verified shebangs and checks source and memfd
+identities, launch and inherited-descriptor mappings, execution supervisor redirects,
+original-path restoration, and the final activity identity. Descriptor paths
+are historical evidence and are never
+reopened after execution. `/proc/<pid>/exe` observations carry device, inode,
+link, and digest where available; a different image sampled after a valid
+later exec is not a launch mismatch, while any execution-identity error or
+tracer mismatch fails. Every child installs a descendant-inherited
+no-new-privileges libseccomp filter before exec that returns `EPERM` for all
+three io_uring setup/enter/register syscalls. Validation recomputes the exact
+architecture-aware policy and library path/digest/version, then requires the
+matching child report and mode-2 process status. Host executions and their
+`strace` launch environment reject `LD_PRELOAD` and `LD_AUDIT`, so a loader
+constructor cannot alter the tracer or its evidence. Each production
 method's measured start/end is contained in the driver's monotonic interval,
 and every prerequisite terminal precedes its dependents. Every test
 resolves nonempty JUnit testcases and raw output. Offline-cache, host-allowlist,

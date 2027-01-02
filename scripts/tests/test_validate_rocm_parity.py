@@ -30,6 +30,7 @@ import packaging
 import pytest
 import zstandard
 
+import scripts.rocm_execution as execution_module
 import scripts.rocm_oci_runtime as oci_runtime_module
 from scripts.rocm_binary_evidence import inspect_archive, inspect_elf_bytes, inspect_wheel, snapshot_tree, source_input_digest
 from scripts.rocm_config import canonicalize_configuration, canonicalize_pair, canonicalizer_digest
@@ -5342,7 +5343,7 @@ def test_real_strace_pid_prefixes_capture_descendant_activity(tmp_path):
     prefixed = tmp_path / "prefixed.strace"
     prefixed.write_text(re.sub(r"(?m)^(\d+)(?=\s)", r"[pid \1] ", trace_path.read_text()))
     assert "[pid " in prefixed.read_text()
-    result = read_activity_trace(prefixed, tmp_path)
+    result = read_activity_trace(prefixed, tmp_path, initial_descriptors=invocation["activity_trace"]["inherited_descriptors"])
     assert str(source) in result["inputs"]
     assert str(destination) in result["outputs"] and str(destination) in result["mutations"]
     assert {Path(value).name for value in result["executions"]} >= {"cp", "chmod"}
@@ -6836,6 +6837,80 @@ def test_activity_trace_inherits_descriptors_and_honors_exec_transitions(tmp_pat
         read_activity_trace(close_on_exec, tmp_path)
 
 
+def test_activity_trace_resolves_inherited_proc_self_fd_images(tmp_path):
+    script = tmp_path / "script"
+    script.write_text("#!/bin/sh\nexit 0\n")
+    interpreter = Path("/bin/sh").resolve()
+    trace = tmp_path / "proc-fd.strace"
+    trace.write_text(
+        f'123 execve("/proc/self/fd/7", ["/bin/sh", "/proc/self/fd/6"], 0x1) = 0\n'
+        '123 clone(SIGCHLD) = 124\n'
+        '124 readlink("/proc/self/exe", "/memfd:rocm-test (deleted)", 4096) = 26\n'
+        '123 openat(AT_FDCWD, "/proc/self/fd/6", O_RDONLY) = 8\n'
+        '123 close(8) = 0\n'
+    )
+    descriptors = {
+        7: {"path": str(interpreter), "directory": False, "cloexec": False, "proc_link": "/memfd:rocm-test (deleted)"},
+        6: {"path": str(script), "directory": False, "cloexec": False},
+    }
+    result = read_activity_trace(trace, tmp_path, initial_descriptors=descriptors)
+    assert result["executions"] == [str(interpreter)]
+    assert result["inputs"] == [str(script)]
+
+
+def test_activity_trace_normalizes_repeated_leading_slashes(tmp_path):
+    trace = tmp_path / "leading-slashes.strace"
+    trace.write_text('123 newfstatat(AT_FDCWD, "//../lib", {st_mode=S_IFDIR|0755}, 0) = 0\n')
+    result = read_activity_trace(trace, tmp_path, initial_non_symlinks=["/lib"], initial_sealed_directories=["/lib"])
+    assert "/lib" in result["metadata_inputs"]
+
+
+def test_activity_trace_equal_fd_dup2_preserves_close_on_exec(tmp_path):
+    source = tmp_path / "source"
+    source.write_bytes(b"source")
+    trace = tmp_path / "equal-dup2-cloexec.strace"
+    trace.write_text(
+        f'123 openat(AT_FDCWD, "{source}", O_RDWR|O_CLOEXEC) = 3\n'
+        '123 dup2(3, 3) = 3\n'
+        '123 execve("/worker", ["worker"], 0x1) = 0\n'
+        '123 fchmod(3, 0644) = 0\n'
+    )
+    with pytest.raises(ValueError, match="unresolved descriptor mutation"):
+        read_activity_trace(trace, tmp_path)
+
+
+def test_activity_trace_replays_anonymous_pipe_descriptors(tmp_path):
+    trace = tmp_path / "pipe-descriptors.strace"
+    trace.write_text(
+        '123 pipe2([3, 7], O_CLOEXEC) = 0\n'
+        '123 dup2(7, 1) = 1\n'
+        '123 fstat(1, {st_mode=S_IFIFO|0600}) = 0\n'
+        '123 close(7) = 0\n'
+        '123 close(1) = 0\n'
+    )
+    result = read_activity_trace(trace, tmp_path)
+    assert result["executions"] == [] and result["mutations"] == []
+
+
+def test_activity_trace_unequal_fd_dup2_replaces_and_clears_close_on_exec(tmp_path):
+    source = tmp_path / "source"
+    replaced = tmp_path / "replaced"
+    source.write_bytes(b"source")
+    replaced.write_bytes(b"replaced")
+    trace = tmp_path / "unequal-dup2-cloexec.strace"
+    trace.write_text(
+        f'123 openat(AT_FDCWD, "{source}", O_RDWR|O_CLOEXEC) = 3\n'
+        f'123 openat(AT_FDCWD, "{replaced}", O_RDWR) = 4\n'
+        '123 dup2(3, 4) = 4\n'
+        '123 execve("/worker", ["worker"], 0x1) = 0\n'
+        '123 fchmod(4, 0644) = 0\n'
+    )
+    result = read_activity_trace(trace, tmp_path)
+    assert result["executions"] == ["/worker"]
+    assert result["mutations"] == [str(source)]
+    assert str(replaced) not in result["mutations"]
+
+
 def test_activity_mutations_preserve_final_symlink_components(tmp_path):
     root = tmp_path / "root"
     root.mkdir()
@@ -6869,14 +6944,20 @@ def test_descendant_tools_require_physical_allowlisted_identity(tmp_path):
         str(path): "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
         for path in (root, python, host_compiler, nvcc)
     }
-    invocation = {"argv": [str(root)], "cwd": str(tmp_path), "environment": {"PATH": "/usr/bin:/bin"}}
+    invocation = {
+        "argv": [str(root)], "cwd": str(tmp_path), "environment": {"PATH": "/usr/bin:/bin"},
+        "execution_image": {"shebang_chain": [], "final_process_image": {"source_path": str(root)}},
+    }
     auxiliary = {"id": "auxiliary", "method_type": "auxiliary", "operation": "install-assets"}
     executions = [str(root), str(python)]
     validate_activity_executions(auxiliary, invocation, executions, allowlist)
     with pytest.raises(ValueError, match="unexpected descendant executable"):
         validate_activity_executions(auxiliary, invocation, executions, {**allowlist, str(python): "sha256:" + "0" * 64})
 
-    nvcc_invocation = {"argv": [str(root)], "cwd": str(tmp_path), "environment": {"PATH": "/usr/bin:/bin", "CC": str(nvcc)}}
+    nvcc_invocation = {
+        "argv": [str(root)], "cwd": str(tmp_path), "environment": {"PATH": "/usr/bin:/bin", "CC": str(nvcc)},
+        "execution_image": {"shebang_chain": [], "final_process_image": {"source_path": str(root)}},
+    }
     compilation = {"id": "nvcc-compilation", "method_type": "compilation", "operation": "compile"}
     executions = [str(root), str(host_compiler)]
     validate_activity_executions(compilation, nvcc_invocation, executions, allowlist)
@@ -15876,19 +15957,18 @@ def test_allowlist_uses_captured_executable_identity(tmp_path, monkeypatch):
         (directory / "tool").write_text("#!/bin/sh\nexit 0\n")
         (directory / "tool").chmod(0o755)
     candidate = executed / "tool"
-    execution = {
-        "invocation": {
-            "argv": ["tool"],
-            "cwd": str(executed),
-            "environment": {"PATH": ""},
-            "executable_path": str(candidate),
-            "executable_digest": "sha256:" + hashlib.sha256(candidate.read_bytes()).hexdigest(),
-        }
-    }
+    record = execute(
+        ["tool"], cwd=executed, evidence_root=executed, execution_id="allowlist-captured",
+        acceptance_run_id="acceptance", environment={"PATH": ""},
+    )
+    execution = validate_execution_record(record, acceptance_run_id="acceptance")
+    interpreter = Path("/bin/sh").resolve()
     monkeypatch.chdir(other)
-    _check_allowed_executable(execution, {str(candidate)})
+    _check_allowed_executable(execution, {str(candidate), str(interpreter)})
     with pytest.raises(ParityError, match="not allowlisted"):
-        _check_allowed_executable(execution, {str(other / "tool")})
+        _check_allowed_executable(execution, {str(other / "tool"), str(interpreter)})
+    with pytest.raises(ParityError, match="sealed executable/interpreter is not allowlisted"):
+        _check_allowed_executable(execution, {str(candidate)})
 
 
 def _synchronize_oci_runtime_execution(runtime):
@@ -17132,6 +17212,40 @@ def test_workload_gpu_activity_binds_profiler_process(tmp_path):
     _check_workload_gpu_activity(data)
 
 
+@pytest.mark.parametrize("activity_trace", [False, True], ids=["direct", "traced"])
+def test_rocprofv3_supervised_handoff_emits_json_trace(tmp_path, activity_trace):
+    _, _, probe, _ = _run_platform_probe(
+        tmp_path, "amd", "/home/colivier/.local/rocm/bin/rocminfo", "/home/colivier/.local/rocm/bin/amd-smi",
+        f"rocprof-handoff-platform-{activity_trace}", "production-test",
+    )
+    device, _ = _platform_device_candidates("amd", probe)[0]
+    prefix = str(tmp_path / "trace.json")
+    trace_path = Path(prefix + "_results.json")
+    argv = [
+        "/home/colivier/.local/rocm/bin/rocprofv3", "--runtime-trace", "--output-format", "json", "--output-file", prefix,
+        "--", "/usr/bin/python3", "-c", _gpu_smoke_code("amd", "/home/colivier/.local/rocm/lib/libamdhip64.so", device),
+    ]
+    record = execute(
+        argv, cwd=tmp_path, evidence_root=tmp_path, execution_id=f"rocprof-handoff-{activity_trace}",
+        acceptance_run_id="production-test", parent_execution_id="driver",
+        environment=_gpu_environment("amd"), activity_trace=activity_trace,
+    )
+    assert record["exit_code"] == 0
+    evidence = validate_execution_record(record, acceptance_run_id="production-test", parent_execution_id="driver")
+    observation = evidence["terminal"]["execution_supervision_observation"]
+    assert observation["completed"] is True and observation["handoff"]["completed"] is True
+    assert observation["redirects"][0]["source_path"] == "/home/colivier/.local/rocm/bin/rocprofv3"
+    assert trace_path.is_file() and trace_path.stat().st_size > 0
+    document = json.loads(trace_path.read_text())
+    metadata, records = _parse_rocprof_activity(document, device, probe["host"], probe["host_id"])
+    assert metadata["pid"] > 0 and records
+    smoke = json.loads(Path(evidence["terminal"]["stdout_path"]).read_text())
+    assert smoke["backend"] == "amd" and smoke["device_count"] > 0
+    if activity_trace:
+        closure = _read_execution_activity(record, tmp_path)
+        assert str(trace_path) in closure["outputs"]
+
+
 def test_post_workload_profiler_is_rejected(tmp_path):
     _, _, probe, _ = _run_platform_probe(
         tmp_path, "amd", "/home/colivier/.local/rocm/bin/rocminfo", "/home/colivier/.local/rocm/bin/amd-smi", "posthoc-platform-info", "production-test",
@@ -17600,6 +17714,434 @@ def test_host_execution_rejects_loader_hooks_and_forged_hook_envelopes(tmp_path)
         execution[f"{kind}_digest"] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
     with pytest.raises(ValueError, match="uses a loader hook"):
         validate_execution_record(execution, acceptance_run_id="acceptance")
+
+
+def _run_sealed_execution(root, argv, execution_id, activity_trace=False, environment=None):
+    return execute(
+        argv, cwd=root, evidence_root=root, execution_id=execution_id,
+        acceptance_run_id="acceptance", parent_execution_id="driver",
+        environment=environment or {"PATH": "/usr/bin:/bin"}, activity_trace=activity_trace,
+    )
+
+
+def _rewrite_execution_envelopes(record, invocation_mutator=None, terminal_mutator=None, common_mutator=None):
+    for kind, mutator in (("invocation", invocation_mutator or common_mutator), ("terminal", terminal_mutator or common_mutator)):
+        if mutator is None:
+            continue
+        path = Path(record[f"{kind}_path"])
+        document = json.loads(path.read_text())
+        mutator(document)
+        document["record_digest"] = canonical_digest({key: value for key, value in document.items() if key != "record_digest"})
+        path.write_text(json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n")
+        record[f"{kind}_digest"] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    return record
+
+
+@pytest.mark.parametrize("activity_trace", [False, True], ids=["direct", "traced"])
+def test_sealed_execution_survives_executable_replacement_and_restoration(tmp_path, monkeypatch, activity_trace):
+    target = tmp_path / "target"
+    original = Path("/bin/sh").read_bytes()
+    replacement = Path("/usr/bin/false").read_bytes()
+    target.write_bytes(original)
+    target.chmod(0o755)
+    real_popen = subprocess.Popen
+
+    def swapping_popen(*args, **kwargs):
+        target.write_bytes(replacement)
+        try:
+            return real_popen(*args, **kwargs)
+        finally:
+            target.write_bytes(original)
+
+    with monkeypatch.context() as patching:
+        patching.setattr(subprocess, "Popen", swapping_popen)
+        record = _run_sealed_execution(
+            tmp_path, [str(target), "-c", "printf sealed-original"], f"sealed-replacement-{activity_trace}", activity_trace,
+        )
+    assert record["exit_code"] == 0
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    assert Path(evidence["terminal"]["stdout_path"]).read_text() == "sealed-original"
+    assert evidence["invocation"]["executable_digest"] == "sha256:" + hashlib.sha256(original).hexdigest()
+
+
+@pytest.mark.parametrize("activity_trace", [False, True], ids=["direct", "traced"])
+def test_sealed_execution_survives_intermediate_interpreter_replacement(tmp_path, monkeypatch, activity_trace):
+    interpreter = tmp_path / "interpreter"
+    script = tmp_path / "script"
+    interpreter_original = b"#!/bin/sh\nprintf nested-original\n"
+    script_original = f"#!{interpreter}\n".encode()
+    interpreter.write_bytes(interpreter_original)
+    script.write_bytes(script_original)
+    interpreter.chmod(0o755)
+    script.chmod(0o755)
+    real_popen = subprocess.Popen
+
+    def swapping_popen(*args, **kwargs):
+        interpreter.write_text("#!/bin/sh\nprintf replaced-interpreter\n")
+        script.write_text("#!/bin/sh\nprintf replaced-script\n")
+        try:
+            return real_popen(*args, **kwargs)
+        finally:
+            interpreter.write_bytes(interpreter_original)
+            script.write_bytes(script_original)
+
+    with monkeypatch.context() as patching:
+        patching.setattr(subprocess, "Popen", swapping_popen)
+        record = _run_sealed_execution(tmp_path, [str(script)], f"sealed-interpreter-replacement-{activity_trace}", activity_trace)
+    assert record["exit_code"] == 0
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    assert Path(evidence["terminal"]["stdout_path"]).read_text() == "nested-original"
+    image = evidence["invocation"]["execution_image"]
+    assert len(image["shebang_chain"]) == 2
+    assert image["final_process_image"]["source_path"] == str(Path("/bin/sh").resolve())
+    if activity_trace:
+        identity = evidence["terminal"]["activity_execution_identity"]
+        assert identity["source_path"] == image["final_process_image"]["source_path"]
+
+
+@pytest.mark.parametrize("activity_trace", [False, True], ids=["direct", "traced"])
+def test_sealed_execution_preserves_path_and_shebang_argv0(tmp_path, activity_trace):
+    path_record = _run_sealed_execution(tmp_path, ["sh", "-c", "printf path-ok"], f"sealed-path-{activity_trace}", activity_trace)
+    path_evidence = validate_execution_record(path_record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    path_image = path_evidence["invocation"]["execution_image"]
+    assert path_image["logical_argv0"] == path_image["actual_argv0"] == "sh"
+    assert Path(path_evidence["terminal"]["stdout_path"]).read_text() == "path-ok"
+    if activity_trace:
+        first_line = Path(path_evidence["invocation"]["activity_trace"]["path"]).read_text().splitlines()[0]
+        assert '["sh", "-c", "printf path-ok"]' in first_line
+
+    script = tmp_path / f"script-{activity_trace}"
+    script.write_text("#!/bin/sh -e\nprintf shebang-ok\n")
+    script.chmod(0o755)
+    script_record = _run_sealed_execution(tmp_path, [str(script)], f"sealed-shebang-{activity_trace}", activity_trace)
+    script_evidence = validate_execution_record(script_record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    script_image = script_evidence["invocation"]["execution_image"]
+    assert script_image["actual_argv"][:2] == ["/bin/sh", "-e"]
+    assert script_image["actual_argv"][2] == script_image["images"][0]["source"]["path"]
+    assert script_image["actual_argv0"] == "/bin/sh"
+    assert script_image["final_process_image"]["process_image_role"] == "shebang_interpreter"
+    assert Path(script_evidence["terminal"]["stdout_path"]).read_text() == "shebang-ok"
+
+
+@pytest.mark.parametrize("activity_trace", [False, True], ids=["direct", "traced"])
+def test_execution_supervision_preserves_sibling_resources(tmp_path, activity_trace):
+    script = tmp_path / "script"
+    script.write_text('#!/bin/sh\nprintf "%s %s\\n" "$(dirname "$0")" "$(cat "$(dirname "$0")/resource.txt")"\n')
+    script.chmod(0o755)
+    (tmp_path / "resource.txt").write_text("RESOURCE\n")
+    record = _run_sealed_execution(tmp_path, [str(script)], f"script-sibling-{activity_trace}", activity_trace)
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    assert Path(evidence["terminal"]["stdout_path"]).read_text() == f"{tmp_path} RESOURCE\n"
+    observation = evidence["terminal"]["execution_supervision_observation"]
+    assert observation["completed"] is True and observation["redirects"][0]["source_path"] == str(script)
+    assert observation["redirects"][0]["original_path_restored"] is True
+    if activity_trace:
+        closure = _read_execution_activity(record, tmp_path)
+        assert str(script) in closure["inputs"] and str(tmp_path / "resource.txt") in closure["inputs"]
+
+
+@pytest.mark.parametrize("activity_trace", [False, True], ids=["direct", "traced"])
+def test_execution_supervision_preserves_python_file_and_env_descendant(tmp_path, activity_trace):
+    script = tmp_path / "script.py"
+    script.write_text('#!/usr/bin/env python3\nfrom pathlib import Path\nprint(__file__)\nprint(Path(__file__).with_name("resource.txt").read_text().strip())\n')
+    script.chmod(0o755)
+    (tmp_path / "resource.txt").write_text("PYTHON-RESOURCE\n")
+    record = _run_sealed_execution(tmp_path, [str(script)], f"script-python-file-{activity_trace}", activity_trace)
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    assert Path(evidence["terminal"]["stdout_path"]).read_text() == f"{script}\nPYTHON-RESOURCE\n"
+    assert evidence["terminal"]["execution_supervision_observation"]["completed"] is True
+
+
+@pytest.mark.parametrize("activity_trace", [False, True], ids=["direct", "traced"])
+def test_execution_supervision_nested_replacement_preserves_original_paths(tmp_path, monkeypatch, activity_trace):
+    interpreter = tmp_path / "interpreter"
+    script = tmp_path / "script"
+    interpreter_original = b'#!/bin/sh\nprintf "%s %s %s\\n" "$(dirname "$0")" "$(cat "$(dirname "$0")/resource.txt")" "$1"\n'
+    script_original = f"#!{interpreter}\n".encode()
+    interpreter.write_bytes(interpreter_original)
+    script.write_bytes(script_original)
+    interpreter.chmod(0o755)
+    script.chmod(0o755)
+    (tmp_path / "resource.txt").write_text("NESTED-RESOURCE\n")
+    real_popen = subprocess.Popen
+
+    def swapping_popen(*args, **kwargs):
+        interpreter.write_text("#!/bin/sh\nprintf replaced-interpreter\n")
+        script.write_text("#!/bin/sh\nprintf replaced-script\n")
+        try:
+            return real_popen(*args, **kwargs)
+        finally:
+            interpreter.write_bytes(interpreter_original)
+            script.write_bytes(script_original)
+
+    with monkeypatch.context() as patching:
+        patching.setattr(subprocess, "Popen", swapping_popen)
+        record = _run_sealed_execution(tmp_path, [str(script)], f"script-nested-replacement-{activity_trace}", activity_trace)
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    assert Path(evidence["terminal"]["stdout_path"]).read_text() == f"{tmp_path} NESTED-RESOURCE {script}\n"
+    assert evidence["terminal"]["execution_supervision_observation"]["required_source_path"] == str(interpreter)
+
+
+@pytest.mark.parametrize("activity_trace", [False, True], ids=["direct", "traced"])
+def test_execution_supervision_normal_shell_script(tmp_path, activity_trace):
+    script = tmp_path / "normal"
+    script.write_text("#!/bin/sh\nprintf normal-shell\n")
+    script.chmod(0o755)
+    record = _run_sealed_execution(tmp_path, [str(script)], f"script-normal-{activity_trace}", activity_trace)
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    assert Path(evidence["terminal"]["stdout_path"]).read_text() == "normal-shell"
+
+
+def test_execution_supervision_retains_failed_script_evidence(tmp_path):
+    script = tmp_path / "failed"
+    script.write_text("#!/bin/sh\nprintf before-failure\nexit 7\n")
+    script.chmod(0o755)
+    record = _run_sealed_execution(tmp_path, [str(script)], "script-failed")
+    assert record["exit_code"] == 7
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver", require_success=False)
+    assert evidence["terminal"]["execution_supervision_observation"]["completed"] is True
+    assert Path(evidence["terminal"]["stdout_path"]).read_text() == "before-failure"
+
+
+def test_execution_supervision_timeout_kills_process_tree(tmp_path, monkeypatch):
+    script = tmp_path / "timeout"
+    script.write_text("#!/bin/sh\nprintf should-not-run\n")
+    script.chmod(0o755)
+    monkeypatch.setattr(execution_module, "EXECUTION_SUPERVISOR_TIMEOUT_NS", 1)
+    with pytest.raises(RuntimeError, match="identity could not be established"):
+        _run_sealed_execution(tmp_path, [str(script)], "script-supervision-timeout")
+    terminal = json.loads((tmp_path / f"{hashlib.sha256(b'script-supervision-timeout').hexdigest()[:24]}.terminal.json").read_text())
+    assert terminal["execution_supervision_observation"]["completed"] is False
+    assert not Path(f"/proc/{terminal['process_id']}").exists()
+    assert Path(terminal["stdout_path"]).read_text() == ""
+
+
+def test_sealed_execution_allows_valid_later_exec(tmp_path):
+    record = _run_sealed_execution(
+        tmp_path,
+        ["/bin/sh", "-c", "exec /usr/bin/python3 -I -S -B -c 'import time; time.sleep(0.05)'"],
+        "sealed-later-exec",
+    )
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    observation = evidence["terminal"]["process_image_observation"]
+    assert observation["initial_image_confirmed"] in {True, False, None}
+
+
+@pytest.mark.parametrize("activity_trace", [False, True], ids=["direct", "traced"])
+def test_io_uring_policy_denies_direct_traced_and_exec_descendant_calls(tmp_path, activity_trace):
+    child_code = "import ctypes,json; libc=ctypes.CDLL(None,use_errno=True); result=libc.syscall(425,1,0); print(json.dumps([result,ctypes.get_errno()]))"
+    parent_code = """import ctypes,json,subprocess,sys
+libc=ctypes.CDLL(None,use_errno=True)
+direct={}
+for name,number,args in (("setup",425,(1,0)),("enter",426,(0,0,0,0,0,0)),("register",427,(0,0,0,0))):
+    result=libc.syscall(number,*args)
+    direct[name]=[result,ctypes.get_errno()]
+child=subprocess.run([sys.executable,"-I","-S","-B","-c",sys.argv[1]],capture_output=True,text=True)
+print(json.dumps({"direct":direct,"child_returncode":child.returncode,"child_setup":json.loads(child.stdout),"child_stderr":child.stderr},sort_keys=True))
+"""
+    record = _run_sealed_execution(
+        tmp_path, ["/usr/bin/python3", "-I", "-S", "-B", "-c", parent_code, child_code],
+        f"io-uring-denial-{activity_trace}", activity_trace,
+    )
+    assert record["exit_code"] == 0
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    result = json.loads(Path(evidence["terminal"]["stdout_path"]).read_text())
+    assert result["direct"] == {"setup": [-1, 1], "enter": [-1, 1], "register": [-1, 1]}
+    assert result["child_returncode"] == 0 and result["child_setup"] == [-1, 1] and result["child_stderr"] == ""
+    policy = evidence["invocation"]["syscall_policy"]
+    assert policy["denied_syscalls"] == ["io_uring_setup", "io_uring_enter", "io_uring_register"]
+    assert evidence["terminal"]["syscall_policy_observation"]["proc_status"]["seccomp_mode"] == 2
+
+
+def test_io_uring_policy_install_failure_prevents_target_execution(tmp_path, monkeypatch):
+    marker = tmp_path / "target-ran"
+
+    def fail_install(self, report_descriptor):
+        raise OSError(1, "injected seccomp_load failure")
+
+    monkeypatch.setattr(execution_module._SeccompPolicy, "install", fail_install)
+    with pytest.raises(RuntimeError, match="could not spawn"):
+        _run_sealed_execution(tmp_path, ["/bin/sh", "-c", f"touch {marker}"], "io-uring-install-failure")
+    assert not marker.exists()
+    terminal_path = tmp_path / f"{hashlib.sha256(b'io-uring-install-failure').hexdigest()[:24]}.terminal.json"
+    terminal = json.loads(terminal_path.read_text())
+    assert terminal["spawn_error"] is not None and terminal["spawned"] is False
+
+
+def test_sealed_activity_compiler_descendants_remain_allowed(tmp_path):
+    compiler = Path("/usr/bin/cc").resolve()
+    source = tmp_path / "helper.c"
+    output = tmp_path / "helper.o"
+    source.write_text("int helper(void) { return 42; }\n")
+    environment = {"PATH": "/usr/bin:/bin", "CC": str(compiler)}
+    record = _run_sealed_execution(
+        tmp_path, [str(compiler), "-c", str(source), "-o", str(output)],
+        "sealed-compiler-descendants", True, environment,
+    )
+    assert record["exit_code"] == 0 and output.is_file()
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    closure = _read_execution_activity(record, tmp_path)
+    assert closure["executions"][0] == str(compiler)
+    assert any(Path(value).name.startswith(("cc1", "as")) for value in closure["executions"][1:])
+    allowlist = {
+        str(Path(value).resolve()): "sha256:" + hashlib.sha256(Path(value).resolve().read_bytes()).hexdigest()
+        for value in closure["executions"]
+    }
+    method = {"id": "sealed-compiler", "method_type": "compilation", "operation": "compile"}
+    validate_activity_executions(method, evidence["invocation"], closure["executions"], allowlist)
+
+
+def test_origin_loader_path_preserves_rpath_library_path_runpath_order():
+    actual, evidence = execution_module._origin_execution_environment(
+        "/opt/tool/bin/tool", {"LD_LIBRARY_PATH": "caller"},
+        {"rpath": ["$ORIGIN/../rpath"], "runpath": ["$ORIGIN/../runpath"]},
+    )
+    assert actual["LD_LIBRARY_PATH"] == "/opt/tool/bin/../rpath:caller:/opt/tool/bin/../runpath"
+    assert evidence["origin_rewritten"] is True
+
+
+@pytest.mark.parametrize("activity_trace", [False, True], ids=["direct", "traced"])
+def test_sealed_execution_preserves_origin_runpath(tmp_path, activity_trace):
+    library_root = tmp_path / "lib"
+    binary_root = tmp_path / "bin"
+    library_root.mkdir()
+    binary_root.mkdir()
+    (library_root / "answer.c").write_text("int answer(void) { return 42; }\n")
+    (tmp_path / "main.c").write_text("#include <stdio.h>\nint answer(void); int main(void) { printf(\"%d\\n\", answer()); return 0; }\n")
+    subprocess.run(["/usr/bin/cc", "-shared", "-fPIC", str(library_root / "answer.c"), "-o", str(library_root / "libanswer.so")], check=True)
+    subprocess.run([
+        "/usr/bin/cc", str(tmp_path / "main.c"), f"-L{library_root}", "-lanswer",
+        "-Wl,-rpath,$ORIGIN/../lib", "-o", str(binary_root / "main"),
+    ], check=True)
+    record = _run_sealed_execution(tmp_path, [str(binary_root / "main")], f"sealed-origin-runpath-{activity_trace}", activity_trace)
+    assert record["exit_code"] == 0
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    assert Path(evidence["terminal"]["stdout_path"]).read_text() == "42\n"
+    loader = evidence["invocation"]["execution_image"]["loader"]
+    assert loader["origin_rewritten"] is True and loader["source_runpath"] == ["$ORIGIN/../lib"]
+    assert loader["expanded_runpath"] == [str(binary_root / "../lib")]
+    if activity_trace:
+        actual_environment = evidence["invocation"]["activity_trace"]["target_environment"]
+    elif evidence["invocation"]["execution_supervisor"] is not None:
+        actual_environment = evidence["invocation"]["execution_supervisor"]["target_environment"]
+    else:
+        actual_environment = evidence["invocation"]["launch_environment"]
+    assert actual_environment["LD_LIBRARY_PATH"] == loader["actual_library_path"]
+    rewrites = evidence["terminal"]["execution_supervision_observation"]["proc_exe_rewrites"]
+    assert rewrites and all(item["source_path"] == str(binary_root / "main") for item in rewrites)
+
+
+@pytest.mark.parametrize("activity_trace", [False, True], ids=["direct", "traced"])
+@pytest.mark.parametrize("tool_name", ["hipcc", "amdclang++"])
+def test_real_rocm_version_tools_preserve_script_and_elf_origin(tmp_path, activity_trace, tool_name):
+    tool = Path("/home/colivier/.local/rocm/bin") / tool_name
+    if not tool.is_file():
+        pytest.skip(f"{tool_name} is not available")
+    environment = {"PATH": f"{tool.parent}:/usr/bin:/bin", "ROCM_PATH": str(tool.parent.parent)}
+    record = _run_sealed_execution(tmp_path, [str(tool), "--version"], f"rocm-version-{tool_name}-{activity_trace}", activity_trace, environment)
+    assert record["exit_code"] == 0
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    terminal = evidence["terminal"]
+    stdout = Path(terminal["stdout_path"]).read_text()
+    stderr = Path(terminal["stderr_path"]).read_text()
+    assert "clang version" in stdout
+    assert "/share/hip/version" not in stderr and "libLLVM" not in stderr
+
+
+def test_proc_exe_rewrite_tampering_is_rejected(tmp_path):
+    tool = Path("/home/colivier/.local/rocm/bin/hipcc")
+    if not tool.is_file():
+        pytest.skip("hipcc is not available")
+    environment = {"PATH": f"{tool.parent}:/usr/bin:/bin", "ROCM_PATH": str(tool.parent.parent)}
+    record = _run_sealed_execution(tmp_path, [str(tool), "--version"], "proc-exe-rewrite-tamper", False, environment)
+    observation = json.loads(Path(record["terminal_path"]).read_text())["execution_supervision_observation"]
+    assert observation["proc_exe_rewrites"]
+
+    def tamper(document):
+        document["execution_supervision_observation"]["proc_exe_rewrites"][0]["returned_length"] += 1
+
+    _rewrite_execution_envelopes(record, terminal_mutator=tamper)
+    with pytest.raises(ValueError, match="proc-exe rewrite return length mismatch"):
+        validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "sealed-digest", "shebang-argv", "policy", "child-report", "proc-status",
+        "activity-identity", "tracer-observation", "identity-error", "common-launch", "schema2", "activity-v1",
+        "library-version", "trace-descriptor", "supervision-redirect",
+    ],
+)
+def test_schema3_execution_evidence_tampering_is_rejected(tmp_path, kind):
+    traced = kind in {"activity-identity", "tracer-observation", "activity-v1", "trace-descriptor"}
+    script = tmp_path / "script"
+    script.write_text("#!/bin/sh\nexit 0\n")
+    script.chmod(0o755)
+    record = _run_sealed_execution(tmp_path, [str(script)], f"schema3-tamper-{kind}", traced)
+
+    def common_tamper(document):
+        if kind == "sealed-digest":
+            document["execution_image"]["images"][0]["memfd"]["digest"] = "sha256:" + "0" * 64
+        elif kind == "shebang-argv":
+            document["execution_image"]["actual_argv0"] = "forged"
+        elif kind == "policy":
+            document["syscall_policy"]["denied_syscalls"] = ["io_uring_enter", "io_uring_register"]
+        elif kind == "schema2":
+            document["schema_version"] = 2
+        elif kind == "activity-v1":
+            document["activity_trace"]["schema"] = "deepstream-rocm-activity-trace-v1"
+        elif kind == "library-version":
+            document["syscall_policy"]["library"]["version"]["major"] += 1
+        elif kind == "trace-descriptor":
+            descriptor = document["execution_image"]["actual_executable"].rsplit("/", 1)[-1]
+            document["activity_trace"]["inherited_descriptors"][descriptor]["path"] = "/forged/image"
+
+    def terminal_tamper(document):
+        if kind == "child-report":
+            document["syscall_policy_observation"]["child_report"]["seccomp_mode"] = 0
+        elif kind == "proc-status":
+            document["syscall_policy_observation"]["proc_status"]["seccomp_mode"] = 0
+        elif kind == "activity-identity":
+            document["activity_execution_identity"]["source_path"] = "/forged/interpreter"
+        elif kind == "tracer-observation":
+            document["process_image_observation"].update(
+                available=True,
+                observed={"device": 0, "inode": 1, "size": 1, "digest": "sha256:" + "0" * 64, "proc_link": "/memfd:forged (deleted)"},
+                matches_expected=False,
+                initial_image_confirmed=False,
+            )
+            document["process_image_observation"].pop("error", None)
+        elif kind == "identity-error":
+            document["execution_identity_error"] = "forged identity failure"
+        elif kind == "common-launch":
+            document["launch_executable"] = "/proc/self/fd/999"
+        elif kind == "supervision-redirect":
+            document["execution_supervision_observation"]["redirects"][0]["original_path_restored"] = False
+
+    _rewrite_execution_envelopes(
+        record,
+        common_mutator=common_tamper if kind in {"sealed-digest", "shebang-argv", "policy", "schema2", "activity-v1", "library-version", "trace-descriptor"} else None,
+        terminal_mutator=terminal_tamper if kind not in {"sealed-digest", "shebang-argv", "policy", "schema2", "activity-v1", "library-version", "trace-descriptor"} else None,
+    )
+    messages = {
+        "sealed-digest": "source/sealed digest mismatch",
+        "shebang-argv": "actual argv mismatch",
+        "policy": "policy descriptor mismatch",
+        "child-report": "child report mismatch",
+        "proc-status": "mode/no-new-privileges mismatch",
+        "activity-identity": "activity final process image identity mismatch",
+        "tracer-observation": "process image observation does not match",
+        "identity-error": "execution identity failure",
+        "common-launch": "invocation/terminal identity mismatch",
+        "schema2": "unsupported execution schema version",
+        "activity-v1": "invalid activity trace identity",
+        "library-version": "policy descriptor mismatch",
+        "trace-descriptor": "activity inherited descriptor mismatch",
+        "supervision-redirect": "did not restore the original path",
+    }
+    with pytest.raises(ValueError, match=messages[kind]):
+        validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
 
 
 def _nested_zstd_oci_layout(root, extra_members=(), include_payload=True):
