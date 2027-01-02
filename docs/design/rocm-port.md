@@ -3008,9 +3008,18 @@ alter container reads, even when restored before exit and validation. Initial
 directory sealing uses an inode-to-destination mapping that preserves every
 hardlink group before calculating identity. Snapshot cache keys combine the
 content/tree digest with the canonical original source path, while each identity
-record still binds `original_source`, its digest, and the sealed digest.
-Distinct same-content files or directory trees therefore receive independent
-snapshots, whereas repeated mounts of one canonical source reuse them. Archive
+record still binds `original_source`, its digest, and the sealed digest. Cache
+hashing uses the ASCII digest, a NUL separator, and `os.fsencode` on the source;
+tree-identity JSON hashing also encodes with reversible `surrogateescape`, so
+non-UTF-8 bytes remain valid and unambiguous without changing UTF-8 identities.
+A per-key `fcntl` lock serializes check, creation, validation, and publication
+across threads and processes. Incomplete generations are discarded and rebuilt,
+while invalid complete identity records raise explicit cache-integrity errors.
+Identity JSON is written to a temporary file, flushed, and atomically renamed;
+failures remove partial generations before reuse. Lock files are internal cache
+metadata and add no generated evidence fields. Distinct same-content files or
+directory trees therefore receive independent snapshots, whereas repeated
+mounts of one canonical source reuse them. Archive
 construction groups every file by canonical original source, sealed digest, and
 canonical relative file or hardlink group, preserving cross-target links and
 request-order shadowing without equating unrelated same-content sources.

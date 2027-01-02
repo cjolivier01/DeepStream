@@ -14348,6 +14348,238 @@ def test_initial_mount_seal_rejects_copy_time_mutation_and_restore(tmp_path, mon
     assert payload.read_bytes() == original
 
 
+def test_non_utf8_mount_sources_seal_reuse_separate_and_deliver(tmp_path):
+    for ordinary in ({"path": "ordinary"}, {"path": "\u00ff"}):
+        assert oci_runtime_module._tree_canonical_digest(ordinary) == canonical_digest(ordinary)
+    root = os.fsencode(tmp_path)
+    first_file = root + b"/mount-\xff-first"
+    second_file = root + b"/mount-\xff-second"
+    first_directory = root + b"/mount-\xff-first-dir"
+    second_directory = root + b"/mount-\xff-second-dir"
+    for path in (first_file, second_file):
+        with open(path, "wb") as stream:
+            stream.write(b"same non-UTF-8 file payload\n")
+    for path in (first_directory, second_directory):
+        os.mkdir(path)
+        payload = path + b"/payload-\xff"
+        with open(payload, "wb") as stream:
+            stream.write(b"same non-UTF-8 directory payload\n")
+        os.link(payload, path + b"/payload-link-\xff")
+    timestamp = 1_700_000_000_123_456_789
+    for path in (first_file, second_file, first_directory, second_directory, first_directory + b"/payload-\xff", first_directory + b"/payload-link-\xff", second_directory + b"/payload-\xff", second_directory + b"/payload-link-\xff"):
+        os.utime(path, ns=(timestamp, timestamp))
+    sources = [first_file, second_file, first_directory, second_directory]
+    targets = ["/first", "/second", "/first-dir", "/second-dir"]
+    requests = [{"source": os.fsdecode(source), "target": target, "read_only": True} for source, target in zip(sources, targets)]
+    evidence = tmp_path / "evidence"
+    first = oci_runtime_module._normalize_mounts(oci_runtime_module._seal_directory_mounts(requests, evidence))
+    second = oci_runtime_module._normalize_mounts(oci_runtime_module._seal_directory_mounts(requests, evidence))
+    assert [mount["source"] for mount in first] == [mount["source"] for mount in second]
+    assert first[0]["source"] != first[1]["source"] and first[2]["source"] != first[3]["source"]
+    assert first[0]["source_digest"] == first[1]["source_digest"]
+    assert first[2]["source_digest"] == first[3]["source_digest"]
+    for mount, source in zip(first, sources):
+        assert mount["original_source"] == os.fsdecode(source)
+        cache_digest = hashlib.sha256(mount["original_source_digest"].encode("ascii") + b"\0" + source).hexdigest()
+        expected_name = cache_digest if mount["source_type"] == "directory" else cache_digest + ".file"
+        assert Path(mount["source"]).name == expected_name
+        identity = json.loads(Path(mount["source"] + ".json").read_text())
+        assert identity["original_source"] == os.fsdecode(source)
+    with tarfile.open(tmp_path / "original.tar", "w"):
+        pass
+    derived = tmp_path / "derived.tar"
+    oci_runtime_module._write_mount_image_archive(tmp_path / "original.tar", first, {"rootfs_entries": []}, derived)
+    _check_mount_construction_entries(first)
+    _check_mount_delivery_timestamps(derived, first, {"rootfs_entries": []})
+    with tarfile.open(derived, "r:*") as archive:
+        payload_name = os.fsdecode(b"payload-\xff")
+        link_name = os.fsdecode(b"payload-link-\xff")
+        assert archive.getmember("first").isfile()
+        assert archive.getmember("second").isfile()
+        for directory in ("first-dir", "second-dir"):
+            members = [archive.getmember(f"{directory}/{payload_name}"), archive.getmember(f"{directory}/{link_name}")]
+            regular = next(member for member in members if member.isfile())
+            link = next(member for member in members if member.islnk())
+            assert link.linkname == regular.name
+
+    for original in (second_file, second_directory + b"/payload-\xff"):
+        mount = first[1] if original == second_file else first[3]
+        sealed = Path(mount["source"])
+        sealed_file = sealed if sealed.is_file() else sealed / os.fsdecode(b"payload-\xff")
+        original_bytes = open(original, "rb").read()
+        original_timestamp = sealed_file.stat().st_mtime_ns
+        with open(original, "wb") as stream:
+            stream.write(b"tampered non-UTF-8 source\n")
+        with pytest.raises(ValueError):
+            oci_runtime_module._assert_mounts_unchanged(first)
+        with pytest.raises(ParityError):
+            _check_oci_mount_identities({"requested_mounts": first})
+        with open(original, "wb") as stream:
+            stream.write(original_bytes)
+        os.utime(original, ns=(original_timestamp, original_timestamp))
+        oci_runtime_module._assert_mounts_unchanged(first)
+        _check_oci_mount_identities({"requested_mounts": first})
+
+
+def test_concurrent_thread_sealers_publish_one_validated_snapshot(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "first").write_bytes(b"shared\n")
+    os.link(source / "first", source / "second")
+    request = [{"source": str(source), "target": "/mounted", "read_only": True}]
+    cache_miss = threading.Barrier(2)
+    published = threading.Barrier(2)
+    original_flock = oci_runtime_module.fcntl.flock
+    replace_calls = []
+    rename_calls = []
+
+    def synchronized_flock(descriptor, operation):
+        if operation == oci_runtime_module.fcntl.LOCK_EX:
+            cache_miss.wait(timeout=10)
+        return original_flock(descriptor, operation)
+
+    original_replace = oci_runtime_module.os.replace
+    original_rename = Path.rename
+
+    def record_replace(source_path, destination_path):
+        replace_calls.append((source_path, destination_path))
+        return original_replace(source_path, destination_path)
+
+    def record_rename(path, destination):
+        rename_calls.append((path, destination))
+        return original_rename(path, destination)
+
+    monkeypatch.setattr(oci_runtime_module.fcntl, "flock", synchronized_flock)
+    monkeypatch.setattr(oci_runtime_module.os, "replace", record_replace)
+    monkeypatch.setattr(Path, "rename", record_rename)
+    def seal():
+        mounts = oci_runtime_module._seal_directory_mounts(request, tmp_path)
+        published.wait(timeout=10)
+        return mounts
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(seal) for _ in range(2)]
+        results = [future.result(timeout=15) for future in futures]
+    assert results[0][0]["source"] == results[1][0]["source"]
+    assert all("lock" not in mount for mount in results[0])
+    snapshot = Path(results[0][0]["source"])
+    identity = json.loads(Path(results[0][0]["source"] + ".json").read_text())
+    assert identity["original_source"] == str(source)
+    assert identity["sealed_source_digest"] == oci_runtime_module._tree_identity(snapshot)[0]
+    assert len(replace_calls) == 1 and len(rename_calls) == 1
+    lock_path = snapshot.parent / f".{snapshot.name}.lock"
+    assert lock_path.is_file() and lock_path != Path(results[0][0]["source"] + ".json")
+
+
+def test_concurrent_process_sealers_publish_one_validated_snapshot(tmp_path, monkeypatch):
+    import multiprocessing
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "payload").write_bytes(b"shared\n")
+    context = multiprocessing.get_context("fork")
+    cache_miss = context.Barrier(2)
+    published = context.Barrier(2)
+    results = context.Queue()
+    original_flock = oci_runtime_module.fcntl.flock
+
+    def synchronized_flock(descriptor, operation):
+        if operation == oci_runtime_module.fcntl.LOCK_EX:
+            cache_miss.wait(timeout=10)
+        return original_flock(descriptor, operation)
+
+    monkeypatch.setattr(oci_runtime_module.fcntl, "flock", synchronized_flock)
+    request = [{"source": str(source), "target": "/mounted", "read_only": True}]
+
+    def seal():
+        try:
+            mounts = oci_runtime_module._seal_directory_mounts(request, tmp_path)
+            published.wait(timeout=10)
+            results.put(mounts[0])
+        except BaseException as error:
+            results.put(error)
+
+    workers = [context.Process(target=seal) for _ in range(2)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=20)
+    assert all(worker.exitcode == 0 for worker in workers)
+    first = results.get(timeout=5)
+    second = results.get(timeout=5)
+    assert not isinstance(first, BaseException) and not isinstance(second, BaseException)
+    assert first["source"] == second["source"]
+    snapshot = Path(first["source"])
+    identity = json.loads(Path(first["source"] + ".json").read_text())
+    assert identity["original_source"] == str(source)
+    assert identity["sealed_source_digest"] == oci_runtime_module._tree_identity(snapshot)[0]
+
+
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_incomplete_mount_cache_generations_recover_and_reject_tampering(tmp_path, kind):
+    source = tmp_path / "source"
+    if kind == "directory":
+        source.mkdir()
+        (source / "payload").write_bytes(b"payload\n")
+    else:
+        source.write_bytes(b"payload\n")
+    request = [{"source": str(source), "target": "/mounted", "read_only": True}]
+    mount = oci_runtime_module._seal_directory_mounts(request, tmp_path)[0]
+    snapshot = Path(mount["source"])
+    identity_path = Path(mount["source"] + ".json")
+    identity_path.unlink()
+    recovered = oci_runtime_module._seal_directory_mounts(request, tmp_path)[0]
+    assert Path(recovered["source"]) == snapshot
+    assert identity_path.is_file()
+    if kind == "directory":
+        shutil.rmtree(snapshot)
+    else:
+        snapshot.unlink()
+    recovered = oci_runtime_module._seal_directory_mounts(request, tmp_path)[0]
+    assert Path(recovered["source"]) == snapshot and identity_path.is_file()
+    identity = json.loads(identity_path.read_text())
+    sealed_file = snapshot if kind == "file" else snapshot / "payload"
+    original_bytes = sealed_file.read_bytes()
+    original_timestamp = sealed_file.stat().st_mtime_ns
+    sealed_file.write_bytes(b"tampered sealed snapshot\n")
+    with pytest.raises(ValueError, match="sealed mount snapshot identity mismatch"):
+        oci_runtime_module._seal_directory_mounts(request, tmp_path)
+    sealed_file.write_bytes(original_bytes)
+    os.utime(sealed_file, ns=(original_timestamp, original_timestamp))
+    identity_path.write_text("{partial")
+    with pytest.raises(ValueError, match="sealed mount cache integrity error"):
+        oci_runtime_module._seal_directory_mounts(request, tmp_path)
+    identity_path.write_text(json.dumps({**identity, "original_source": "/tmp/forged"}))
+    with pytest.raises(ValueError, match="sealed mount snapshot identity mismatch"):
+        oci_runtime_module._seal_directory_mounts(request, tmp_path)
+
+
+def test_interrupted_identity_publication_cleans_and_recovers(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.write_bytes(b"payload\n")
+    original_digest = oci_runtime_module.file_digest(source)
+    cache_digest = hashlib.sha256(original_digest.encode("ascii") + b"\0" + os.fsencode(source)).hexdigest()
+    snapshot = tmp_path / ".sealed-mounts" / f"{cache_digest}.file"
+    identity_path = tmp_path / ".sealed-mounts" / f"{cache_digest}.file.json"
+    original_replace = oci_runtime_module.os.replace
+    interrupted = True
+
+    def fail_identity_replace(source_path, destination_path):
+        nonlocal interrupted
+        if Path(destination_path) == identity_path and interrupted:
+            interrupted = False
+            raise OSError("injected identity publication interruption")
+        return original_replace(source_path, destination_path)
+
+    monkeypatch.setattr(oci_runtime_module.os, "replace", fail_identity_replace)
+    with pytest.raises(OSError, match="injected identity publication interruption"):
+        oci_runtime_module._seal_directory_mounts([{"source": str(source), "target": "/mounted", "read_only": True}], tmp_path)
+    assert not snapshot.exists() and not identity_path.exists()
+    mount = oci_runtime_module._seal_directory_mounts([{"source": str(source), "target": "/mounted", "read_only": True}], tmp_path)[0]
+    assert Path(mount["source"]) == snapshot and identity_path.is_file()
+    assert not list(snapshot.parent.glob("*.tmp"))
+
+
 @pytest.mark.parametrize("mutation", ["digest", "mode", "size", "mtime_ns"])
 def test_original_git_index_metadata_is_checked_and_restorable(tmp_path, mutation):
     source = tmp_path / "source"

@@ -237,6 +237,11 @@ def _runtime_identity(
     return identity, executions
 
 
+def _tree_canonical_digest(value: Any) -> str:
+    payload = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "surrogateescape")
+    return "sha256:" + hashlib.sha256(payload).hexdigest()
+
+
 def _tree_identity(root: Path, *, image_root: bool = False) -> tuple[str, list[dict[str, Any]]]:
     def metadata(path: Path) -> dict[str, Any]:
         details = path.lstat()
@@ -293,7 +298,7 @@ def _tree_identity(root: Path, *, image_root: bool = False) -> tuple[str, list[d
         for path in paths:
             by_path[path]["hardlink_group"] = list(paths)
     identity = {"root": metadata(root), "entries": entries}
-    return canonical_digest(identity), entries
+    return _tree_canonical_digest(identity), entries
 
 
 def _require_new_output(path: Path, label: str) -> Path:
@@ -2029,6 +2034,61 @@ def _container_path(value: str, label: str) -> str:
     return value
 
 
+def _mount_cache_path_present(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
+def _remove_mount_cache_path(path: Path) -> None:
+    try:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+@contextmanager
+def _mount_cache_lock(snapshot_root: Path, cache_digest: str):
+    snapshot_root.mkdir(parents=True, exist_ok=True)
+    lock_path = snapshot_root / f".{cache_digest}.lock"
+    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally:
+            os.close(descriptor)
+
+
+def _validate_mount_snapshot(source: Path, original_digest: str, snapshot: Path, identity_path: Path, source_is_directory: bool) -> None:
+    try:
+        identity = json.loads(identity_path.read_text())
+        sealed_digest = _tree_identity(snapshot)[0] if source_is_directory else file_digest(snapshot)
+    except (OSError, ValueError, TypeError) as error:
+        raise ValueError(f"sealed mount cache integrity error for {source}") from error
+    if identity != {
+        "original_source": str(source),
+        "original_source_digest": original_digest,
+        "sealed_source_digest": sealed_digest,
+    }:
+        raise ValueError(f"sealed mount snapshot identity mismatch for {source}")
+
+
+def _write_mount_snapshot_identity(identity_path: Path, identity: dict[str, str]) -> None:
+    staging = identity_path.with_name(f".{uuid.uuid4().hex}.json.tmp")
+    try:
+        with staging.open("w", encoding="utf-8") as stream:
+            json.dump(identity, stream, sort_keys=True, separators=(",", ":"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(staging, identity_path)
+    finally:
+        _remove_mount_cache_path(staging)
+
+
 def _seal_directory_mounts(mounts: Iterable[Mapping[str, Any]], evidence_root: Path) -> list[Mapping[str, Any]]:
     result = []
     snapshot_root = evidence_root / ".sealed-mounts"
@@ -2042,40 +2102,46 @@ def _seal_directory_mounts(mounts: Iterable[Mapping[str, Any]], evidence_root: P
             raise ValueError(f"sealed mount destination is inside the source directory: {source}")
         if source_is_directory:
             original_digest = _tree_identity(source)[0]
-            cache_digest = hashlib.sha256(f"{original_digest}\0{source}".encode()).hexdigest()
-            snapshot = snapshot_root / cache_digest
-            identity_path = snapshot_root / f"{cache_digest}.json"
         else:
             original_digest = file_digest(source)
-            cache_digest = hashlib.sha256(f"{original_digest}\0{source}".encode()).hexdigest()
-            snapshot = snapshot_root / f"{cache_digest}.file"
-            identity_path = snapshot_root / f"{cache_digest}.file.json"
-        if snapshot.exists() or identity_path.exists():
-            identity = json.loads(identity_path.read_text())
-            sealed_digest = _tree_identity(snapshot)[0] if source_is_directory else file_digest(snapshot)
-            if identity != {
-                "original_source": str(source),
-                "original_source_digest": original_digest,
-                "sealed_source_digest": sealed_digest,
-            }:
-                raise ValueError(f"sealed mount snapshot identity mismatch for {source}")
-        else:
-            snapshot_root.mkdir(parents=True, exist_ok=True)
-            staging = snapshot_root / f".{uuid.uuid4().hex}.tmp"
-            if source_is_directory:
-                _copytree_with_hardlinks(source, staging)
-                sealed_digest = _tree_identity(staging)[0]
+        cache_digest = hashlib.sha256(original_digest.encode("ascii") + b"\0" + os.fsencode(source)).hexdigest()
+        snapshot = snapshot_root / cache_digest if source_is_directory else snapshot_root / f"{cache_digest}.file"
+        identity_path = snapshot_root / f"{cache_digest}.json" if source_is_directory else snapshot_root / f"{cache_digest}.file.json"
+        with _mount_cache_lock(snapshot_root, cache_digest):
+            snapshot_present = _mount_cache_path_present(snapshot)
+            identity_present = _mount_cache_path_present(identity_path)
+            if snapshot_present != identity_present:
+                _remove_mount_cache_path(snapshot)
+                _remove_mount_cache_path(identity_path)
+                snapshot_present = identity_present = False
+            if snapshot_present and identity_present:
+                _validate_mount_snapshot(source, original_digest, snapshot, identity_path, source_is_directory)
             else:
-                shutil.copy2(source, staging)
-                sealed_digest = file_digest(staging)
-            if sealed_digest != original_digest:
-                raise ValueError(f"sealed mount snapshot identity changed during initial sealing for {source}")
-            staging.rename(snapshot)
-            identity_path.write_text(json.dumps({
-                "original_source": str(source),
-                "original_source_digest": original_digest,
-                "sealed_source_digest": sealed_digest,
-            }, sort_keys=True, separators=(",", ":")))
+                staging = snapshot_root / f".{uuid.uuid4().hex}.tmp"
+                published = False
+                try:
+                    if source_is_directory:
+                        _copytree_with_hardlinks(source, staging)
+                        sealed_digest = _tree_identity(staging)[0]
+                    else:
+                        shutil.copy2(source, staging)
+                        sealed_digest = file_digest(staging)
+                    if sealed_digest != original_digest:
+                        raise ValueError(f"sealed mount snapshot identity changed during initial sealing for {source}")
+                    staging.rename(snapshot)
+                    published = True
+                    _write_mount_snapshot_identity(identity_path, {
+                        "original_source": str(source),
+                        "original_source_digest": original_digest,
+                        "sealed_source_digest": sealed_digest,
+                    })
+                    _validate_mount_snapshot(source, original_digest, snapshot, identity_path, source_is_directory)
+                except Exception:
+                    if published:
+                        _remove_mount_cache_path(snapshot)
+                        _remove_mount_cache_path(identity_path)
+                    _remove_mount_cache_path(staging)
+                    raise
         result.append({
             **mount,
             "source": str(snapshot),
