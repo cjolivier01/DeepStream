@@ -144,6 +144,14 @@ def _relative_path(path: str, label: str) -> None:
     _fail("\\" not in path, f"nonportable path for {label}")
 
 
+def _resolved_dependency_path(path: str, label: str, allow_absolute: bool) -> None:
+    parsed = PurePosixPath(path)
+    if allow_absolute and parsed.is_absolute():
+        _fail(path == parsed.as_posix() and all(part not in {"", ".", ".."} for part in parsed.parts) and "\\" not in path, f"noncanonical absolute path for {label}")
+        return
+    _relative_path(path, label)
+
+
 def _resolve_symlink(path: str, target: str) -> str:
     _relative_path(path, "symlink")
     _fail(not PurePosixPath(target).is_absolute(), f"absolute symlink target for {path}")
@@ -759,7 +767,35 @@ def _check_junit(evidence_root: str, test: dict[str, Any], component_id: str, ba
     _fail(expected - failed - unverified - disabled == test["passed"], f"JUnit passed count mismatch for {test['test_id']}")
 
 
-def _check_execution(record: dict[str, Any], parent_execution_id: str | None = None, require_success: bool = True, acceptance_run_id: str | None = None, check_command: bool = True, path_mappings: dict[str, str] | None = None) -> dict[str, Any]:
+def _acceptance_execution_mounts(acceptance: dict[str, Any]) -> list[dict[str, Any]] | None:
+    if "driver_confinement" not in acceptance or "driver_image" not in acceptance:
+        return None
+    build = acceptance["driver_image"]
+    context = Path(build["sealed_context_path"])
+    context_digest, context_entries = _tree_identity(context)
+    _fail(context_digest == build["sealed_context_digest"] and context_entries == build["sealed_context_entries"], "driver image sealed context identity mismatch")
+    runtime = acceptance.get("runtime_probe_result")
+    if runtime is not None:
+        _check_oci_mount_identities(runtime)
+    mounts = []
+    for mount in (runtime or {}).get("requested_mounts", []):
+        if mount.get("sealed") is not True or mount.get("read_only") is not True:
+            continue
+        candidate = context / mount["target"].lstrip("/")
+        if not candidate.exists():
+            continue
+        identity = _file_digest(candidate) if mount["source_type"] == "file" else _tree_identity(candidate)[0]
+        _fail(identity == mount["source_digest"], f"driver image/runtime mount identity mismatch for {mount['target']}")
+        mounts.append(dict(mount))
+    mounts.append({
+        "source": str(context), "target": "/", "read_only": True,
+        "source_type": "directory", "source_digest": context_digest, "sealed": True,
+        "original_source": build["context_path"], "original_source_digest": build["context_digest"],
+    })
+    return mounts
+
+
+def _check_execution(record: dict[str, Any], parent_execution_id: str | None = None, require_success: bool = True, acceptance_run_id: str | None = None, check_command: bool = True, path_mappings: dict[str, str] | None = None, mounts: list[dict[str, Any]] | None = None, mount_copy_relocation: bool = False) -> dict[str, Any]:
     _fail(acceptance_run_id is not None, "missing expected execution acceptance identity")
     execution = record["execution"]
     try:
@@ -770,6 +806,8 @@ def _check_execution(record: dict[str, Any], parent_execution_id: str | None = N
             parent_execution_id=parent_execution_id,
             require_success=require_success,
             path_mappings=path_mappings,
+            mounts=mounts,
+            mount_copy_relocation=mount_copy_relocation,
         )
     except (KeyError, OSError, ValueError) as error:
         raise ParityError(f"invalid execution evidence for {execution.get('execution_id', 'unknown')}: {error}") from error
@@ -4051,6 +4089,14 @@ def _check_binary_artifact(manifest: dict[str, Any], artifact: dict[str, Any]) -
     return {"wheel": wheel, "native_elf_members": native_members}
 
 
+def _mounted_runtime_owner(dependency: dict[str, Any], record: dict[str, Any]) -> bool:
+    return (
+        dependency["relationship"] in {"interpreter", "audit", "filter"}
+        and dependency["artifact_path"] == dependency.get("via")
+        and dependency["artifact_path"] in record["dependency_objects"]
+    )
+
+
 def _elf_owner_allowed(path: str, record: dict[str, Any], manifest_artifacts: dict[tuple[str, str], Any]) -> bool:
     if path in record["artifact_digests"]:
         return True
@@ -4974,6 +5020,7 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
         if package is not None:
             _fail(package["symlinks"] == manifest["symlinks"], f"package symlink mismatch for {manifest['backend']}")
     acceptance = data["acceptance_run"]
+    execution_mounts = _acceptance_execution_mounts(acceptance)
     environments = acceptance["backend_environments"]
     for backend, environment in environments.items():
         _fail(environment["gpu_vendor"] == backend, f"backend selection mismatch for {backend}")
@@ -5008,7 +5055,7 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
         environment = environments[record["backend"]]
         _fail(record["root"] == environment["ds_root"] and record["sysroot"] == environment["deps_root"], f"build environment mismatch for {record['backend']}")
         _fail(record["source_commit"] == data["evaluation_commit"] and record["acceptance_run_id"] == acceptance["id"], "stale/unbound build record")
-        _check_execution(record, data["acceptance_run"]["driver_execution"]["execution_id"], acceptance_run_id=data["acceptance_run"]["id"], path_mappings={"/workspace": str(Path(data["acceptance_run"]["repository_root"]).resolve())})
+        _check_execution(record, data["acceptance_run"]["driver_execution"]["execution_id"], acceptance_run_id=data["acceptance_run"]["id"], path_mappings={"/workspace": str(Path(data["acceptance_run"]["repository_root"]).resolve())}, mounts=execution_mounts, mount_copy_relocation=True)
         _fail(record["source_digest"] == data["baseline_catalog"]["source_tree_digest"], "build source digest mismatch")
         for component_id in record["component_ids"]:
             _fail(component_id in index and index[component_id]["node_type"] == "leaf", f"invalid build component {component_id}")
@@ -5028,9 +5075,17 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
                     _fail(member.get("backend_note") == expected_note and member.get("backend_symbol") == expected_symbol, f"native wheel backend identity mismatch for {owner}")
                     _fail(owner in scanned or owner in free, f"missing native wheel dependency audit for {owner}")
         for dependency in record["elf_dependencies"]:
-            _relative_path(dependency["artifact_path"], "ELF owner")
-            _relative_path(dependency["resolved_path"], "ELF dependency")
-            _fail(_elf_owner_allowed(dependency["artifact_path"], record, manifest_artifacts), "ELF dependency owner mismatch")
+            allow_absolute = any(
+                replacement["from"] == dependency["needed"] and replacement["disposition"] in {"external-runtime", "system-runtime"}
+                for replacement in record["dependency_replacements"]
+            )
+            mounted_owner = _mounted_runtime_owner(dependency, record)
+            if mounted_owner:
+                _resolved_dependency_path(dependency["artifact_path"], "ELF owner", True)
+            else:
+                _relative_path(dependency["artifact_path"], "ELF owner")
+                _fail(_elf_owner_allowed(dependency["artifact_path"], record, manifest_artifacts), "ELF dependency owner mismatch")
+            _resolved_dependency_path(dependency["resolved_path"], "ELF dependency", allow_absolute)
             if record["backend"] == "amd":
                 identity = f"{dependency['needed']} {dependency['resolved_path']}".lower()
                 _fail(not any(token in identity for token in AMD_FORBIDDEN_LIBRARIES), f"NVIDIA runtime dependency {dependency['needed']} resolved as {dependency['resolved_path']}")
@@ -5100,8 +5155,10 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
             disposition = replacement["disposition"]
             if disposition != "build-only":
                 dependency = replacement_edges[id(replacement)]
-                owner = manifest_artifacts[(record["backend"], dependency["artifact_path"].partition(":")[0])]
-                _fail(replacement["consumer"] == owner["component_id"], f"dependency consumer mismatch for {replacement['consumer']}")
+                mounted_owner = _mounted_runtime_owner(dependency, record)
+                if not mounted_owner:
+                    owner = manifest_artifacts[(record["backend"], dependency["artifact_path"].partition(":")[0])]
+                    _fail(replacement["consumer"] == owner["component_id"], f"dependency consumer mismatch for {replacement['consumer']}")
             _fail(replacement["revision"].strip().lower() not in MUTABLE_REVISIONS, f"mutable dependency revision {replacement['revision']}")
             if disposition == "debian":
                 _check_replacement_physical_evidence(replacement, acceptance)
@@ -5143,7 +5200,7 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
     for record in data["package_records"]:
         backend = record["backend"]
         _fail(record["source_commit"] == data["evaluation_commit"], "stale package record")
-        _check_execution(record, data["acceptance_run"]["driver_execution"]["execution_id"], acceptance_run_id=data["acceptance_run"]["id"], path_mappings={"/workspace": str(Path(data["acceptance_run"]["repository_root"]).resolve())})
+        _check_execution(record, data["acceptance_run"]["driver_execution"]["execution_id"], acceptance_run_id=data["acceptance_run"]["id"], path_mappings={"/workspace": str(Path(data["acceptance_run"]["repository_root"]).resolve())}, mounts=execution_mounts, mount_copy_relocation=True)
         manifest = next((item for item in data["install_manifests"] if item["id"] == record["install_manifest_id"]), None)
         _fail(manifest is not None and manifest["backend"] == backend, "package manifest/backend mismatch")
         for field in ("digest", "runtime_name", "runtime_version", "gpu_architecture", "toolchain"):
@@ -5245,7 +5302,12 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
                     inspection = physical_by_owner[(backend, owner)]
                     wheel_consumers[owner] = physical
                     wheel_object_files[owner] = (physical, inspection)
-            scanned = {dependency["artifact_path"] for dependency in record["elf_dependencies"] if dependency["relationship"] in {"direct", "dynamic", "interpreter", "audit", "filter"}}
+            scanned = {
+                dependency["artifact_path"]
+                for dependency in record["elf_dependencies"]
+                if dependency["relationship"] in {"direct", "dynamic", "interpreter", "audit", "filter"}
+                and not _mounted_runtime_owner(dependency, record)
+            }
             free = set(record["dependency_free_artifacts"])
             expected_elves = {
                 path for (item_backend, path) in physical_by_owner
@@ -5260,7 +5322,11 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
             objects = {}
             object_files = {}
             for resolved, evidence in record["dependency_objects"].items():
-                _relative_path(resolved, "dependency object")
+                allow_absolute = any(
+                    replacement["destination"] == resolved and replacement["disposition"] in {"external-runtime", "system-runtime"}
+                    for replacement in record["dependency_replacements"]
+                )
+                _resolved_dependency_path(resolved, "dependency object", allow_absolute)
                 path = Path(evidence["path"])
                 _fail(_file_digest(path) == evidence["digest"], f"dependency object digest mismatch for {backend}:{resolved}")
                 try:
@@ -5310,6 +5376,9 @@ def _check_packages(data: dict[str, Any], index: dict[str, dict[str, Any]], asse
 
             def resolve(owner, needed):
                 consumer, inspection = consumer_object(owner)
+                if Path(needed).is_absolute() and needed in object_files:
+                    _fail(Path(needed).is_file(), f"mounted dependency is missing for {backend}:{owner}:{needed}")
+                    return needed
                 try:
                     resolutions = set()
                     for lineage in inherited_lineages(owner):
@@ -11525,6 +11594,7 @@ def _check_driver_image_evidence(build: dict[str, Any], driver_execution_id: str
 
 def _check_acceptance_production(data: dict[str, Any]) -> None:
     acceptance = data["acceptance_run"]
+    execution_mounts = _acceptance_execution_mounts(acceptance)
     input_document = _json_evidence(acceptance["production_manifest_path"], acceptance["production_manifest_digest"], "acceptance production input")
     production_path = Path(input_document["production_path"])
     production = _json_evidence(production_path, _file_digest(production_path), "acceptance production")
@@ -11554,7 +11624,7 @@ def _check_acceptance_production(data: dict[str, Any]) -> None:
         _fail(record.get("record_digest") == _digest({key: value for key, value in record.items() if key != "record_digest"}), f"acceptance method digest mismatch for {method_id}")
         for key in ("kind", "method_type", "operation", "depends_on", "root", "environment", "outputs", "links", "source_inputs"):
             _fail(record.get(key) == method.get(key), f"acceptance method identity mismatch for {method_id}:{key}")
-        evidence = _check_execution({"execution": record["execution"]}, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False, path_mappings={"/workspace": str(repository)})
+        evidence = _check_execution({"execution": record["execution"]}, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False, path_mappings={"/workspace": str(repository)}, mounts=execution_mounts, mount_copy_relocation=True)
         invocation = evidence["invocation"]
         _fail(invocation["argv"] == method["argv"] and invocation["environment"] == method["environment"], f"acceptance method argv/environment mismatch for {method_id}")
         backend = method_id.split("-", 2)[1]
@@ -11806,7 +11876,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
         acceptance = data["acceptance_run"]
         runtime_document = _json_evidence(acceptance["runtime_inventory_path"], acceptance["runtime_inventory_digest"], "runtime inventory")
         _fail(runtime_document == {"resolutions": acceptance["runtime_inventory_resolutions"]}, "runtime inventory content mismatch")
-        runtime_execution = _check_execution({"command": acceptance["runtime_inventory_command"], "execution": acceptance["runtime_inventory_execution"]}, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"])
+        runtime_execution = _check_execution({"command": acceptance["runtime_inventory_command"], "execution": acceptance["runtime_inventory_execution"]}, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], mounts=_acceptance_execution_mounts(acceptance), mount_copy_relocation=True)
         _fail(Path(runtime_execution["invocation"]["stdout_path"]).read_bytes() == Path(acceptance["runtime_inventory_path"]).read_bytes(), "runtime inventory stdout mismatch")
         _verify_repository_catalog(data)
         _fail({record["category"] for record in data["baseline_catalog"]["records"]} == INVENTORY_CATEGORIES, "incomplete independent inventory categories")
@@ -12232,8 +12302,9 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                 if mount["read_only"] is not False or mount["target"] not in writable_targets
             ]
             _check_oci_runtime_evidence(confined_run, acceptance["id"], allowed_paths, native_mounts)
+        execution_mounts = _acceptance_execution_mounts(acceptance)
         for method in production_document["methods"]:
-            execution = _check_execution({"execution": method["execution"]}, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False, path_mappings={"/workspace": str(Path(acceptance["repository_root"]).resolve())})
+            execution = _check_execution({"execution": method["execution"]}, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], check_command=False, path_mappings={"/workspace": str(Path(acceptance["repository_root"]).resolve())}, mounts=execution_mounts, mount_copy_relocation=True)
             _check_allowed_executable(execution, allowed_paths)
         for container in data["container_records"]:
             build = container["build_execution"]
@@ -12271,9 +12342,9 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                 execution = record["execution"]
                 _check_allowed_executable(_check_execution(record, execution["parent_execution_id"], acceptance_run_id=execution["acceptance_run_id"], check_command=False), allowed_paths)
         for record in [*data["build_records"], *data["package_records"]]:
-            _check_allowed_executable(_check_execution(record, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], path_mappings={"/workspace": str(Path(acceptance["repository_root"]).resolve())}), allowed_paths)
+            _check_allowed_executable(_check_execution(record, acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], path_mappings={"/workspace": str(Path(acceptance["repository_root"]).resolve())}, mounts=execution_mounts, mount_copy_relocation=True), allowed_paths)
             if "dynamic_scan" in record:
-                _check_allowed_executable(_check_execution(record["dynamic_scan"], acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"]), allowed_paths)
+                _check_allowed_executable(_check_execution(record["dynamic_scan"], acceptance["driver_execution"]["execution_id"], acceptance_run_id=acceptance["id"], mounts=execution_mounts, mount_copy_relocation=True), allowed_paths)
             for replacement in record.get("dependency_replacements", []):
                 if replacement["disposition"] == "build-only":
                     evidence = replacement["tool_evidence"]
@@ -12281,6 +12352,7 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
                         {"command": f"{evidence['path']} --version", "execution": evidence["execution"]},
                         acceptance["driver_execution"]["execution_id"],
                         acceptance_run_id=acceptance["id"],
+                        mounts=execution_mounts, mount_copy_relocation=True,
                     )
                     _check_allowed_executable(execution, allowed_paths)
         for run in data["baseline_runs"]:

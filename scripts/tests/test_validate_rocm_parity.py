@@ -65,6 +65,7 @@ from scripts.validate_rocm_parity import (
     _check_snapshot_api_members,
     _check_workload_process,
     _check_attach_ancestry,
+    _acceptance_execution_mounts,
     _workload_process_observation_code,
     _direct_workload_process_observation_code,
     _oci_workload_process_observation_code,
@@ -98,6 +99,7 @@ from scripts.validate_rocm_parity import (
     _check_host_driver_confinement_record,
     _probe_execution_events,
     _check_dynamic_inventory_coverage,
+    _required_dynamic_loads,
     _check_runtime_mapping_coverage,
     _check_runtime_python_import_inventory,
     _check_wheel_host_compatibility,
@@ -1167,6 +1169,188 @@ def _refresh_elf_scans(data):
                     "path": str(path),
                     "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(),
                 }
+        required_dynamic = _required_dynamic_loads(data["baseline_catalog"]["records"], record["component_ids"])
+        present_dynamic = {dependency["needed"] for dependency in record["elf_dependencies"] if dependency["relationship"] == "dynamic"}
+        owner = next((path for path in record["artifact_digests"] if path.endswith(".so")), "libprobe.so")
+        pending = []
+        for needed in sorted(required_dynamic - present_dynamic):
+            candidates = {}
+            for candidate in (root / "host-tools").rglob(needed):
+                if candidate.is_file():
+                    candidates.setdefault(str(candidate.resolve()), candidate)
+            if not candidates or len({profiler_file_digest(path) for path in candidates.values()}) != 1:
+                continue
+            path = sorted(
+                candidates.values(),
+                key=lambda candidate: (
+                    not candidate.is_relative_to(root / "host-tools" / "usr"),
+                    len(candidate.relative_to(root / "host-tools").parts),
+                    str(candidate),
+                ),
+            )[0]
+            if record.get("ld_library_path") is None:
+                record["ld_library_path"] = []
+            if str(path.parent) not in record["ld_library_path"]:
+                record["ld_library_path"].insert(0, str(path.parent))
+            resolved = str(path)
+            pending.append(resolved)
+            objects[resolved] = {
+                "path": resolved,
+                "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(),
+            }
+            record["elf_dependencies"].append({
+                "artifact_path": owner,
+                "needed": needed,
+                "resolved_path": resolved,
+                "relationship": "dynamic",
+            })
+            component_id = next((item["component_id"] for item in manifest["artifacts"] if item["path"] == owner), "probe")
+            digest = objects[resolved]["digest"]
+            record["dependency_replacements"].append({
+                "from": needed,
+                "to": needed,
+                "disposition": "external-runtime",
+                "version": "1",
+                "revision": "v1",
+                "destination": resolved,
+                "digest": digest,
+                "consumer": component_id,
+                "license": "LGPL-2.1-or-later",
+                "external_evidence": {
+                    "digest": digest,
+                    "location": resolved,
+                    "license": "LGPL-2.1-or-later",
+                },
+            })
+        visited = set()
+        while pending:
+            via = pending.pop(0)
+            if via in visited:
+                continue
+            visited.add(via)
+            inspection = inspect_elf_bytes(Path(via).read_bytes(), via)
+            for relationship, needed in loader_dependencies(inspection):
+                candidates = {}
+                for candidate in (root / "host-tools").rglob(Path(needed).name):
+                    if candidate.is_file():
+                        candidates.setdefault(str(candidate.resolve()), candidate)
+                if not candidates or len({profiler_file_digest(path) for path in candidates.values()}) != 1:
+                    continue
+                path = sorted(
+                    candidates.values(),
+                    key=lambda candidate: (
+                        not candidate.is_relative_to(root / "host-tools" / "usr"),
+                        len(candidate.relative_to(root / "host-tools").parts),
+                        str(candidate),
+                    ),
+                )[0]
+                resolved = needed if Path(needed).is_absolute() else str(path)
+                if resolved not in objects:
+                    pending.append(resolved)
+                    objects[resolved] = {
+                        "path": str(path),
+                        "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(),
+                    }
+                if str(path.parent) not in record["ld_library_path"]:
+                    record["ld_library_path"].insert(0, str(path.parent))
+                if not any(dependency.get("via") == via and dependency["needed"] == needed and dependency["relationship"] == relationship for dependency in record["elf_dependencies"]):
+                    record["elf_dependencies"].append({
+                        "artifact_path": via,
+                        "via": via,
+                        "needed": needed,
+                        "resolved_path": resolved,
+                        "relationship": relationship,
+                    })
+                if not any(replacement["from"] == needed for replacement in record["dependency_replacements"]):
+                    digest = objects[resolved]["digest"]
+                    record["dependency_replacements"].append({
+                        "from": needed,
+                        "to": needed,
+                        "disposition": "external-runtime",
+                        "version": "1",
+                        "revision": "v1",
+                        "destination": resolved,
+                        "digest": digest,
+                        "consumer": component_id,
+                        "license": "LGPL-2.1-or-later",
+                        "external_evidence": {
+                            "digest": digest,
+                            "location": resolved,
+                            "license": "LGPL-2.1-or-later",
+                        },
+                    })
+            for needed in inspection["needed"]:
+                candidates = {}
+                for candidate in (root / "host-tools").rglob(needed):
+                    if candidate.is_file():
+                        candidates.setdefault(str(candidate.resolve()), candidate)
+                if not candidates or len({profiler_file_digest(path) for path in candidates.values()}) != 1:
+                    continue
+                path = sorted(
+                    candidates.values(),
+                    key=lambda candidate: (
+                        not candidate.is_relative_to(root / "host-tools" / "usr"),
+                        len(candidate.relative_to(root / "host-tools").parts),
+                        str(candidate),
+                    ),
+                )[0]
+                resolved = next(
+                    (key for key, evidence in objects.items() if Path(evidence["path"]).resolve() == path.resolve()),
+                    str(path),
+                )
+                if resolved not in objects:
+                    pending.append(resolved)
+                    objects[resolved] = {
+                        "path": str(path),
+                        "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(),
+                    }
+                if str(path.parent) not in record["ld_library_path"]:
+                    record["ld_library_path"].insert(0, str(path.parent))
+                if not any(dependency.get("via") == via and dependency["needed"] == needed and dependency["relationship"] == "transitive" for dependency in record["elf_dependencies"]):
+                    record["elf_dependencies"].append({
+                        "artifact_path": owner,
+                        "via": via,
+                        "needed": needed,
+                        "resolved_path": resolved,
+                        "relationship": "transitive",
+                    })
+                if not any(replacement["from"] == needed for replacement in record["dependency_replacements"]):
+                    digest = objects[resolved]["digest"]
+                    record["dependency_replacements"].append({
+                        "from": needed,
+                        "to": needed,
+                        "disposition": "external-runtime",
+                        "version": "1",
+                        "revision": "v1",
+                        "destination": resolved,
+                        "digest": digest,
+                        "consumer": component_id,
+                        "license": "LGPL-2.1-or-later",
+                        "external_evidence": {
+                            "digest": digest,
+                            "location": resolved,
+                            "license": "LGPL-2.1-or-later",
+                        },
+                    })
+        for artifact in record["artifact_digests"]:
+            artifact_path = Path(record["root"]) / artifact.partition(":")[0]
+            if not artifact_path.is_file() or artifact_path.read_bytes()[:4] != b"\x7fELF":
+                continue
+            inspection = inspect_elf_bytes(artifact_path.read_bytes(), artifact)
+            for relationship, needed in loader_dependencies(inspection):
+                if any(dependency.get("via") == artifact and dependency["needed"] == needed and dependency["relationship"] == relationship for dependency in record["elf_dependencies"]):
+                    continue
+                resolved = next(
+                    (key for key, evidence in objects.items() if Path(evidence["path"]).name == Path(needed).name),
+                    needed,
+                )
+                record["elf_dependencies"].append({
+                    "artifact_path": artifact,
+                    "via": artifact,
+                    "needed": needed,
+                    "resolved_path": resolved,
+                    "relationship": relationship,
+                })
         for owner in record["dependency_free_artifacts"]:
             root_path = Path(record["root"]) / owner.split(":", 1)[0]
             if root_path.suffix == ".whl":
@@ -2518,11 +2702,11 @@ def _refresh_execution_evidence(data):
                         parent_execution_id="driver",
                         container_environment={"GPU_VENDOR": "amd", "DEEPSTREAM_PACKAGE_DIGEST": container["package_digest"]},
                         working_dir="/",
-                        mounts=[
-                            {"source": evidence["path"], "target": evidence["path"], "read_only": True}
+                        mounts=list({
+                            evidence["path"]: {"source": evidence["path"], "target": evidence["path"], "read_only": True}
                             for build in data["build_records"]
                             for evidence in {**build.get("dependency_objects", {}), **build.get("external_mount_objects", {})}.values()
-                        ],
+                        }.values()),
                         rocm_devices=True,
                         image_manifest_digest=container["image_digest"],
                         image_config_digest=container["config_digest"],
@@ -4948,6 +5132,69 @@ def test_dynamic_inventory_requires_scanner_edges_for_every_load():
         {"artifact_path": "libprobe.so", "needed": "libresolved.so", "resolved_path": "libresolved.so", "relationship": "dynamic"},
     ]
     assert _check_dynamic_inventory_coverage(record, inventory) == {"libexample.so", "libresolved.so"}
+
+
+def test_runtime_dynamic_scan_records_real_mounted_library_objects(tmp_path):
+    data = ledger()
+    data["acceptance_run"]["evidence_root"] = str(tmp_path)
+    data["baseline_catalog"]["records"].extend([
+        {"category": "dynamic", "component_id": "probe", "origin": "dynamic:scripts/rocm_execution.py:libc.so.6"},
+        {"category": "dynamic", "component_id": "probe", "origin": "dynamic:scripts/rocm_execution.py:libseccomp.so.2"},
+    ])
+    record = data["build_records"][0]
+    record["root"] = str(tmp_path)
+    probe = tmp_path / "libprobe.so"
+    probe.write_bytes(Path("/bin/sh").read_bytes())
+    record["artifact_digests"]["libprobe.so"] = "sha256:" + hashlib.sha256(probe.read_bytes()).hexdigest()
+    host_tools = _prepare_host_tools(data)
+    _refresh_elf_scans(data)
+    record = data["build_records"][0]
+    dynamic = {dependency["needed"]: dependency for dependency in record["elf_dependencies"] if dependency["relationship"] == "dynamic"}
+    assert {"libc.so.6", "libseccomp.so.2"}.issubset(dynamic)
+    for needed in ("libc.so.6", "libseccomp.so.2"):
+        resolved = dynamic[needed]["resolved_path"]
+        evidence = record["dependency_objects"][resolved]
+        path = Path(evidence["path"])
+        assert Path(resolved).is_absolute() and resolved == evidence["path"]
+        assert str(path.parent) in record["ld_library_path"]
+        assert path.is_relative_to(host_tools)
+        assert evidence["digest"] == "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+        replacement = next(item for item in record["dependency_replacements"] if item["from"] == needed)
+        assert replacement["disposition"] == "external-runtime" and replacement["destination"] == resolved
+        assert replacement["digest"] == evidence["digest"] == replacement["external_evidence"]["digest"]
+        assert replacement["external_evidence"]["location"] == resolved
+        inspection = inspect_elf_bytes(path.read_bytes(), resolved)
+        assert resolve_library(
+            needed, consumer=path, inspection=inspection,
+            objects={resolved: (path, inspection)}, library_path=record["ld_library_path"], working_directory=tmp_path,
+        ) == resolved
+    assert any(
+        dependency.get("via") == dynamic["libc.so.6"]["resolved_path"]
+        and dependency["needed"] == "ld-linux-x86-64.so.2"
+        and dependency["relationship"] == "transitive"
+        for dependency in record["elf_dependencies"]
+    )
+    assert any(
+        dependency.get("via") == dynamic["libseccomp.so.2"]["resolved_path"]
+        and dependency["needed"] == "libc.so.6"
+        and dependency["relationship"] == "transitive"
+        for dependency in record["elf_dependencies"]
+    )
+    assert any(replacement["from"] == "ld-linux-x86-64.so.2" for replacement in record["dependency_replacements"])
+    interpreter = next(
+        dependency for dependency in record["elf_dependencies"]
+        if dependency.get("via") == dynamic["libc.so.6"]["resolved_path"] and dependency["relationship"] == "interpreter"
+    )
+    assert interpreter["artifact_path"] == interpreter["via"] == dynamic["libc.so.6"]["resolved_path"]
+    assert interpreter["needed"] == interpreter["resolved_path"] == "/lib64/ld-linux-x86-64.so.2"
+    assert any(dependency.get("via") == "libprobe.so" and dependency["relationship"] == "interpreter" for dependency in record["elf_dependencies"])
+    assert Path(record["dependency_objects"][interpreter["resolved_path"]]["path"]).is_relative_to(host_tools)
+    canonical_objects = [str(Path(evidence["path"]).resolve()) for evidence in record["dependency_objects"].values()]
+    assert len(canonical_objects) == len(set(canonical_objects))
+    assert _check_dynamic_inventory_coverage(record, data["baseline_catalog"]["records"]) >= {"libc.so.6", "libseccomp.so.2"}
+    assert json.loads(Path(record["dynamic_scan"]["output_path"]).read_text()) == {
+        "edges": [dependency for dependency in record["elf_dependencies"] if dependency["relationship"] == "dynamic"],
+    }
 
 
 def test_runtime_unexpected_non_nvidia_mapping_is_rejected(tmp_path):
@@ -15477,11 +15724,13 @@ def test_read_only_file_mount_uses_sealed_snapshot_during_mutation(tmp_path):
     payload.write_bytes(original)
     control = tmp_path / "control"
     control.mkdir()
-    expected_digest = "sha256:" + hashlib.sha256(original).hexdigest()
-    cache_digest = hashlib.sha256(f"{expected_digest}\0{payload}".encode()).hexdigest()
-    sealed_payload = tmp_path / ".sealed-mounts" / f"{cache_digest}.file"
-    oci_runtime_module._seal_directory_mounts([{"source": str(payload), "target": "/payload", "read_only": True}], tmp_path)
-    sealed_timestamp = sealed_payload.stat().st_mtime_ns
+    sealed_mount = oci_runtime_module._seal_directory_mounts(
+        [{"source": str(payload), "target": "/payload", "read_only": True}], tmp_path,
+    )[0]
+    sealed_payload = Path(sealed_mount["source"])
+    expected_digest = sealed_mount["original_source_digest"]
+    payload_mtime_ns = payload.stat().st_mtime_ns
+    sealed_mtime_ns = sealed_payload.stat().st_mtime_ns
     writer_error = []
 
     def mutate_and_restore():
@@ -15506,7 +15755,8 @@ def test_read_only_file_mount_uses_sealed_snapshot_during_mutation(tmp_path):
         finally:
             payload.write_bytes(original)
             sealed_payload.write_bytes(original)
-            os.utime(sealed_payload, ns=(sealed_timestamp, sealed_timestamp))
+            os.utime(payload, ns=(payload.stat().st_atime_ns, payload_mtime_ns))
+            os.utime(sealed_payload, ns=(sealed_payload.stat().st_atime_ns, sealed_mtime_ns))
 
     writer = threading.Thread(target=mutate_and_restore)
     writer.start()
@@ -15529,6 +15779,9 @@ def test_read_only_file_mount_uses_sealed_snapshot_during_mutation(tmp_path):
     mount = result["requested_mounts"][0]
     assert mount["sealed"] is True and mount["original_source"] == str(payload)
     assert mount["source"] != str(payload) and mount["source_digest"] == mount["original_source_digest"] == expected_digest
+    assert Path(mount["source"]) == sealed_payload
+    assert payload.stat().st_mtime_ns == payload_mtime_ns
+    assert sealed_payload.stat().st_mtime_ns == sealed_mtime_ns
     identity = json.loads(Path(mount["source"] + ".json").read_text())
     assert identity == {
         "original_source": str(payload),
@@ -19176,6 +19429,84 @@ def _simulate_bare_mounted_execution(record, name, resolved_logical_path, exec_p
             observation["expected"]["exec_path"] = exec_path
 
     return _rewrite_execution_envelopes(record, common_mutator=mutate)
+def _driver_execution_mount_context(context, runtime_bin):
+    context_digest, context_entries = oci_runtime_module._tree_identity(context)
+    runtime_mount = _directory_mount(runtime_bin, "/bin", context / "bin")
+    runtime = {"requested_mounts": [runtime_mount]}
+    acceptance = {
+        "driver_confinement": {},
+        "driver_image": {
+            "context_path": str(context), "context_digest": context_digest,
+            "sealed_context_path": str(context), "sealed_context_digest": context_digest,
+            "sealed_context_entries": context_entries,
+        },
+        "runtime_probe_result": runtime,
+    }
+    return _acceptance_execution_mounts(acceptance)
+
+
+def test_driver_mount_context_resolves_host_style_method_execution(tmp_path):
+    context = tmp_path / "driver-context"
+    runtime_bin = tmp_path / "runtime-bin"
+    (context / "bin").mkdir(parents=True)
+    (context / "usr" / "bin").mkdir(parents=True)
+    (context / "usr" / "lib" / "x86_64-linux-gnu").mkdir(parents=True)
+    shutil.copy2("/bin/sh", context / "bin" / "sh")
+    shutil.copy2("/usr/bin/dash", context / "usr" / "bin" / "dash")
+    seccomp = Path("/usr/lib/x86_64-linux-gnu/libseccomp.so.2").resolve()
+    shutil.copy2(seccomp, context / "usr" / "lib" / "x86_64-linux-gnu" / "libseccomp.so.2")
+    shutil.copytree(context / "bin", runtime_bin, copy_function=shutil.copy2)
+    mounts = _driver_execution_mount_context(context, runtime_bin)
+    record = execute(
+        [str(context / "bin" / "sh"), "-c", "printf driver-context-ok"], cwd=tmp_path, evidence_root=tmp_path,
+        execution_id="driver-context-shell", acceptance_run_id="acceptance", parent_execution_id="driver",
+        environment={"PATH": "/usr/bin:/bin"},
+    )
+    record = _simulate_mounted_execution(record, "/bin/sh")
+    evidence = validate_execution_record(
+        record, acceptance_run_id="acceptance", parent_execution_id="driver",
+        mounts=mounts, mount_copy_relocation=True,
+    )
+    assert evidence["invocation"]["execution_backend"] == "host"
+    host_record = execute(
+        ["/usr/bin/dash", "-c", "printf host-context-ok"], cwd=tmp_path, evidence_root=tmp_path,
+        execution_id="host-context-shell", acceptance_run_id="acceptance", parent_execution_id="driver",
+        environment={"PATH": "/usr/bin:/bin"},
+    )
+    validate_execution_record(
+        host_record, acceptance_run_id="acceptance", parent_execution_id="driver",
+        mounts=mounts, mount_copy_relocation=True,
+    )
+
+    def wrong_mode(document):
+        document["execution_image"]["images"][0]["source"]["mode"] = 0o700
+
+    record = _rewrite_execution_envelopes(record, common_mutator=wrong_mode)
+    with pytest.raises(ValueError, match="sealed execution image 0 source filesystem identity mismatch"):
+        validate_execution_record(
+            record, acceptance_run_id="acceptance", parent_execution_id="driver",
+            mounts=mounts, mount_copy_relocation=True,
+        )
+
+
+def test_driver_mount_context_rejects_wrong_context_digest(tmp_path):
+    context = tmp_path / "driver-context"
+    runtime_bin = tmp_path / "runtime-bin"
+    (context / "bin").mkdir(parents=True)
+    shutil.copy2("/bin/sh", context / "bin" / "sh")
+    shutil.copytree(context / "bin", runtime_bin, copy_function=shutil.copy2)
+    context_digest, context_entries = oci_runtime_module._tree_identity(context)
+    acceptance = {
+        "driver_confinement": {},
+        "driver_image": {
+            "context_path": str(context), "context_digest": context_digest,
+            "sealed_context_path": str(context), "sealed_context_digest": "sha256:" + "0" * 64,
+            "sealed_context_entries": context_entries,
+        },
+        "runtime_probe_result": {"requested_mounts": [_directory_mount(runtime_bin, "/bin", context / "bin")]},
+    }
+    with pytest.raises(ParityError, match="driver image sealed context identity mismatch"):
+        _acceptance_execution_mounts(acceptance)
 
 
 def test_oci_host_tool_does_not_resolve_through_container_mounts(tmp_path):

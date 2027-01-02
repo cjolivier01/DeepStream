@@ -2770,9 +2770,16 @@ mounts match only their exact target; directory mounts cover descendants, and
 the longest canonical target wins over broader mount or explicit path mappings.
 A selected mount root is independently rehashed using its file or directory
 identity evidence before use, and mount-backed physical copies retain full
-source digest, size, device, inode, and mode checks. Explicit mappings such as
-`/workspace` retain precedence on equal targets, unsealed roots are not used,
-and host execution resolution is unchanged. Descriptor paths are historical
+source digest, size, device, inode, and mode checks. Host-style production
+methods executed in a confined driver use a separate validated mount context:
+runtime-probe mounts must match the corresponding driver-image sealed-context
+subtrees, and the driver context itself is rehashed before use. Exact host
+filesystem identities take precedence when available. Image-delivered copies
+use digest, size, and mode relocation because their host device/inode cannot be
+shared with the executing image; source device/inode evidence remains required
+in the execution record. Explicit mappings such as `/workspace` retain
+precedence on equal targets, unsealed roots are not used, and host execution
+resolution is unchanged. Descriptor paths are historical
 evidence and are never reopened after execution. Unfinished/resumed open and
 readlink records are
 paired by PID and syscall, with the entry pathname bound to the resumed result.
