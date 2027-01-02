@@ -1431,10 +1431,14 @@ def _refresh_profiler_files(data, force=False, target_run=None):
                 path.write_bytes(content)
 
 
-def _bind_memory_profiler(data, run, workload_pid):
+def _bind_memory_profiler(data, run, process):
     performance = run.get("performance")
     if not performance:
         return
+    children = Path(f"/proc/{process.pid}/task/{process.pid}/children").read_text().split()
+    if len(children) != 1:
+        raise ValueError(f"expected one supervised workload child for {run['run_id']}, found {children}")
+    workload_pid = int(children[0])
     baseline = next((reference for reference in data["baseline_runs"] if reference is run), None)
     execution_id = f"baseline-{run['run_id']}" if baseline is not None else f"run-{run['run_id']}"
     platform = next(item for item in data["evaluation_platforms"] if item["id"] == run["platform_id"])
@@ -2440,7 +2444,7 @@ def _refresh_execution_evidence(data):
                             )
 
         def start_reference(process):
-            _bind_memory_profiler(data, reference, process.pid)
+            _bind_memory_profiler(data, reference, process)
 
         def complete_reference(process):
             produce_reference(process)
@@ -2527,7 +2531,7 @@ def _refresh_execution_evidence(data):
 
                 def start_run(_process):
                     if run.get("performance"):
-                        _bind_memory_profiler(data, run, _process.pid)
+                        _bind_memory_profiler(data, run, _process)
 
                 def complete_run(_process):
                     if run.get("performance"):
@@ -12550,6 +12554,16 @@ def test_baseline_profiler_evidence_is_independent():
     try:
         make_full_acceptance(data)
         reference = next(record for record in data["baseline_runs"] if record["run_id"] == "baseline")
+        reference_terminal = json.loads(Path(reference["execution"]["terminal_path"]).read_text())
+        reference_supervision = reference_terminal["execution_supervision_observation"]
+        reference_platform = next(platform for platform in data["evaluation_platforms"] if platform["id"] == reference["platform_id"])
+        reference_production = data["memory_evidence"][reference["performance"]["profiler_digest"]]["production"]
+        assert {key: reference_production[key] for key in ("execution_id", "process_id", "device_id")} == {
+            "execution_id": reference["execution"]["execution_id"],
+            "process_id": str(reference_supervision["workload_pid"]),
+            "device_id": reference_platform["device"]["uuid"],
+        }
+        assert reference_production["process_id"] != str(reference_terminal["process_id"])
         for field in ("peak_host_bytes", "peak_device_bytes", "retained_host_bytes", "retained_device_bytes"):
             reference["performance"][field] = 50
         refresh_baseline(reference)

@@ -484,7 +484,9 @@ def _check_memory_production(
         f"memory profiler producer execution IDs mismatch for {run_id}",
     )
     activity = run.get("workload_gpu_activity")
-    expected_process = str(activity["process_id"]) if activity is not None else str(execution["terminal"]["process_id"])
+    supervision = execution["terminal"].get("execution_supervision_observation") or {}
+    workload_process = supervision.get("workload_pid", execution["terminal"]["process_id"])
+    expected_process = str(activity["process_id"]) if activity is not None else str(workload_process)
     expected_device = (activity or {}).get("device", {}).get("uuid") or platform.get("device", {}).get("uuid")
     _fail(expected_device is not None, f"memory profiler target device missing for {run_id}")
     _fail(
