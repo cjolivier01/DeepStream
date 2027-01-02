@@ -6886,8 +6886,9 @@ def test_activity_trace_resolves_inherited_proc_self_fd_images(tmp_path):
 def test_initial_handoff_accepts_unfinished_open_records(tmp_path, syscall):
     script = tmp_path / "script"
     trace = tmp_path / "unfinished-open.strace"
+    operands = f'"{script}", O_RDONLY' if syscall == "open" else f'AT_FDCWD, "{script}", O_RDONLY'
     trace.write_text(
-        f'123 {syscall}(AT_FDCWD, "{script}", O_RDONLY <unfinished ...>\n'
+        f'123 {syscall}({operands} <unfinished ...>\n'
         '124 openat(AT_FDCWD, "/tmp/other", O_RDONLY) = 8\n'
         '123 <... ' + syscall + ' resumed>) = 3 (DELAYED)\n'
     )

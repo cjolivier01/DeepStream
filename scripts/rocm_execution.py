@@ -4083,11 +4083,18 @@ def validate_execution_record(
     workload_execution_image = None
     workload_image_record = invocation.get("workload_execution_image")
     if workload_image_record is not None:
+        if not isinstance(workload_image_record, dict):
+            raise ValueError(f"invalid wrapped workload execution image for {execution_id}")
+        workload_records = workload_image_record.get("images")
+        workload_root = workload_records[0] if isinstance(workload_records, list) and workload_records and isinstance(workload_records[0], dict) else {}
+        workload_source = workload_root.get("source", {})
+        if not isinstance(workload_source, dict):
+            workload_source = {}
         workload_invocation = {
             **invocation,
             "argv": workload_image_record.get("logical_argv"),
-            "executable_path": workload_image_record.get("images", [{}])[0].get("source", {}).get("path"),
-            "executable_digest": workload_image_record.get("images", [{}])[0].get("source", {}).get("digest"),
+            "executable_path": workload_source.get("path"),
+            "executable_digest": workload_source.get("digest"),
             "execution_image": workload_image_record,
         }
         workload_execution_image = _validate_execution_image_evidence(workload_invocation, mapped_path)
