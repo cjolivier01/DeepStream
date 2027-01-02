@@ -2123,17 +2123,6 @@ def _normalize_mounts(
 
 
 def _original_directory_mount_entries_match(original_entries: list[dict[str, Any]], sealed_entries: list[dict[str, Any]], *, original_root: Path, sealed_root: Path) -> bool:
-    def projected(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        result = []
-        for entry in entries:
-            ignored = set()
-            if entry["path"] == ".git":
-                ignored = {"mtime_ns"}
-            elif entry["path"] == ".git/index":
-                ignored = {"digest", "mode", "mtime_ns", "size"}
-            result.append({key: value for key, value in entry.items() if key not in ignored})
-        return result
-
     def root_metadata(root: Path) -> dict[str, Any]:
         details = root.lstat()
         return {
@@ -2141,7 +2130,7 @@ def _original_directory_mount_entries_match(original_entries: list[dict[str, Any
             "size": details.st_size, "mtime_ns": details.st_mtime_ns,
         }
 
-    return root_metadata(original_root) == root_metadata(sealed_root) and projected(original_entries) == projected(sealed_entries)
+    return root_metadata(original_root) == root_metadata(sealed_root) and original_entries == sealed_entries
 
 
 def _assert_mounts_unchanged(mounts: Iterable[Mapping[str, Any]]) -> None:
@@ -2992,12 +2981,11 @@ def _docker_import_changes(runtime: Mapping[str, Any]) -> list[str]:
     return changes
 
 
-def _write_mount_healthcheck_image_archive(rootfs: Path, reference: str, imported_inspection: Mapping[str, Any], healthcheck: Mapping[str, Any], output: Path) -> dict[str, Any]:
+def _write_mount_config_image_archive(rootfs: Path, reference: str, imported_inspection: Mapping[str, Any], original_config: Mapping[str, Any], output: Path) -> dict[str, Any]:
     diff_ids = imported_inspection.get("RootFS", {}).get("Layers")
     if not isinstance(diff_ids, list) or len(diff_ids) != 1 or file_digest(rootfs) != diff_ids[0]:
         raise ValueError("imported mount image rootfs identity mismatch")
-    runtime = copy.deepcopy(imported_inspection.get("Config") or {})
-    runtime["Healthcheck"] = copy.deepcopy(healthcheck)
+    runtime = copy.deepcopy(dict(original_config))
     document = {
         "architecture": imported_inspection["Architecture"],
         "config": runtime,
@@ -3029,6 +3017,12 @@ def _write_mount_healthcheck_image_archive(rootfs: Path, reference: str, importe
         with rootfs.open("rb") as stream:
             archive.addfile(member, stream)
     return {"path": str(output), "digest": file_digest(output), "config_digest": config_digest}
+
+
+def _write_mount_healthcheck_image_archive(rootfs: Path, reference: str, imported_inspection: Mapping[str, Any], healthcheck: Mapping[str, Any], output: Path) -> dict[str, Any]:
+    runtime = copy.deepcopy(imported_inspection.get("Config") or {})
+    runtime["Healthcheck"] = copy.deepcopy(healthcheck)
+    return _write_mount_config_image_archive(rootfs, reference, imported_inspection, runtime, output)
 
 
 def _write_mount_image_archive(original: Path, mounts: list[dict[str, Any]], inspection: Mapping[str, Any], output: Path) -> str:
@@ -3135,7 +3129,10 @@ def _write_mount_image_archive(original: Path, mounts: list[dict[str, Any]], ins
                 member.mode = entry["mode"]
                 member.uid = entry["uid"]
                 member.gid = entry["gid"]
-                member.mtime = entry["mtime_ns"] // 1_000_000_000
+                seconds, nanoseconds = divmod(entry["mtime_ns"], 1_000_000_000)
+                member.mtime = seconds
+                if nanoseconds:
+                    member.pax_headers["mtime"] = f"{seconds}.{nanoseconds:09d}"
                 if entry["type"] == "directory":
                     member.type = tarfile.DIRTYPE
                     pending[path] = (member, None, None)
@@ -3231,32 +3228,27 @@ def _deliver_mount_image(
     finally:
         invoke([docker, "rm", "--force", helper_name], "export-remove")
     derived_digest = _write_mount_image_archive(export_path, mounts, archive_inspection["inspection"], derived_path)
-    original_healthcheck = (image_inspection.get("Config") or {}).get("Healthcheck")
+    original_config = image_inspection.get("Config") or {}
     import_record, _, import_output, _ = invoke([
-        docker, "import", *_docker_import_changes(image_inspection.get("Config") or {}), str(derived_path), derived_reference,
+        docker, "import", *_docker_import_changes(original_config), str(derived_path), derived_reference,
     ], "import")
     imported_config_digest = import_output.decode().strip().splitlines()[-1]
     if re.fullmatch(r"sha256:[0-9a-f]{64}", imported_config_digest) is None:
         raise ValueError(f"derived mount image import did not return a config digest: {import_output!r}")
-    derived_config_digest = imported_config_digest
-    imported_inspection = None
-    imported_inspect_evidence = None
-    healthcheck_archive = None
-    if original_healthcheck:
-        _, imported_inspect_evidence, imported_inspect_output, _ = invoke([
-            docker, "image", "inspect", "--format", "{{json .}}", imported_config_digest,
-        ], "import-inspect")
-        imported_inspection = _json_output(imported_inspect_output, "imported mount image inspect")
-        if not isinstance(imported_inspection, dict) or imported_inspection.get("Id") != imported_config_digest:
-            raise ValueError("imported mount image identity mismatch")
-        if imported_inspection.get("RootFS", {}).get("Layers") != [derived_digest]:
-            raise ValueError("imported mount image does not have the authenticated flattened rootfs")
-        healthcheck_path = _require_new_output(evidence_root / f"{identity}.mount-healthcheck-image.tar", "mount healthcheck image archive")
-        healthcheck_archive = _write_mount_healthcheck_image_archive(
-            derived_path, derived_reference, imported_inspection, original_healthcheck, healthcheck_path,
-        )
-        derived_config_digest = healthcheck_archive["config_digest"]
-        invoke([docker, "load", "--input", str(healthcheck_path)], "load")
+    _, imported_inspect_evidence, imported_inspect_output, _ = invoke([
+        docker, "image", "inspect", "--format", "{{json .}}", imported_config_digest,
+    ], "import-inspect")
+    imported_inspection = _json_output(imported_inspect_output, "imported mount image inspect")
+    if not isinstance(imported_inspection, dict) or imported_inspection.get("Id") != imported_config_digest:
+        raise ValueError("imported mount image identity mismatch")
+    if imported_inspection.get("RootFS", {}).get("Layers") != [derived_digest]:
+        raise ValueError("imported mount image does not have the authenticated flattened rootfs")
+    config_path = _require_new_output(evidence_root / f"{identity}.mount-config-image.tar", "mount config image archive")
+    config_archive = _write_mount_config_image_archive(
+        derived_path, derived_reference, imported_inspection, original_config, config_path,
+    )
+    derived_config_digest = config_archive["config_digest"]
+    invoke([docker, "load", "--input", str(config_path)], "load")
     _, inspect_evidence, inspect_output, _ = invoke([
         docker, "image", "inspect", "--format", "{{json .}}", derived_config_digest,
     ], "inspect")
@@ -3265,14 +3257,13 @@ def _deliver_mount_image(
         raise ValueError("derived mount image identity mismatch")
     if derived_inspection.get("RootFS", {}).get("Layers") != [derived_digest]:
         raise ValueError("derived mount image does not have the authenticated flattened rootfs")
-    original_config = image_inspection.get("Config") or {}
     derived_config = derived_inspection.get("Config") or {}
-    for key in ("Env", "Entrypoint", "Cmd", "OnBuild", "Shell", "Healthcheck"):
-        if derived_config.get(key) != original_config.get(key):
-            raise ValueError(f"derived mount image config mismatch: {key}")
-    for key in ("WorkingDir", "User"):
-        if (derived_config.get(key) or "") != (original_config.get(key) or ""):
-            raise ValueError(f"derived mount image config mismatch: {key}")
+    expected_config = copy.deepcopy(original_config)
+    stop_timeout = expected_config.pop("StopTimeout", None)
+    if stop_timeout is not None and (not isinstance(stop_timeout, int) or isinstance(stop_timeout, bool) or stop_timeout < 0):
+        raise ValueError("original container StopTimeout must be a nonnegative integer")
+    if derived_config != expected_config:
+        raise ValueError("derived mount image does not preserve the original container config, with only Docker's container-scoped StopTimeout delivered at run time")
     invoke([docker, "image", "save", "--output", str(saved_path), derived_config_digest], "save")
     saved_inspection = _inspect_oci_archive(
         saved_path,
@@ -3311,7 +3302,7 @@ def _deliver_mount_image(
         "imported_image_inspection": imported_inspection,
         "imported_image_inspection_stdout_path": imported_inspect_evidence["terminal"]["stdout_path"] if imported_inspect_evidence else None,
         "imported_image_inspection_stdout_digest": imported_inspect_evidence["terminal"]["stdout_digest"] if imported_inspect_evidence else None,
-        "healthcheck_image_archive": healthcheck_archive,
+        "config_image_archive": config_archive,
         "layer_digests": saved_inspection["layer_digests"],
         "diff_ids": saved_inspection["diff_ids"],
         "import_execution": import_record,
@@ -3330,6 +3321,7 @@ def _run_container(
     container_environment: Mapping[str, str] | None = None,
     working_dir: str | None = None,
     user: str | None = None,
+    stop_timeout: int | None = None,
     mounts: Iterable[Mapping[str, Any]] | None = None,
     rocm_devices: bool = False,
     nvidia_devices: bool = False,
@@ -3592,6 +3584,11 @@ def _run_container(
         argv.extend(["--workdir", effective_working_dir])
     if effective_user:
         argv.extend(["--user", effective_user])
+    effective_stop_timeout = stop_timeout if stop_timeout is not None else image_config.get("StopTimeout")
+    if effective_stop_timeout is not None:
+        if not isinstance(effective_stop_timeout, int) or isinstance(effective_stop_timeout, bool) or effective_stop_timeout < 0:
+            raise ValueError("container stop_timeout must be a nonnegative integer")
+        argv.extend(["--stop-timeout", str(effective_stop_timeout)])
     for group in effective_groups:
         argv.extend(["--group-add", group])
     launch_image_index = len(argv)
@@ -3700,6 +3697,7 @@ def _run_container(
     actual_working_dir = effective_working_dir
     actual_user = effective_user
     actual_groups = effective_groups
+    actual_stop_timeout = effective_stop_timeout
     actual_mounts: Any = normalized_mounts
     actual_devices: Any = devices
     if inspection is not None:
@@ -3713,6 +3711,9 @@ def _run_container(
         actual_environment = _image_environment(inspected_config)
         actual_working_dir = inspected_config.get("WorkingDir") or "/"
         actual_user = inspected_config.get("User") or ""
+        actual_stop_timeout = inspected_config.get("StopTimeout")
+        if actual_stop_timeout != effective_stop_timeout:
+            raise ValueError(f"inspected container stop timeout differs from the selected value: {actual_stop_timeout!r} != {effective_stop_timeout!r}")
         actual_groups = (inspection.get("HostConfig") or {}).get("GroupAdd") or []
         if actual_groups != effective_groups:
             raise ValueError(f"inspected container supplementary groups differ from the selected identity: {actual_groups} != {effective_groups}")
@@ -3797,6 +3798,7 @@ def _run_container(
         "container_environment": dict(sorted(actual_environment.items())),
         "container_working_dir": actual_working_dir,
         "container_user": actual_user,
+        "container_stop_timeout": actual_stop_timeout,
         "container_groups": actual_groups,
         "requested_mounts": normalized_mounts,
         "actual_mounts": actual_mounts,
