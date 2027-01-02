@@ -3267,11 +3267,16 @@ Client semantics follow the resolved library identity rather than the alias spel
 Request constructors resolve through the same canonical identity, including both
 cross-aliased spellings, so direct construction and prepare/send flows retain the
 originating library's query and request-object semantics. Stored constructor
-attributes take precedence over syntactic session and opener shortcuts. Concrete
-replacements supply their own constructor and client-parameter semantics, while
-fully resolved local callables continue through local-call return analysis.
-Canonical constructor fallback represents only unresolved stored alternatives and
-forms a conservative union with any concrete stored alternatives.
+attributes take precedence over syntactic session, opener, and non-HTTP
+constructor shortcuts. Concrete replacements supply their own constructor and
+client-parameter semantics, while fully resolved local callables continue through
+local-call return analysis. Mixed concrete constructors and local callables
+preserve both result alternatives without manufacturing an unknown result for an
+alternative already handled as a constructor. Stored `functools.partial` values
+use the ordinary synthetic partial-call composition, including bound positional
+and keyword parameters and client defaults. Canonical constructor fallback
+represents only genuinely unresolved stored alternatives and forms a conservative
+union with concrete constructor, local-call, and partial alternatives.
 Constructor assignments such as `s = requests.Session()` and
 `c = httpx.Client()` mark even abbreviated receivers as HTTP clients;
 `requests.sessions.Session`, imported constructor aliases, and annotated

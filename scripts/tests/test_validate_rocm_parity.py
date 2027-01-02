@@ -26591,6 +26591,150 @@ def test_http_request_constructor_attribute_shadow_uses_stored_callable(tmp_path
     assert {download["url"] for download in downloads} == {httpx_url, requests_url}
 
 
+def test_http_mixed_stored_constructor_preserves_local_call(tmp_path):
+    import httpx
+    import urllib.request
+
+    base = "https://example.com/a?old=1"
+    params = {"q": "x y"}
+    local_url = urllib.request.Request(base).full_url
+    httpx_url = str(httpx.Request("GET", base, params=params).url)
+    source = (
+        "import requests, httpx, urllib.request\n"
+        "def local_request(method, url, params=None):\n"
+        "    return urllib.request.Request(url)\n"
+        "requests.Request = httpx.Request if flag else local_request\n"
+        f"r = requests.Request('GET', {base!r}, params={params!r})\n"
+        "urllib.request.urlopen(r)\n"
+    )
+
+    _, downloads = _python_dynamic_inventory("fetch.py", source)
+    assert {download["url"] for download in downloads} == {local_url, httpx_url}
+    assert len(downloads) == 2
+    for replacement, expected in (("local_request", local_url), ("httpx.Request", httpx_url)):
+        single = source.replace("httpx.Request if flag else local_request", replacement)
+        _, downloads = _python_dynamic_inventory("fetch.py", single)
+        assert [download["url"] for download in downloads] == [expected]
+
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, [local_url])
+    with pytest.raises(ParityError, match=re.escape(f"missing offline input asset for {httpx_url}")):
+        _source_inventory(**arguments)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, [httpx_url])
+    with pytest.raises(ParityError, match=re.escape(f"missing offline input asset for {local_url}")):
+        _source_inventory(**arguments)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, [local_url, httpx_url])
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{url}" for url in (local_url, httpx_url)}
+
+
+@pytest.mark.parametrize(
+    ("replacement", "constructor_arguments", "call_arguments", "style"),
+    [
+        ("httpx.Client", "params={'q': 'x y'}", "", "httpx"),
+        ("requests.Session", "", ", params={'q': 'x y'}", "requests"),
+    ],
+)
+def test_http_non_http_constructor_attribute_uses_stored_library(tmp_path, replacement, constructor_arguments, call_arguments, style):
+    import httpx
+    import requests
+
+    base = "https://example.com/a?old=1"
+    params = {"q": "x y"}
+    httpx_url = str(httpx.Client(params=params).build_request("GET", base).url)
+    requests_url = requests.Request("GET", base, params=params).prepare().url
+    requests_plain_url = requests.Request("GET", base).prepare().url
+    expected = httpx_url if style == "httpx" else requests_url
+    other_library = requests_plain_url if style == "httpx" else httpx_url
+    source = (
+        "import queue, httpx, requests\n"
+        f"queue.Queue = {replacement}\n"
+        f"client = queue.Queue({constructor_arguments})\n"
+        f"client.get({base!r}{call_arguments})\n"
+    )
+
+    _, downloads = _python_dynamic_inventory("fetch.py", source)
+    assert [(download["url"], download["expression"]) for download in downloads] == [(expected, repr(base))]
+
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, [other_library])
+    with pytest.raises(ParityError, match=re.escape(f"missing offline input asset for {expected}")):
+        _source_inventory(**arguments)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, [expected])
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{expected}"}
+
+
+def test_http_stored_partial_constructors_preserve_library_identity(tmp_path):
+    import httpx
+    import requests
+
+    base = "https://example.com/a?old=1"
+    params = {"q": "x y"}
+    httpx_url = str(httpx.Client(params=params).build_request("GET", base).url)
+    requests_plain_url = requests.Request("GET", base).prepare().url
+    requests_params_url = requests.Request("GET", base, params=params).prepare().url
+    client_source = (
+        "import requests, httpx, functools\n"
+        f"requests.Session = functools.partial(httpx.Client, params={params!r})\n"
+        f"requests.Session().get({base!r})\n"
+    )
+    _, downloads = _python_dynamic_inventory("fetch.py", client_source)
+    assert [download["url"] for download in downloads] == [httpx_url]
+
+    client_root = tmp_path / "client"
+    client_root.mkdir()
+    arguments = _python_source_inventory_arguments(client_root, client_source)
+    arguments["offline_assets"] = _python_offline_assets(client_root, [requests_plain_url])
+    with pytest.raises(ParityError, match=re.escape(f"missing offline input asset for {httpx_url}")):
+        _source_inventory(**arguments)
+    arguments["offline_assets"] = _python_offline_assets(client_root, [httpx_url])
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{httpx_url}"}
+
+    mixed_client = client_source.replace("functools.partial(httpx.Client", "(functools.partial(httpx.Client")
+    mixed_client = mixed_client.replace(f"params={params!r})\n", f"params={params!r}) if flag else UNKNOWN)\n")
+    _, downloads = _python_dynamic_inventory("fetch.py", mixed_client)
+    assert {download["url"] for download in downloads} == {httpx_url, requests_plain_url}
+
+    request_source = (
+        "import requests, httpx, functools\n"
+        f"requests.Request = functools.partial(httpx.Request, 'GET', params={params!r})\n"
+        f"r = requests.Request({base!r})\n"
+        "httpx.Client().send(r)\n"
+    )
+    _, downloads = _python_dynamic_inventory("fetch.py", request_source)
+    assert [download["url"] for download in downloads] == [httpx_url]
+
+    request_root = tmp_path / "request"
+    request_root.mkdir()
+    arguments = _python_source_inventory_arguments(request_root, request_source)
+    arguments["offline_assets"] = _python_offline_assets(request_root, [requests_params_url])
+    with pytest.raises(ParityError, match=re.escape(f"missing offline input asset for {httpx_url}")):
+        _source_inventory(**arguments)
+    arguments["offline_assets"] = _python_offline_assets(request_root, [httpx_url])
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{httpx_url}"}
+
+    mixed_request = request_source.replace("functools.partial(httpx.Request, 'GET',", "functools.partial(httpx.Request,")
+    mixed_request = mixed_request.replace(f"r = requests.Request({base!r})", f"r = requests.Request('GET', {base!r})")
+    mixed_request = mixed_request.replace(f"params={params!r})\n", f"params={params!r}) if flag else UNKNOWN\n")
+    _, downloads = _python_dynamic_inventory("fetch.py", mixed_request)
+    assert {download["url"] for download in downloads} == {httpx_url, requests_plain_url}
+
+
 @pytest.mark.parametrize(
     ("binding", "receiver"),
     [("import requests as httpx", "httpx"), ("import httpx as requests", "requests")],

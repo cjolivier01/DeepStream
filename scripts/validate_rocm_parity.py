@@ -6852,11 +6852,12 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 else:
                     scope_values[key] = widen_recursive_value(value)
 
-    def local_call_value(node, constants):
+    def local_call_value(node, constants, handled_values=()):
         if not isinstance(node, python_ast.Call):
             return False, None
         local_calls.pop(node, None)
         values = value_possibilities(http_value(node.func, constants))
+        unhandled_values = values - set(handled_values)
         targets = {
             candidate[1] for candidate in values
             if python_value_marker(candidate, "python-callable")
@@ -6907,7 +6908,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             "open_keywords": open_keywords,
         }
         refresh_local_call_bindings()
-        unknown = len(targets) != len(values) or any(not python_value_marker(candidate, "python-callable") for candidate in values)
+        unknown = len(targets) != len(unhandled_values) or any(not python_value_marker(candidate, "python-callable") for candidate in unhandled_values)
         returns = []
         for target in targets:
             scope = deferred[target]["scope"]
@@ -7488,7 +7489,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
     def http_constructor(node: python_ast.AST, constants: ScopeState) -> set[tuple[str, str, str]]:
         if not isinstance(node, python_ast.Call):
             return set()
-        name = python_ast.unparse(node.func)
+        name = expression_text(node.func)
         found_stored = (
             isinstance(node.func, python_ast.Attribute)
             and read_location_values(location_for(node.func, constants), constants)[0]
@@ -7499,7 +7500,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if not found_stored and name in supported_constructors:
             receiver = node.func.value if isinstance(node.func, python_ast.Attribute) else node.func
             return set() if known_non_http_expression(receiver, constants) else {client_value(name, node, constants)}
-        if name in non_http_constructors:
+        if not found_stored and name in non_http_constructors:
             return {non_http_value}
         instances = set()
         for marker in http_constructor_references(node.func, constants):
@@ -7597,6 +7598,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             )
             return markers
 
+        if isinstance(node, EvaluatedExpression):
+            return constructor_values(node.value)
         if isinstance(node, python_ast.NamedExpr):
             return http_constructor_references(node.target, constants)
         if isinstance(node, python_ast.Name):
@@ -8044,7 +8047,38 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         )
         return True, value
 
-    def http_value(node: python_ast.AST, constants: ScopeState) -> Any:
+    def partial_invocation(node, partial, constants):
+        function = EvaluatedExpression(partial.function, partial.function_expression, partial.function_origin)
+        arguments = [EvaluatedExpression(value, expression, origin) for value, expression, origin in partial.arguments]
+        invocation_keyword_names = {keyword.arg for keyword in node.keywords if keyword.arg is not None}
+        for keyword in node.keywords:
+            if keyword.arg is not None:
+                continue
+            mapping_candidates = [
+                candidate for candidate in value_possibilities(http_value(keyword.value, constants))
+                if isinstance(candidate, MappingValue)
+            ]
+            candidate_keys = {key for candidate in mapping_candidates for key, _, _ in candidate.entries if isinstance(key, str)}
+            for key in candidate_keys:
+                if all(key in {entry_key for entry_key, _, _ in candidate.entries} for candidate in mapping_candidates):
+                    invocation_keyword_names.add(key)
+        keywords = [
+            python_ast.keyword(arg=name, value=EvaluatedExpression(value, expression, origin))
+            for name, value, expression, origin in partial.keywords if name not in invocation_keyword_names
+        ]
+        if partial.open_expression and partial.open_expression.startswith("**"):
+            keywords.append(python_ast.keyword(
+                arg=None, value=EvaluatedExpression(None, partial.open_expression[2:], None),
+            ))
+        synthetic = python_ast.Call(
+            func=function,
+            args=[*arguments, *node.args],
+            keywords=[*keywords, *node.keywords],
+        )
+        synthetic.partial_invocation = True
+        return synthetic
+
+    def http_value(node: python_ast.AST, constants: ScopeState, partial_depth=0) -> Any:
         if isinstance(node, EvaluatedExpression):
             return node.value
         if isinstance(node, python_ast.Constant) and not isinstance(node.value, str):
@@ -8062,9 +8096,26 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 return reaching_values(*huggingface_imports)
         if isinstance(node, python_ast.Call) and isinstance(node.func, python_ast.Attribute) and python_ast.unparse(node.func) in {*supported_constructors, *request_constructors} and known_non_http_expression(node.func.value, constants):
             return non_http_value
+        function_value = http_value(node.func, constants) if isinstance(node, python_ast.Call) else None
+        partials = partial_value_markers(function_value)
+        partial_results = []
+        if partials:
+            _fail(partial_depth < 16, f"nested Python partial analysis did not converge for {path}:{getattr(node, 'lineno', 0)}")
+            for partial in sorted(partials, key=repr):
+                synthetic = partial_invocation(node, partial, constants)
+                partial_results.append(http_value(synthetic, constants, partial_depth + 1))
+                if partial.open_expression and not partial.open_expression.startswith("**"):
+                    partial_results.append(None)
         constructors = http_constructor(node, constants)
-        if constructors:
-            return reaching_values(*constructors)
+        if constructors or partial_results:
+            values = [*constructors, *partial_results]
+            if any(python_value_marker(candidate, "python-callable") for candidate in value_possibilities(function_value)):
+                handled, local_value = local_call_value(
+                    node, constants, http_constructor_references(node.func, constants) | partials,
+                )
+                if handled:
+                    values.append(local_value)
+            return reaching_values(*values)
         if isinstance(node, python_ast.Name):
             value = name_value(node, constants)
             markers = http_named_markers(node, constants)
@@ -8348,34 +8399,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                         store_http_download(target, expression, None, outer_nodes)
                     if huggingface_markers:
                         continue
-                function = EvaluatedExpression(partial.function, partial.function_expression, partial.function_origin)
-                arguments = [EvaluatedExpression(value, expression, origin) for value, expression, origin in partial.arguments]
-                invocation_keyword_names = {keyword.arg for keyword in node.keywords if keyword.arg is not None}
-                for keyword in node.keywords:
-                    if keyword.arg is not None:
-                        continue
-                    mapping_candidates = [
-                        candidate for candidate in value_possibilities(http_value(keyword.value, constants))
-                        if isinstance(candidate, MappingValue)
-                    ]
-                    candidate_keys = {key for candidate in mapping_candidates for key, _, _ in candidate.entries if isinstance(key, str)}
-                    for key in candidate_keys:
-                        if all(key in {entry_key for entry_key, _, _ in candidate.entries} for candidate in mapping_candidates):
-                            invocation_keyword_names.add(key)
-                keywords = [
-                    python_ast.keyword(arg=name, value=EvaluatedExpression(value, expression, origin))
-                    for name, value, expression, origin in partial.keywords if name not in invocation_keyword_names
-                ]
-                if partial.open_expression and partial.open_expression.startswith("**"):
-                    keywords.append(python_ast.keyword(
-                        arg=None, value=EvaluatedExpression(None, partial.open_expression[2:], None),
-                    ))
-                synthetic = python_ast.Call(
-                    func=function,
-                    args=[*arguments, *node.args],
-                    keywords=[*keywords, *node.keywords],
-                )
-                synthetic.partial_invocation = True
+                synthetic = partial_invocation(node, partial, constants)
                 emit_call(synthetic, constants, target, partial_depth + 1)
             if len(partials) == len(value_possibilities(function_value)):
                 return
