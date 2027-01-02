@@ -64,7 +64,7 @@ _REQUIRED_SEALS = _F_SEAL_SEAL | _F_SEAL_WRITE | _F_SEAL_GROW | _F_SEAL_SHRINK
 
 
 def canonical_digest(value: Any) -> str:
-    payload = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    payload = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "surrogateescape")
     return "sha256:" + hashlib.sha256(payload).hexdigest()
 
 
@@ -82,7 +82,7 @@ def _write_json(path: Path, value: dict[str, Any]) -> str:
     payload = dict(value)
     payload.pop("record_digest", None)
     payload["record_digest"] = canonical_digest(payload)
-    path.write_text(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n")
+    path.write_text(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n")
     return file_digest(path)
 
 

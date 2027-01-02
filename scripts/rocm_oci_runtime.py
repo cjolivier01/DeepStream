@@ -72,7 +72,7 @@ def _write_record(path: Path, value: dict[str, Any]) -> dict[str, Any]:
     payload = dict(value)
     payload.pop("record_digest", None)
     payload["record_digest"] = canonical_digest(payload)
-    path.write_text(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n")
+    path.write_text(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n")
     return payload
 
 
@@ -2063,7 +2063,27 @@ def _mount_cache_lock(snapshot_root: Path, cache_digest: str):
             os.close(descriptor)
 
 
+def _validate_file_snapshot_independence(snapshot: Path, original: Path) -> None:
+    try:
+        details = snapshot.lstat()
+        if not stat.S_ISREG(details.st_mode) or details.st_nlink != 1:
+            raise ValueError("sealed file snapshot is not an independent regular file")
+        descriptor = os.open(snapshot, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            opened = os.fstat(descriptor)
+            if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or (opened.st_dev, opened.st_ino) != (details.st_dev, details.st_ino):
+                raise ValueError("sealed file snapshot is not an independent regular file")
+        finally:
+            os.close(descriptor)
+        if snapshot.samefile(original):
+            raise ValueError("sealed file snapshot aliases the original mutable source")
+    except (OSError, ValueError) as error:
+        raise ValueError(f"sealed file snapshot is not an independent regular file: {snapshot}") from error
+
+
 def _validate_mount_snapshot(source: Path, original_digest: str, snapshot: Path, identity_path: Path, source_is_directory: bool) -> None:
+    if not source_is_directory:
+        _validate_file_snapshot_independence(snapshot, source)
     try:
         identity = json.loads(identity_path.read_text())
         sealed_digest = _tree_identity(snapshot)[0] if source_is_directory else file_digest(snapshot)
@@ -2163,7 +2183,10 @@ def _normalize_mounts(
         unknown = set(mount) - {"source", "target", "read_only", "original_source", "original_source_digest", "sealed"}
         if unknown:
             raise ValueError(f"unknown bind mount fields: {sorted(unknown)}")
-        source = Path(str(mount["source"])).resolve(strict=True)
+        candidate = Path(str(mount["source"]))
+        if mount.get("sealed") is True and "original_source" in mount and candidate.is_file():
+            _validate_file_snapshot_independence(candidate, Path(str(mount["original_source"])))
+        source = candidate.resolve(strict=True)
         target = _container_path(str(mount["target"]), "bind mount target")
         read_only = mount.get("read_only", True)
         if not isinstance(read_only, bool):
@@ -2183,6 +2206,8 @@ def _normalize_mounts(
             source_digest = _tree_identity(source)[0]
         else:
             raise ValueError(f"bind mount source must be a regular file or directory: {source}")
+        if mount.get("sealed") is True and source_type == "file" and "original_source" in mount:
+            _validate_file_snapshot_independence(source, Path(str(mount["original_source"])))
         result.append({
             **{key: mount[key] for key in ("original_source", "original_source_digest", "sealed") if key in mount},
             "source": str(source),
@@ -2211,6 +2236,8 @@ def _assert_mounts_unchanged(mounts: Iterable[Mapping[str, Any]]) -> None:
             continue
         source = Path(str(mount["source"]))
         source_entries = None
+        if mount["source_type"] == "file" and mount.get("sealed") is True and "original_source" in mount:
+            _validate_file_snapshot_independence(source, Path(str(mount["original_source"])))
         if mount["source_type"] == "file":
             current = file_digest(source)
         else:

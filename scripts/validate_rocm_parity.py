@@ -46,7 +46,7 @@ from scripts.rocm_execution import ACTIVITY_DEVICE_SEARCH_PATHS, PROCESS_START_T
 from scripts.rocm_numerical import compute_metric, normalized_elementwise_error, validate_tensor_datatype
 from scripts.rocm_loader import DEFAULT_LIBRARY_PATHS, loader_dependencies, resolve_library
 from scripts.rocm_oci_evidence import _canonical_container_working_dir, _logical_layer_path, inspect_oci_layout
-from scripts.rocm_oci_runtime import _denial_observed, _docker_base_inspection_matches, _docker_container_not_found, _docker_digest_reference, _docker_entry_build_reference, _docker_import_changes, _docker_import_platform, _docker_onbuild_external_references, _docker_userns_remapping, _materialize_oci_rootfs, _original_directory_mount_entries_match, _prepare_oci_archive_layout, _probe_events, _rebuild_mount_delivery_entries, _sealed_context_tar_filter, _tree_identity, _validate_docker_oci_equivalence, _verify_userns_confinement, _write_mount_config_image_archive, _write_mount_image_archive, docker_external_image_references, docker_logical_instructions, docker_pin_build_definition, docker_stages, docker_syntax_references, docker_target_stage
+from scripts.rocm_oci_runtime import _denial_observed, _docker_base_inspection_matches, _docker_container_not_found, _docker_digest_reference, _docker_entry_build_reference, _docker_import_changes, _docker_import_platform, _docker_onbuild_external_references, _docker_userns_remapping, _materialize_oci_rootfs, _original_directory_mount_entries_match, _prepare_oci_archive_layout, _probe_events, _rebuild_mount_delivery_entries, _sealed_context_tar_filter, _tree_identity, _validate_docker_oci_equivalence, _validate_file_snapshot_independence, _verify_userns_confinement, _write_mount_config_image_archive, _write_mount_image_archive, docker_external_image_references, docker_logical_instructions, docker_pin_build_definition, docker_stages, docker_syntax_references, docker_target_stage
 from scripts.rocm_results import validate_class_scopes, validate_coverage, validate_result_manifest
 from scripts.rocm_profiler import MEMORY_PROFILER_FORMAT, MEMORY_PROFILER_PROTOCOL, memory_profiler_argv
 
@@ -94,7 +94,7 @@ def _fail(condition: bool, message: str) -> None:
 
 
 def _digest(value: Any) -> str:
-    encoded = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "surrogateescape")
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
@@ -2081,6 +2081,11 @@ def _check_oci_mount_identities(runtime: dict[str, Any]) -> None:
             continue
         source = Path(mount["source"])
         source_entries = None
+        if mount["source_type"] == "file" and mount.get("sealed") is True and mount.get("original_source") is not None:
+            try:
+                _validate_file_snapshot_independence(source, Path(mount["original_source"]))
+            except ValueError as error:
+                raise ParityError(str(error)) from error
         if mount["source_type"] == "file":
             identity = _file_digest(source)
         else:

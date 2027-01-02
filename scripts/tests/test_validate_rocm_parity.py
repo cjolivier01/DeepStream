@@ -14498,6 +14498,28 @@ def test_initial_mount_seal_rejects_copy_time_mutation_and_restore(tmp_path, mon
     assert payload.read_bytes() == original
 
 
+@pytest.mark.parametrize("replacement", ["symlink", "hardlink"])
+def test_cached_file_alias_is_rejected_at_seal_normalize_and_independent_checks(tmp_path, replacement):
+    source = tmp_path / "source"
+    source.write_bytes(b"original mutable payload\n")
+    sealed_mount = oci_runtime_module._seal_directory_mounts([{"source": str(source), "target": "/payload", "read_only": True}], tmp_path)[0]
+    mount = oci_runtime_module._normalize_mounts([sealed_mount])[0]
+    snapshot = Path(mount["source"])
+    snapshot.unlink()
+    if replacement == "symlink":
+        snapshot.symlink_to(source)
+    else:
+        os.link(source, snapshot)
+    with pytest.raises(ValueError, match="independent regular file|aliases the original mutable source"):
+        oci_runtime_module._seal_directory_mounts([{"source": str(source), "target": "/payload", "read_only": True}], tmp_path)
+    with pytest.raises(ValueError, match="independent regular file|aliases the original mutable source"):
+        oci_runtime_module._normalize_mounts([sealed_mount])
+    with pytest.raises(ValueError, match="independent regular file|aliases the original mutable source"):
+        oci_runtime_module._assert_mounts_unchanged([mount])
+    with pytest.raises(ParityError, match="independent regular file|aliases the original mutable source"):
+        _check_oci_mount_identities({"requested_mounts": [mount]})
+
+
 def test_non_utf8_mount_sources_seal_reuse_separate_and_deliver(tmp_path):
     for ordinary in ({"path": "ordinary"}, {"path": "\u00ff"}):
         assert oci_runtime_module._tree_canonical_digest(ordinary) == canonical_digest(ordinary)
@@ -14569,6 +14591,107 @@ def test_non_utf8_mount_sources_seal_reuse_separate_and_deliver(tmp_path):
         os.utime(original, ns=(original_timestamp, original_timestamp))
         oci_runtime_module._assert_mounts_unchanged(first)
         _check_oci_mount_identities({"requested_mounts": first})
+
+
+def test_non_utf8_mount_sources_survive_oci_execution_serialization(tmp_path):
+    context = tmp_path / "context"
+    context.mkdir()
+    application = context / "worker"
+    application.write_bytes(_static_app_fixture("amd"))
+    application.chmod(0o755)
+    (context / "Dockerfile").write_text("FROM scratch\nCOPY worker /worker\n")
+    reference = f"parity-non-utf8-oci:{hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16]}"
+    build = build_image_classic(
+        context_path=context, definition_path=context / "Dockerfile",
+        output_archive=tmp_path / "image.tar", output_layout=tmp_path / "layout",
+        evidence_root=tmp_path, execution_id="non-utf8-oci-image", acceptance_run_id="acceptance",
+        parent_execution_id="driver", environment={"PATH": "/usr/bin:/bin"},
+        image_reference=reference, image_id="non-utf8-oci-image", source_commit=COMMIT, source_tree_digest=DIGEST,
+    )
+    state_path = tmp_path / "shim-state.json"
+    shim = tmp_path / "docker-shim"
+    shim.write_text(
+        "#!/usr/bin/python3\n"
+        "import base64,json,os,sys\n"
+        f"state_path={str(state_path)!r}\n"
+        "container_id='a'*64\n"
+        "def emit(document):\n"
+        "    print(json.dumps(document,sort_keys=True,separators=(',',':'),ensure_ascii=True))\n"
+        "def load():\n"
+        "    with open(state_path,encoding='utf-8') as stream:\n"
+        "        return json.load(stream)\n"
+        "if sys.argv[1:2]==['run']:\n"
+        "    arguments=sys.argv[2:]\n"
+        "    image_index=next(index for index,value in enumerate(arguments) if value.startswith('sha256:'))\n"
+        "    image=arguments[image_index]\n"
+        "    command=arguments[image_index+1:]\n"
+        "    def values(flag):\n"
+        "        return [arguments[index+1] for index,value in enumerate(arguments[:image_index]) if value==flag]\n"
+        "    cidfile=values('--cidfile')[0]\n"
+        "    environment=values('--env')\n"
+        "    workdir=values('--workdir')\n"
+        "    user=values('--user')\n"
+        "    timeout=values('--stop-timeout')\n"
+        "    groups=values('--group-add')\n"
+        "    devices=[{'PathOnHost':value.split(':',1)[0],'PathInContainer':value.split(':',1)[1],'CgroupPermissions':'rwm'} for value in values('--device')]\n"
+        "    inspection={\n"
+        "        'Id':container_id,'Image':image,'Path':command[0],'Args':command[1:],\n"
+        "        'Config':{'Env':environment,'WorkingDir':workdir[0] if workdir else '/','User':user[0] if user else '',**({'StopTimeout':int(timeout[0])} if timeout else {})},\n"
+        "        'HostConfig':{\n"
+        "            'NetworkMode':'none','ReadonlyRootfs':True,'Privileged':False,'CapAdd':None,'CapDrop':['ALL'],\n"
+        "            'SecurityOpt':['no-new-privileges'],'GroupAdd':groups,'Devices':devices,'DeviceRequests':None,'Tmpfs':None,\n"
+        "            'PidMode':'','IpcMode':'private','UTSMode':'','UsernsMode':'','CgroupnsMode':'private','Runtime':'runc',\n"
+        "        },\n"
+        "        'State':{'Pid':os.getppid(),'Status':'running','ExitCode':0},'Mounts':[],\n"
+        "    }\n"
+        "    with open(state_path,'w',encoding='utf-8') as stream:\n"
+        "        json.dump(inspection,stream,sort_keys=True,separators=(',',':'),ensure_ascii=True)\n"
+        "    with open(cidfile,'w',encoding='utf-8') as stream:\n"
+        "        stream.write(container_id+'\\n')\n"
+        "    emit({'argv_base64':[base64.b64encode(os.fsencode(value)).decode('ascii') for value in sys.argv[1:]]})\n"
+        "elif sys.argv[1:3]==['container','inspect']:\n"
+        "    if not os.path.exists(state_path):\n"
+        "        sys.stderr.write('No such container: '+sys.argv[3]+'\\n')\n"
+        "        raise SystemExit(1)\n"
+        "    emit([load()])\n"
+        "elif sys.argv[1:2]==['rm'] and sys.argv[-1]==container_id:\n"
+        "    if os.path.exists(state_path):\n"
+        "        os.unlink(state_path)\n"
+        "else:\n"
+        "    os.execv('/usr/bin/docker',['/usr/bin/docker',*sys.argv[1:]])\n"
+    )
+    shim.chmod(0o755)
+    root = os.fsencode(tmp_path)
+    file_source = root + b"/mount-\xff-file"
+    directory_source = root + b"/mount-\xff-directory"
+    with open(file_source, "wb") as stream:
+        stream.write(b"non-UTF-8 file payload\n")
+    os.mkdir(directory_source)
+    with open(directory_source + b"/payload-\xff", "wb") as stream:
+        stream.write(b"non-UTF-8 directory payload\n")
+    result = run_container(
+        image=reference, evidence_root=tmp_path, execution_id="non-utf8-oci-run",
+        acceptance_run_id="acceptance", parent_execution_id="driver", docker=str(shim),
+        command=["/worker", os.fsdecode(b"argument-\xff")], working_dir="/", user=f"{os.getuid()}:{os.getgid()}",
+        stop_timeout=17, rocm_devices=True,
+        mounts=[
+            {"source": os.fsdecode(file_source), "target": "/file", "read_only": True},
+            {"source": os.fsdecode(directory_source), "target": "/directory", "read_only": True},
+        ],
+        image_manifest_digest=build["image_manifest_digest"], image_config_digest=build["image_config_digest"],
+        image_archive=Path(build["oci_archive_path"]), environment={"PATH": "/usr/bin:/bin"},
+        source_commit=COMMIT, source_tree_digest=DIGEST, require_success=True,
+    )
+    output = json.loads(Path(result["in_container_output"]["stdout_path"]).read_text())
+    raw_arguments = [base64.b64decode(value) for value in output["argv_base64"]]
+    assert b"argument-\xff" in raw_arguments
+    assert result["host_argv"][0] == str(shim)
+    assert result["container_stop_timeout"] == 17
+    validate_execution_record(result["execution"], acceptance_run_id="acceptance", parent_execution_id="driver", require_success=False)
+    persisted = json.loads(Path(result["record_path"]).read_text())
+    assert persisted == result
+    assert {mount["original_source"] for mount in result["requested_mounts"]} == {os.fsdecode(file_source), os.fsdecode(directory_source)}
+    _check_oci_runtime_evidence(result, "acceptance", {str(shim), str(Path("/usr/bin/python3").resolve())})
 
 
 def test_concurrent_thread_sealers_publish_one_validated_snapshot(tmp_path, monkeypatch):

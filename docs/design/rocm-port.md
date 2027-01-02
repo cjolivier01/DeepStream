@@ -3033,12 +3033,20 @@ nanoseconds; unaffected original archive members and nested/hardlink semantics
 are preserved. Host writes to the original or sealed mount therefore cannot
 alter container reads, even when restored before exit and validation. Initial
 directory sealing uses an inode-to-destination mapping that preserves every
-hardlink group before calculating identity. Snapshot cache keys combine the
-content/tree digest with the canonical original source path, while each identity
-record still binds `original_source`, its digest, and the sealed digest. Cache
+hardlink group before calculating identity. Cached file snapshots must be
+regular single-link files independent of the original mutable source: symlink,
+hardlink, and same-file aliases are rejected with `lstat` and `O_NOFOLLOW` during
+publication, reuse, normalization, post-run checks, and independent validation.
+Legitimate hardlinks inside directory snapshots remain preserved. Snapshot cache
+keys combine the content/tree digest with the canonical original source path,
+while each identity record still binds `original_source`, its digest, and the
+sealed digest. Cache
 hashing uses the ASCII digest, a NUL separator, and `os.fsencode` on the source;
 tree-identity JSON hashing also encodes with reversible `surrogateescape`, so
 non-UTF-8 bytes remain valid and unambiguous without changing UTF-8 identities.
+Execution invocation/terminal and OCI record digests use the same reversible
+encoding, while persisted JSON escapes surrogates (`ensure_ascii=True`) so
+`read_text` and `json.loads` recover the original surrogateescaped paths.
 A per-key `fcntl` lock serializes check, creation, validation, and publication
 across threads and processes. Incomplete generations are discarded and rebuilt,
 while invalid complete identity records raise explicit cache-integrity errors.
