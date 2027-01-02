@@ -91,6 +91,7 @@ from scripts.validate_rocm_parity import (
     _check_mount_construction_entries,
     _check_mount_delivery_timestamps,
     _check_mount_import_platform,
+    _check_mount_roundtrip_platform,
     _mount_image_config_matches,
     _mount_image_platform,
     _check_host_driver_confinement_record,
@@ -14710,7 +14711,11 @@ def test_read_only_file_mount_uses_sealed_snapshot_during_mutation(tmp_path):
     payload.write_bytes(original)
     control = tmp_path / "control"
     control.mkdir()
-    sealed_payload = tmp_path / ".sealed-mounts" / f"{hashlib.sha256(original).hexdigest()}.file"
+    expected_digest = "sha256:" + hashlib.sha256(original).hexdigest()
+    cache_digest = hashlib.sha256(f"{expected_digest}\0{payload}".encode()).hexdigest()
+    sealed_payload = tmp_path / ".sealed-mounts" / f"{cache_digest}.file"
+    oci_runtime_module._seal_directory_mounts([{"source": str(payload), "target": "/payload", "read_only": True}], tmp_path)
+    sealed_timestamp = sealed_payload.stat().st_mtime_ns
     writer_error = []
 
     def mutate_and_restore():
@@ -14735,6 +14740,7 @@ def test_read_only_file_mount_uses_sealed_snapshot_during_mutation(tmp_path):
         finally:
             payload.write_bytes(original)
             sealed_payload.write_bytes(original)
+            os.utime(sealed_payload, ns=(sealed_timestamp, sealed_timestamp))
 
     writer = threading.Thread(target=mutate_and_restore)
     writer.start()
@@ -14755,7 +14761,6 @@ def test_read_only_file_mount_uses_sealed_snapshot_during_mutation(tmp_path):
     assert (control / "observed").read_bytes() == original
     assert Path(result["in_container_output"]["stdout_path"]).read_bytes() == original
     mount = result["requested_mounts"][0]
-    expected_digest = "sha256:" + hashlib.sha256(original).hexdigest()
     assert mount["sealed"] is True and mount["original_source"] == str(payload)
     assert mount["source"] != str(payload) and mount["source_digest"] == mount["original_source_digest"] == expected_digest
     identity = json.loads(Path(mount["source"] + ".json").read_text())
@@ -15048,11 +15053,12 @@ def test_mount_delivery_preserves_original_platform_through_import_and_config_ar
     with tarfile.open(rootfs, "w"):
         pass
     identity = hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16]
+    seed_reference = f"parity-platform-seed:{identity}"
     original_reference = f"parity-platform-original:{identity}"
     imported_reference = f"parity-platform-imported:{identity}"
     amd_reference = f"parity-platform-amd:{identity}"
     derived_reference = f"parity-platform-derived:{identity}"
-    references = [original_reference, imported_reference, amd_reference, derived_reference]
+    references = [seed_reference, original_reference, imported_reference, amd_reference, derived_reference]
 
     def inspect(reference):
         return json.loads(subprocess.run(
@@ -15060,54 +15066,72 @@ def test_mount_delivery_preserves_original_platform_through_import_and_config_ar
             check=True, capture_output=True, text=True,
         ).stdout)
 
+    def read_config(path):
+        with tarfile.open(path, "r:*") as archive:
+            manifest = json.loads(archive.extractfile("manifest.json").read())
+            return json.loads(archive.extractfile(manifest[0]["Config"]).read())
+
     try:
-        subprocess.run([
-            "/usr/bin/docker", "import", "--platform", "linux/arm64/v8", str(rootfs), original_reference,
-        ], check=True, capture_output=True)
+        subprocess.run(["/usr/bin/docker", "import", "--platform", "linux/arm64/v8", str(rootfs), seed_reference], check=True, capture_output=True)
+        seed = inspect(seed_reference)
+        original_oci_path = tmp_path / "original-platform.tar"
+        original_oci_config = {
+            "architecture": "arm64", "os": "linux", "variant": "v8",
+            "os.version": "review-os-version", "os.features": ["feature-a", "feature-b"],
+        }
+        oci_runtime_module._write_mount_config_image_archive(
+            rootfs, original_reference, seed, seed, original_oci_config, seed.get("Config") or {}, original_oci_path,
+        )
+        original_oci_config = read_config(original_oci_path)
+        subprocess.run(["/usr/bin/docker", "load", "--input", str(original_oci_path)], check=True, capture_output=True)
         original = inspect(original_reference)
         assert original["Architecture"] == "arm64" and original["Os"] == "linux" and original["Variant"] == "v8"
+        assert original["OsVersion"] == "review-os-version"
+        assert "OSVersion" not in original and "OSFeatures" not in original
+
         subprocess.run([
-            "/usr/bin/docker", "import", *oci_runtime_module._docker_import_platform(original), str(rootfs), imported_reference,
+            "/usr/bin/docker", "import", *oci_runtime_module._docker_import_platform(original, original_oci_config), str(rootfs), imported_reference,
         ], check=True, capture_output=True)
         imported = inspect(imported_reference)
-        oci_runtime_module._validate_mount_import_platform(original, imported)
-        _check_mount_import_platform(original, imported)
+        oci_runtime_module._validate_mount_import_platform(original, imported, original_oci_config)
+        _check_mount_import_platform(original, imported, original_oci_config)
 
         subprocess.run(["/usr/bin/docker", "import", "--platform", "linux/amd64", str(rootfs), amd_reference], check=True, capture_output=True)
         amd_intermediate = inspect(amd_reference)
         with pytest.raises(ValueError, match="platform mismatch: architecture 'arm64' != 'amd64'"):
-            oci_runtime_module._validate_mount_import_platform(original, amd_intermediate)
+            oci_runtime_module._validate_mount_import_platform(original, amd_intermediate, original_oci_config)
         with pytest.raises(ParityError, match="imported platform mismatch: architecture 'arm64' != 'amd64'"):
-            _check_mount_import_platform(original, amd_intermediate)
+            _check_mount_import_platform(original, amd_intermediate, original_oci_config)
         with pytest.raises(ValueError, match="platform mismatch: architecture 'arm64' != 'amd64'"):
             oci_runtime_module._write_mount_config_image_archive(
-                rootfs, derived_reference, amd_intermediate, original, original.get("Config") or {}, tmp_path / "mismatch.tar",
+                rootfs, derived_reference, amd_intermediate, original, original_oci_config, original.get("Config") or {}, tmp_path / "mismatch.tar",
             )
-
-        original_with_os_fields = {
-            **original,
-            "OSVersion": "review-os-version",
-            "OSFeatures": ["feature-a", "feature-b"],
-        }
-        os_fields_path = tmp_path / "platform-os-fields.tar"
-        oci_runtime_module._write_mount_config_image_archive(
-            rootfs, derived_reference + "-os-fields", imported, original_with_os_fields, original.get("Config") or {}, os_fields_path,
-        )
-        with tarfile.open(os_fields_path, "r:*") as config_archive:
-            manifest = json.loads(config_archive.extractfile("manifest.json").read())
-            document = json.loads(config_archive.extractfile(manifest[0]["Config"]).read())
-        for key, value in oci_runtime_module._mount_image_platform(original_with_os_fields).items():
-            assert document[key] == value, key
 
         archive_path = tmp_path / "platform-image.tar"
         archive = oci_runtime_module._write_mount_config_image_archive(
-            rootfs, derived_reference, imported, original, original.get("Config") or {}, archive_path,
+            rootfs, derived_reference, imported, original, original_oci_config, original.get("Config") or {}, archive_path,
         )
         subprocess.run(["/usr/bin/docker", "load", "--input", str(archive_path)], check=True, capture_output=True)
         derived = inspect(archive["config_digest"])
-        assert _mount_image_platform(derived) == _mount_image_platform(original)
+        assert derived["OsVersion"] == "review-os-version"
+        saved_path = tmp_path / "platform-saved.tar"
+        subprocess.run(["/usr/bin/docker", "image", "save", "--output", str(saved_path), archive["config_digest"]], check=True, capture_output=True)
+        saved_oci_config = read_config(saved_path)
+        for key in ("architecture", "os", "variant", "os.version", "os.features"):
+            assert saved_oci_config[key] == original_oci_config[key], key
         assert derived["Config"] == original["Config"]
         assert derived["RootFS"]["Layers"] == imported["RootFS"]["Layers"] == [oci_runtime_module.file_digest(rootfs)]
+        oci_runtime_module._validate_mount_roundtrip_platform(original_oci_config, derived, saved_oci_config)
+        _check_mount_roundtrip_platform(original_oci_config, derived, saved_oci_config)
+        assert oci_runtime_module._mount_image_platform(derived, saved_oci_config) == _mount_image_platform(derived, saved_oci_config)
+
+        with pytest.raises(ValueError, match="loaded os.version mismatch"):
+            oci_runtime_module._validate_mount_roundtrip_platform(original_oci_config, {**derived, "OsVersion": None}, saved_oci_config)
+        removed_features = {key: value for key, value in saved_oci_config.items() if key != "os.features"}
+        with pytest.raises(ValueError, match="saved platform mismatch: os.features"):
+            oci_runtime_module._validate_mount_roundtrip_platform(original_oci_config, derived, removed_features)
+        with pytest.raises(ParityError, match="saved platform mismatch: os.features"):
+            _check_mount_roundtrip_platform(original_oci_config, derived, {**saved_oci_config, "os.features": ["forged"]})
     finally:
         for reference in references:
             subprocess.run(["/usr/bin/docker", "image", "rm", reference], check=False, capture_output=True)
@@ -15214,7 +15238,7 @@ def test_derived_mount_image_preserves_complete_config_and_container_stop_timeou
     stop_archive_path = tmp_path / "complete-config-stop-timeout.tar"
     stop_archive = oci_runtime_module._write_mount_config_image_archive(
         Path(delivery["derived_rootfs_path"]), delivery["derived_reference"] + "-stop-timeout",
-        delivery["imported_image_inspection"], result["image_inspection"], {**original_config, "StopTimeout": 17}, stop_archive_path,
+        delivery["imported_image_inspection"], result["image_inspection"], result["archive_inspection"]["inspection"]["config"], {**original_config, "StopTimeout": 17}, stop_archive_path,
     )
     with tarfile.open(stop_archive_path, "r:*") as archive:
         manifest = json.loads(archive.extractfile("manifest.json").read())
@@ -15339,6 +15363,137 @@ def test_mount_archive_preserves_original_and_mounted_hardlinks_with_exact_pax_m
         oci_runtime_module._write_mount_image_archive(original, forged, {"rootfs_entries": []}, tmp_path / "forged.tar")
     with pytest.raises(ParityError, match="sealed-source/construction-metadata mismatch"):
         _check_mount_construction_entries(forged)
+
+
+@pytest.mark.parametrize("nested_order", ["nested-file-first", "nested-file-last"])
+def test_repeated_and_distinct_mount_sources_preserve_hardlink_identity(tmp_path, nested_order):
+    context = tmp_path / "context"
+    context.mkdir()
+    (context / "worker.c").write_text(
+        "#include <sys/stat.h>\n#include <unistd.h>\n#include <stdio.h>\n"
+        "static int emit(const char *path) {\n"
+        "    struct stat details;\n"
+        "    if (stat(path, &details) != 0) return 1;\n"
+        "    char buffer[256];\n"
+        "    int length = snprintf(buffer, sizeof(buffer), \"%s:%llu:%llu\\n\", path, (unsigned long long)details.st_ino, (unsigned long long)details.st_nlink);\n"
+        "    if (length <= 0 || (size_t)length >= sizeof(buffer)) return 2;\n"
+        "    return write(STDOUT_FILENO, buffer, (size_t)length) == length ? 0 : 3;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    const char *paths[] = {\"/dir-a/first\",\"/dir-a/second\",\"/dir-b/first\",\"/dir-b/second\",\"/file-a\",\"/file-b\",\"/other-file\",\"/other-dir/first\",\"/other-dir/second\"};\n"
+        "    for (unsigned int index = 0; index < sizeof(paths) / sizeof(paths[0]); ++index) if (emit(paths[index]) != 0) return (int)index + 1;\n"
+        "    return 0;\n"
+        "}\n"
+    )
+    subprocess.run(["/usr/bin/cc", "-static", "-O2", str(context / "worker.c"), "-o", str(context / "worker")], check=True, capture_output=True)
+    (context / "worker").chmod(0o755)
+    (context / "Dockerfile").write_text("FROM scratch\nCOPY worker /worker\n")
+    reference = f"parity-repeated-mounts-{nested_order}:{hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16]}"
+    build = build_image_classic(
+        context_path=context, definition_path=context / "Dockerfile",
+        output_archive=tmp_path / "image.tar", output_layout=tmp_path / "layout",
+        evidence_root=tmp_path, execution_id=f"repeated-mount-image-{nested_order}", acceptance_run_id="acceptance",
+        parent_execution_id="driver", environment={"PATH": "/usr/bin:/bin"},
+        image_reference=reference, image_id=f"repeated-mount-image-{nested_order}", source_commit=COMMIT, source_tree_digest=DIGEST,
+    )
+    timestamp_ns = 1_700_000_000_123_456_789
+    directory = tmp_path / "directory"
+    other_directory = tmp_path / "other-directory"
+    for root in (directory, other_directory):
+        root.mkdir()
+        (root / "first").write_bytes(b"directory hardlink payload\n")
+        os.link(root / "first", root / "second")
+    single = tmp_path / "single"
+    unrelated = tmp_path / "unrelated"
+    for path in (single, unrelated):
+        path.write_bytes(b"single file payload\n")
+    for path in (directory, other_directory, directory / "first", directory / "second", other_directory / "first", other_directory / "second", single, unrelated):
+        os.utime(path, ns=(timestamp_ns, timestamp_ns))
+    nested = {"source": str(single), "target": "/dir-a/first", "read_only": True}
+    directories = [
+        {"source": str(directory), "target": "/dir-a", "read_only": True},
+        {"source": str(directory), "target": "/dir-b", "read_only": True},
+    ]
+    remaining = [
+        {"source": str(single), "target": "/file-a", "read_only": True},
+        {"source": str(single), "target": "/file-b", "read_only": True},
+        {"source": str(unrelated), "target": "/other-file", "read_only": True},
+        {"source": str(other_directory), "target": "/other-dir", "read_only": True},
+    ]
+    mounts = [nested, *directories, *remaining] if nested_order == "nested-file-first" else [*directories, nested, *remaining]
+    result = run_container(
+        image=reference, evidence_root=tmp_path, execution_id=f"repeated-mount-run-{nested_order}",
+        acceptance_run_id="acceptance", parent_execution_id="driver",
+        command=["/worker"], working_dir="/", user=f"{os.getuid()}:{os.getgid()}", rocm_devices=True,
+        mounts=mounts, image_manifest_digest=build["image_manifest_digest"], image_config_digest=build["image_config_digest"],
+        image_archive=Path(build["oci_archive_path"]), environment={"PATH": "/usr/bin:/bin"},
+        source_commit=COMMIT, source_tree_digest=DIGEST, require_success=True,
+    )
+    directory_group = ["/dir-a/first", "/dir-a/second", "/dir-b/first", "/dir-b/second"] if nested_order == "nested-file-first" else ["/dir-a/second", "/dir-b/first", "/dir-b/second"]
+    single_group = ["/file-a", "/file-b"] if nested_order == "nested-file-first" else ["/dir-a/first", "/file-a", "/file-b"]
+    expected_counts = {**{path: len(directory_group) for path in directory_group}, **{path: len(single_group) for path in single_group}}
+    observed = {}
+    for line in Path(result["in_container_output"]["stdout_path"]).read_text().splitlines():
+        path, inode, links = line.rsplit(":", 2)
+        observed[path] = int(inode), int(links)
+    for paths in (directory_group, single_group):
+        assert len({observed[path][0] for path in paths}) == 1
+        for path in paths:
+            assert observed[path][1] == expected_counts[path]
+    assert observed["/other-file"][1] == 1
+    assert observed["/other-file"][0] != observed[single_group[0]][0]
+    assert observed["/other-dir/first"] == observed["/other-dir/second"]
+    assert observed["/other-dir/first"][1] == 2
+    assert observed["/other-dir/first"][0] != observed[directory_group[0]][0]
+
+    delivery = result["mount_delivery"]
+    directory_canonical = directory_group[0]
+    single_canonical = single_group[0]
+    with tarfile.open(delivery["derived_rootfs_path"], "r:*") as archive:
+        for paths, canonical in ((directory_group, directory_canonical), (single_group, single_canonical)):
+            for path in paths:
+                member = archive.getmember(path.lstrip("/"))
+                if path == canonical:
+                    assert member.isfile()
+                else:
+                    assert member.islnk() and member.linkname == canonical.lstrip("/")
+        assert archive.getmember("other-file").isfile()
+        assert archive.getmember("other-dir/first").isfile()
+        assert archive.getmember("other-dir/second").islnk() and archive.getmember("other-dir/second").linkname == "other-dir/first"
+    by_original = {}
+    for mount in result["requested_mounts"]:
+        by_original.setdefault(mount["original_source"], []).append(mount)
+    assert len(by_original[str(directory)]) == 2 and len({mount["source"] for mount in by_original[str(directory)]}) == 1
+    assert len(by_original[str(single)]) == 3 and len({mount["source"] for mount in by_original[str(single)]}) == 1
+    assert by_original[str(directory)][0]["source"] != by_original[str(other_directory)][0]["source"]
+    assert by_original[str(single)][0]["source"] != by_original[str(unrelated)][0]["source"]
+    assert by_original[str(directory)][0]["source_digest"] == by_original[str(other_directory)][0]["source_digest"]
+    assert by_original[str(single)][0]["source_digest"] == by_original[str(unrelated)][0]["source_digest"]
+    _check_oci_runtime_evidence(result, "acceptance", {result["runtime_identity"]["docker_cli_path"]})
+
+    for original in (single, unrelated, directory / "first", other_directory / "first"):
+        original_bytes = original.read_bytes()
+        sealed = Path(by_original[str(original.parent if original.parent != tmp_path else original)][0]["source"])
+        sealed_file = sealed if sealed.is_file() else sealed / "first"
+        timestamp = sealed_file.stat().st_mtime_ns
+        original.write_bytes(b"tampered original source\n")
+        with pytest.raises(ValueError):
+            oci_runtime_module._assert_mounts_unchanged(result["requested_mounts"])
+        with pytest.raises(ParityError):
+            _check_oci_mount_identities(result)
+        original.write_bytes(original_bytes)
+        os.utime(original, ns=(timestamp, timestamp))
+        oci_runtime_module._assert_mounts_unchanged(result["requested_mounts"])
+        _check_oci_mount_identities(result)
+
+
+def test_linker_aliases_share_a_validated_sealed_source(tmp_path):
+    mounts = oci_runtime_module._normalize_mounts(oci_runtime_module._seal_directory_mounts([
+        {"source": "/usr/bin/ld.bfd", "target": "/ld-alias", "read_only": True},
+        {"source": "/usr/bin/x86_64-linux-gnu-ld.bfd", "target": "/ld-canonical", "read_only": True},
+    ], tmp_path))
+    assert mounts[0]["original_source"] == mounts[1]["original_source"] == "/usr/bin/x86_64-linux-gnu-ld.bfd"
+    assert mounts[0]["source"] == mounts[1]["source"]
 
 
 @pytest.mark.parametrize("mtime_ns,expected_seconds,expected_pax", [

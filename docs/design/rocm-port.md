@@ -2965,10 +2965,12 @@ complete original image Config and the inspected import result, avoiding
 Dockerfile reparse ambiguity. Every mount import passes the original
 `--platform os/architecture[/variant]`; the intermediate inspection must match
 those fields rather than silently substituting the daemon-native platform. The
-final archive and loaded image preserve original architecture, os, variant, and
-applicable `os.version`/`os.features` metadata, with independent intermediate
-and final comparisons. An arm64/v8 original paired with an amd64 intermediate
-fails. The final loaded image Config must equal the complete original Config,
+authenticated original OCI config supplies `os.version` and `os.features`.
+Loaded Docker inspection must expose the exact original `OsVersion`, while the
+saved OCI config must preserve both `os.version` and `os.features`; a missing or
+forged required field fails instead of being filled from the original record.
+Architecture/os/variant checks still apply to the intermediate and final
+images. An arm64/v8 original paired with an amd64 intermediate fails. The final loaded image Config must equal the complete original Config,
 including healthchecks, `OnBuild`, labels, working directory, entrypoint/cmd,
 environment, and every other field, with `StopTimeout` as the sole intended
 omission caused by Docker load. Healthcheck preservation includes `StartPeriod`,
@@ -2984,9 +2986,16 @@ nanoseconds; unaffected original archive members and nested/hardlink semantics
 are preserved. Host writes to the original or sealed mount therefore cannot
 alter container reads, even when restored before exit and validation. Initial
 directory sealing uses an inode-to-destination mapping that preserves every
-hardlink group before calculating identity. Initial sealing requires the
-original file digest or directory tree identity to equal the sealed identity,
-catching copy-time mutation. Post-run and independent
+hardlink group before calculating identity. Snapshot cache keys combine the
+content/tree digest with the canonical original source path, while each identity
+record still binds `original_source`, its digest, and the sealed digest.
+Distinct same-content files or directory trees therefore receive independent
+snapshots, whereas repeated mounts of one canonical source reuse them. Archive
+construction groups every file by canonical original source, sealed digest, and
+canonical relative file or hardlink group, preserving cross-target links and
+request-order shadowing without equating unrelated same-content sources.
+Initial sealing requires the original file digest or directory tree identity to
+equal the sealed identity, catching copy-time mutation. Post-run and independent
 validation still recompute both the sealed snapshot and the original file or
 complete original directory tree, covering permanent changes and mutations
 observed before a later restore. Every directory entry and the root metadata

@@ -2042,12 +2042,14 @@ def _seal_directory_mounts(mounts: Iterable[Mapping[str, Any]], evidence_root: P
             raise ValueError(f"sealed mount destination is inside the source directory: {source}")
         if source_is_directory:
             original_digest = _tree_identity(source)[0]
-            snapshot = snapshot_root / original_digest.removeprefix("sha256:")
-            identity_path = snapshot_root / f"{original_digest.removeprefix('sha256:')}.json"
+            cache_digest = hashlib.sha256(f"{original_digest}\0{source}".encode()).hexdigest()
+            snapshot = snapshot_root / cache_digest
+            identity_path = snapshot_root / f"{cache_digest}.json"
         else:
             original_digest = file_digest(source)
-            snapshot = snapshot_root / f"{original_digest.removeprefix('sha256:')}.file"
-            identity_path = snapshot_root / f"{original_digest.removeprefix('sha256:')}.file.json"
+            cache_digest = hashlib.sha256(f"{original_digest}\0{source}".encode()).hexdigest()
+            snapshot = snapshot_root / f"{cache_digest}.file"
+            identity_path = snapshot_root / f"{cache_digest}.file.json"
         if snapshot.exists() or identity_path.exists():
             identity = json.loads(identity_path.read_text())
             sealed_digest = _tree_identity(snapshot)[0] if source_is_directory else file_digest(snapshot)
@@ -2988,21 +2990,26 @@ _MOUNT_PLATFORM_FIELDS = {
     "Architecture": "architecture",
     "Os": "os",
     "Variant": "variant",
-    "OSVersion": "os.version",
-    "OSFeatures": "os.features",
+    "OsVersion": "os.version",
 }
 
 
-def _mount_image_platform(inspection: Mapping[str, Any]) -> dict[str, Any]:
-    return {
+def _mount_image_platform(inspection: Mapping[str, Any], saved_oci_config: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    platform = {
         target: copy.deepcopy(inspection[source])
         for source, target in _MOUNT_PLATFORM_FIELDS.items()
         if source in inspection
     }
+    for key in ("architecture", "os", "variant", "os.version", "os.features"):
+        if key in inspection:
+            platform[key] = copy.deepcopy(inspection[key])
+        elif key in {"os.version", "os.features"} and saved_oci_config is not None and key in saved_oci_config:
+            platform[key] = copy.deepcopy(saved_oci_config[key])
+    return platform
 
 
-def _docker_import_platform(inspection: Mapping[str, Any]) -> list[str]:
-    platform = _mount_image_platform(inspection)
+def _docker_import_platform(inspection: Mapping[str, Any], original_oci_config: Mapping[str, Any] | None = None) -> list[str]:
+    platform = _mount_image_platform(original_oci_config or inspection)
     architecture = platform.get("architecture")
     operating_system = platform.get("os")
     variant = platform.get("variant")
@@ -3014,23 +3021,40 @@ def _docker_import_platform(inspection: Mapping[str, Any]) -> list[str]:
     return ["--platform", value]
 
 
-def _validate_mount_import_platform(original_inspection: Mapping[str, Any], imported_inspection: Mapping[str, Any]) -> None:
-    original = _mount_image_platform(original_inspection)
+def _validate_mount_import_platform(original_inspection: Mapping[str, Any], imported_inspection: Mapping[str, Any], original_oci_config: Mapping[str, Any] | None = None) -> None:
+    original = _mount_image_platform(original_oci_config or original_inspection)
     imported = _mount_image_platform(imported_inspection)
     for key in ("architecture", "os", "variant"):
         if imported.get(key) != original.get(key):
             raise ValueError(f"imported mount image platform mismatch: {key} {original.get(key)!r} != {imported.get(key)!r}")
+    if original_oci_config is not None:
+        inspected_original = _mount_image_platform(original_inspection)
+        for key in ("architecture", "os", "variant"):
+            if inspected_original.get(key) != original.get(key):
+                raise ValueError(f"original mount image platform mismatch: {key} {original.get(key)!r} != {inspected_original.get(key)!r}")
 
 
-def _write_mount_config_image_archive(rootfs: Path, reference: str, imported_inspection: Mapping[str, Any], original_inspection: Mapping[str, Any], original_config: Mapping[str, Any], output: Path) -> dict[str, Any]:
+def _validate_mount_roundtrip_platform(original_oci_config: Mapping[str, Any], derived_inspection: Mapping[str, Any], saved_oci_config: Mapping[str, Any]) -> None:
+    original = _mount_image_platform(original_oci_config)
+    derived = _mount_image_platform(derived_inspection, saved_oci_config)
+    for key in ("os.version", "os.features"):
+        if key in original and saved_oci_config.get(key) != original[key]:
+            raise ValueError(f"derived mount image saved platform mismatch: {key} {original[key]!r} != {saved_oci_config.get(key)!r}")
+    if "os.version" in original and derived_inspection.get("OsVersion") != original["os.version"]:
+        raise ValueError(f"derived mount image loaded os.version mismatch: {original['os.version']!r} != {derived_inspection.get('OsVersion')!r}")
+    if derived != original:
+        raise ValueError("derived mount image platform mismatch")
+
+
+def _write_mount_config_image_archive(rootfs: Path, reference: str, imported_inspection: Mapping[str, Any], original_inspection: Mapping[str, Any], original_oci_config: Mapping[str, Any], original_config: Mapping[str, Any], output: Path) -> dict[str, Any]:
     diff_ids = imported_inspection.get("RootFS", {}).get("Layers")
     if not isinstance(diff_ids, list) or len(diff_ids) != 1 or file_digest(rootfs) != diff_ids[0]:
         raise ValueError("imported mount image rootfs identity mismatch")
-    _docker_import_platform(original_inspection)
-    _validate_mount_import_platform(original_inspection, imported_inspection)
+    _docker_import_platform(original_inspection, original_oci_config)
+    _validate_mount_import_platform(original_inspection, imported_inspection, original_oci_config)
     runtime = copy.deepcopy(dict(original_config))
     document = {
-        **_mount_image_platform(original_inspection),
+        **_mount_image_platform(original_oci_config),
         "config": runtime,
         "created": imported_inspection["Created"],
         "rootfs": {"type": "layers", "diff_ids": diff_ids},
@@ -3086,6 +3110,11 @@ def _rebuild_mount_delivery_entries(mount: Mapping[str, Any]) -> list[dict[str, 
     _, mounted_entries = _tree_identity(source_root)
     entries.extend(mounted_entries)
     return entries
+
+
+def _mount_hardlink_group(mount: Mapping[str, Any], entry: Mapping[str, Any]) -> tuple[str, str, tuple[str, ...]]:
+    relative_group = tuple(entry.get("hardlink_group") or [entry["path"]])
+    return mount.get("original_source") or mount["source"], mount["source_digest"], relative_group
 
 
 def _write_mount_image_archive(original: Path, mounts: list[dict[str, Any]], inspection: Mapping[str, Any], output: Path) -> str:
@@ -3162,7 +3191,7 @@ def _write_mount_image_archive(original: Path, mounts: list[dict[str, Any]], ins
 
         pending = {}
         group_content = {}
-        for mount_index, mount in enumerate(mounts):
+        for mount in mounts:
             target = targets[mount["target"]]
             source_root = Path(mount["source"])
             entries = _rebuild_mount_delivery_entries(mount)
@@ -3189,9 +3218,10 @@ def _write_mount_image_archive(original: Path, mounts: list[dict[str, Any]], ins
                     member.linkname = entry["target"]
                     pending[path] = (member, None, None)
                 elif entry["type"] == "file":
-                    group = (mount_index, entry["hardlink_group"][0]) if "hardlink_group" in entry else None
+                    group = _mount_hardlink_group(mount, entry)
                     if group is not None and group not in group_content:
-                        first = next(item for item in entries if item["path"] == entry["hardlink_group"][0])
+                        first_path = (entry.get("hardlink_group") or [entry["path"]])[0]
+                        first = next(item for item in entries if item["path"] == first_path)
                         content_path = source_root.joinpath(*first["path"].split("/"))
                         content = content_path.read_bytes()
                         if "sha256:" + hashlib.sha256(content).hexdigest() != first["digest"] or len(content) != first["size"]:
@@ -3277,8 +3307,9 @@ def _deliver_mount_image(
         invoke([docker, "rm", "--force", helper_name], "export-remove")
     derived_digest = _write_mount_image_archive(export_path, mounts, archive_inspection["inspection"], derived_path)
     original_config = image_inspection.get("Config") or {}
+    original_oci_config = archive_inspection["inspection"]["config"]
     import_record, _, import_output, _ = invoke([
-        docker, "import", *_docker_import_platform(image_inspection), *_docker_import_changes(original_config), str(derived_path), derived_reference,
+        docker, "import", *_docker_import_platform(image_inspection, original_oci_config), *_docker_import_changes(original_config), str(derived_path), derived_reference,
     ], "import")
     imported_config_digest = import_output.decode().strip().splitlines()[-1]
     if re.fullmatch(r"sha256:[0-9a-f]{64}", imported_config_digest) is None:
@@ -3293,7 +3324,7 @@ def _deliver_mount_image(
         raise ValueError("imported mount image does not have the authenticated flattened rootfs")
     config_path = _require_new_output(evidence_root / f"{identity}.mount-config-image.tar", "mount config image archive")
     config_archive = _write_mount_config_image_archive(
-        derived_path, derived_reference, imported_inspection, image_inspection, original_config, config_path,
+        derived_path, derived_reference, imported_inspection, image_inspection, original_oci_config, original_config, config_path,
     )
     derived_config_digest = config_archive["config_digest"]
     invoke([docker, "load", "--input", str(config_path)], "load")
@@ -3305,8 +3336,6 @@ def _deliver_mount_image(
         raise ValueError("derived mount image identity mismatch")
     if derived_inspection.get("RootFS", {}).get("Layers") != [derived_digest]:
         raise ValueError("derived mount image does not have the authenticated flattened rootfs")
-    if _mount_image_platform(derived_inspection) != _mount_image_platform(image_inspection):
-        raise ValueError("derived mount image platform mismatch")
     derived_config = derived_inspection.get("Config") or {}
     expected_config = copy.deepcopy(original_config)
     stop_timeout = expected_config.pop("StopTimeout", None)
@@ -3335,6 +3364,7 @@ def _deliver_mount_image(
     )
     if saved_inspection["diff_ids"] != [derived_digest]:
         raise ValueError("saved derived mount image rootfs identity mismatch")
+    _validate_mount_roundtrip_platform(original_oci_config, derived_inspection, saved_inspection["inspection"]["config"])
     return {
         "derived_reference": derived_reference,
         "derived_rootfs_path": str(derived_path),

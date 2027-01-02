@@ -2044,24 +2044,42 @@ _MOUNT_PLATFORM_FIELDS = {
     "Architecture": "architecture",
     "Os": "os",
     "Variant": "variant",
-    "OSVersion": "os.version",
-    "OSFeatures": "os.features",
+    "OsVersion": "os.version",
 }
 
 
-def _mount_image_platform(inspection: dict[str, Any]) -> dict[str, Any]:
-    return {
+def _mount_image_platform(inspection: dict[str, Any], saved_oci_config: dict[str, Any] | None = None) -> dict[str, Any]:
+    platform = {
         target: inspection[source]
         for source, target in _MOUNT_PLATFORM_FIELDS.items()
         if source in inspection
     }
+    for key in ("architecture", "os", "variant", "os.version", "os.features"):
+        if key in inspection:
+            platform[key] = inspection[key]
+        elif key in {"os.version", "os.features"} and saved_oci_config is not None and key in saved_oci_config:
+            platform[key] = saved_oci_config[key]
+    return platform
 
 
-def _check_mount_import_platform(original_inspection: dict[str, Any], imported_inspection: dict[str, Any]) -> None:
-    original = _mount_image_platform(original_inspection)
+def _check_mount_import_platform(original_inspection: dict[str, Any], imported_inspection: dict[str, Any], original_oci_config: dict[str, Any] | None = None) -> None:
+    original = _mount_image_platform(original_oci_config or original_inspection)
     imported = _mount_image_platform(imported_inspection)
     for key in ("architecture", "os", "variant"):
         _fail(imported.get(key) == original.get(key), f"mount delivery imported platform mismatch: {key} {original.get(key)!r} != {imported.get(key)!r}")
+    if original_oci_config is not None:
+        inspected_original = _mount_image_platform(original_inspection)
+        for key in ("architecture", "os", "variant"):
+            _fail(inspected_original.get(key) == original.get(key), f"original mount image platform mismatch: {key} {original.get(key)!r} != {inspected_original.get(key)!r}")
+
+
+def _check_mount_roundtrip_platform(original_oci_config: dict[str, Any], derived_inspection: dict[str, Any], saved_oci_config: dict[str, Any]) -> None:
+    original = _mount_image_platform(original_oci_config)
+    derived = _mount_image_platform(derived_inspection, saved_oci_config)
+    for key in ("os.version", "os.features"):
+        _fail(key not in original or saved_oci_config.get(key) == original[key], f"mount delivery saved platform mismatch: {key} {original.get(key)!r} != {saved_oci_config.get(key)!r}")
+    _fail("os.version" not in original or derived_inspection.get("OsVersion") == original["os.version"], f"mount delivery loaded os.version mismatch: {original.get('os.version')!r} != {derived_inspection.get('OsVersion')!r}")
+    _fail(derived == original, "mount delivery final platform mismatch")
 
 
 def _mount_pax_mtime(mtime_ns: int) -> tuple[int, str | None]:
@@ -2126,6 +2144,7 @@ def _check_mount_delivery(runtime: dict[str, Any], acceptance_run_id: str, backe
         return
     _fail(isinstance(delivery, dict), "missing immutable mount image delivery")
     original_config = runtime["image_inspection"].get("Config") or {}
+    original_oci_config = runtime["archive_inspection"]["inspection"]["config"]
     expected_parent = runtime.get("parent_execution_id") or runtime["execution"]["parent_execution_id"]
     docker = runtime["runtime_identity"]["docker_cli_path"]
     executions = delivery.get("executions") or {}
@@ -2154,7 +2173,7 @@ def _check_mount_delivery(runtime: dict[str, Any], acceptance_run_id: str, backe
     expected = {
         "export": [docker, "export", "--output", str(export_path), helper],
         "export-remove": [docker, "rm", "--force", helper],
-        "import": [docker, "import", *_docker_import_platform(runtime["image_inspection"]), *_docker_import_changes(original_config), str(derived_path), delivery["derived_reference"]],
+        "import": [docker, "import", *_docker_import_platform(runtime["image_inspection"], original_oci_config), *_docker_import_changes(original_config), str(derived_path), delivery["derived_reference"]],
         "import-inspect": [docker, "image", "inspect", "--format", "{{json .}}", imported_config_digest],
         "load": [docker, "load", "--input", config_archive["path"]],
         "inspect": [docker, "image", "inspect", "--format", "{{json .}}", delivery["image_config_digest"]],
@@ -2174,10 +2193,10 @@ def _check_mount_delivery(runtime: dict[str, Any], acceptance_run_id: str, backe
     _fail(imported_inspection.get("Id") == imported_config_digest, "mount delivery imported config identity mismatch")
     _fail(imported_inspection.get("RootFS", {}).get("Layers") == [delivery["derived_rootfs_digest"]], "mount delivery imported rootfs mismatch")
     _fail((imported_inspection.get("Config") or {}).get("Healthcheck") is None, "mount delivery import retained a healthcheck")
-    _check_mount_import_platform(runtime["image_inspection"], imported_inspection)
+    _check_mount_import_platform(runtime["image_inspection"], imported_inspection, original_oci_config)
     with tempfile.TemporaryDirectory(prefix="rocm-mount-config-") as temporary:
         recomputed = _write_mount_config_image_archive(
-            derived_path, delivery["derived_reference"], imported_inspection, runtime["image_inspection"], original_config, Path(temporary) / "image.tar",
+            derived_path, delivery["derived_reference"], imported_inspection, runtime["image_inspection"], original_oci_config, original_config, Path(temporary) / "image.tar",
         )
     _fail(recomputed["digest"] == config_archive.get("digest") == _file_digest(Path(config_archive["path"])), "mount config archive recomputation mismatch")
     _fail(recomputed["config_digest"] == config_archive.get("config_digest") == delivery["image_config_digest"], "mount config identity mismatch")
@@ -2185,7 +2204,7 @@ def _check_mount_delivery(runtime: dict[str, Any], acceptance_run_id: str, backe
     _fail(_file_digest(inspect_stdout) == delivery["image_inspection_stdout_digest"], "mount delivery inspection output identity mismatch")
     _fail(json.loads(inspect_stdout.read_text()) == delivery["image_inspection"], "mount delivery inspection content mismatch")
     _fail(delivery["image_inspection"].get("Id") == delivery["image_config_digest"] == runtime["execution_image_config_digest"], "mount delivery config identity mismatch")
-    _fail(_mount_image_platform(delivery["image_inspection"]) == _mount_image_platform(runtime["image_inspection"]), "mount delivery final platform mismatch")
+    _check_mount_roundtrip_platform(original_oci_config, delivery["image_inspection"], delivery["archive_inspection"]["inspection"]["config"])
     derived_config = delivery["image_inspection"].get("Config") or {}
     _fail(_mount_image_config_matches(original_config, derived_config), "mount delivery complete image config mismatch, with only container-scoped StopTimeout omitted by Docker load")
     _fail(delivery["image_inspection"].get("RootFS", {}).get("Layers") == delivery["diff_ids"] == [delivery["derived_rootfs_digest"]], "mount delivery flattened rootfs mismatch")
