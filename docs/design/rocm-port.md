@@ -3180,9 +3180,12 @@ require explicit Hub resolution with independent per-file URL keys or fail
 closed. `add_model_config` registrations and `local-dir:` schemas read sealed
 local JSON from the pinned source tree; `local-dir:` and HF create-model configs
 require an outer `model_cfg` containing positive-integer `embed_dim` and mapping
-`text_cfg`/`vision_cfg` values, while registered model files accept bare configs.
-Local-dir tokenizers validate that wrapper and caller revisions without inventing
-Hub downloads. Local checkpoints and directories do not invent Hub config or
+`text_cfg`/`vision_cfg` values. Registered model files require those same fields
+at the top level; a `model_cfg` wrapper is not a registration and fails closed.
+Local-dir tokenizers validate that wrapper and every supplied caller revision:
+static revisions must be immutable, dynamic expressions require the callsite
+resolver, and successful validation adds no Hub downloads. Local checkpoints and
+directories do not invent Hub config or
 weight assets.
 `local-dir:` checkpoint discovery follows
 OpenCLIP's preferred filenames and suffix/lexical fallback while requiring sealed
@@ -3213,16 +3216,18 @@ OpenCLIP evidence uses the official default Hub endpoint. `get_tokenizer` on an
 `hf-hub:` model additionally requires the Hub config and
 `AutoTokenizer.from_pretrained` snapshot evidence; a locally registered model
 uses its pinned JSON config without a Hub config download. Sealed
-`model_cfg.text_cfg.hf_tokenizer_name` selects the tokenizer repository in both
-cases, with independent immutable revisions for config and tokenizer assets.
-Sealed `tokenizer_kwargs` merge with caller kwargs using caller precedence. A
+`model_cfg.text_cfg.hf_tokenizer_name` selects the tokenizer repository only from
+a truthy outer `model_cfg`; otherwise the model repository is the fallback.
+Config-selected relative or absolute tokenizer paths stay local and never create
+Hub snapshots. Sealed `tokenizer_kwargs` merge with caller kwargs using caller
+precedence. A
 static config `tokenizer_kwargs.revision` is used only when the caller omits a
 revision and takes precedence over resolver entries; a dynamic caller requires
-its own resolution. Explicit `None`, empty strings, and non-string literal
-revisions fail before resolver lookup, while genuine unresolved expressions keep
-typed resolution. Closed `**` mappings receive the same presence/type checks;
-genuinely dynamic mappings retain resolver behavior. Effective revision type and
-immutability are validated before accepting tokenizer assets, and derived
+its own resolution. Explicit `None`, empty strings, and non-string or container
+literal revisions fail before resolver lookup, while genuine unresolved
+expressions keep typed resolution. Closed `**` mappings receive the same
+presence/type checks; genuinely dynamic mappings retain resolver behavior.
+Effective revision type and immutability are validated before accepting tokenizer assets, and derived
 repositories never inherit the CLIP config revision. The caller revision reaches
 `AutoTokenizer.from_pretrained` and
 cannot be replaced by the config revision; mutable `main` fails without a typed
