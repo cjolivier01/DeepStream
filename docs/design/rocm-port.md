@@ -3030,13 +3030,19 @@ require explicit Hub resolution with independent per-file URL keys or fail
 closed. `add_model_config` registrations read local JSON from the same pinned
 source tree; registered local checkpoints and `local-dir:` sources do not invent
 Hub config or weight assets. Config-selected `model_cfg.text_cfg.hf_model_name`
-additionally requires `AutoConfig.from_pretrained` and, when default tower
-loading is enabled, `AutoModel.from_pretrained` snapshot evidence with immutable
-revisions.
-OpenCLIP 3.2.0 downloads those weights before checking `load_weights`, so a
-false flag cannot suppress their evidence. Its `revision` argument is absorbed
-into model kwargs and is not a Hub pin, so only an independently resolved
-immutable commit can seal those file URLs and their fallbacks. The `endpoint`
+always requires sealed `AutoConfig.from_pretrained` snapshot evidence, including
+for locally registered models and checkpoints. OpenCLIP 3.2.0 clears the CLIP
+checkpoint path when `load_weights=False`, suppressing attempted CLIP weight
+downloads, and overwrites JSON `hf_model_pretrained` from that flag,
+`pretrained_text`, `pretrained_text_path`, and checkpoint state. Default text
+weights still require `AutoModel.from_pretrained` when those effective inputs
+enable them, regardless of the JSON value. Explicit `pretrained_text=False` or a
+text checkpoint path suppresses only AutoModel; unresolved state preserves every
+alternative. Tokenizer, text-config, and text-model revisions require independent
+immutable resolutions and never inherit the CLIP config revision. OpenCLIP's
+`revision` argument is absorbed into model kwargs and is not a Hub pin, so only
+an independently resolved immutable commit can seal those file URLs and their
+fallbacks. The `endpoint`
 argument likewise belongs to model kwargs and cannot invent mirror provenance;
 OpenCLIP evidence uses the official default Hub endpoint. `get_tokenizer` on an
 `hf-hub:` model additionally requires the Hub config and
@@ -3072,7 +3078,9 @@ asynchronous context-manager assignments retain the client marker. Assigned
 function and bound-method aliases propagate the same marker through live
 lexical scopes. Functions and lambdas are analyzed after late bindings, with
 re-analysis of the module and active function when enclosing-binding versions
-change. Parameters, imports, and local assignments shadow outer clients;
+change. Uninitialized parameters remain unknown and retain compatible dynamic
+call sites; only literal `None` and other proven non-HTTP values suppress them.
+Parameters, imports, and local assignments shadow outer clients;
 `global`/`nonlocal` writes update their proper enclosing bindings. Competing
 writers use finite conservative reaching-value unions rather than oscillating,
 and every reachable HTTP marker is evaluated for compatible call and constructor
@@ -3145,10 +3153,11 @@ so scheme, userinfo, port, host, repository path, query, or empty-path
 differences cannot collide at one member path. The hex suffix is deterministic,
 injective, and schema-compatible; the complete unencoded URL remains in the
 release record's typed `origin` for validation.
-Raw URLs are normalized like the corresponding client: Requests decodes
-unreserved path escapes, preserves reserved path escapes, and re-encodes existing
-query escapes with uppercase hex, while HTTPX preserves valid and invalid escape
-triplets and removes default HTTP/HTTPS ports. Both remove dot segments without
+Raw URLs are normalized like the corresponding client: Requests applies
+`requote_uri` semantics to the complete recomposed URL, including the query,
+retains IPv6 brackets, escapes userinfo `@`, and drops empty `?`/`#` delimiters.
+HTTPX preserves valid and invalid escape triplets and trailing empty delimiters,
+and removes default HTTP/HTTPS ports. Both remove dot segments without
 collapsing duplicate slashes and use punycode for raw Unicode hosts. Requests
 decodes percent-encoded unreserved host letters, while HTTPX preserves them;
 both lowercase hosts and percent hex. They percent-encode

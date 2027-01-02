@@ -5274,7 +5274,8 @@ def _clang_public_declarations(path: str, content: bytes, clang_path: str, clang
 
     def normalized_macro_definition(value):
         value = re.sub(r"/\*.*?\*/|//[^\n]*", " ", value, flags=re.DOTALL)
-        return re.sub(r"\s+", " ", re.sub(r"\\\r?\n", " ", value)).strip()
+        value = re.sub(r"^\s*#\s*define\s+", "#define ", re.sub(r"\\\r?\n", " ", value))
+        return re.sub(r"\s+", " ", value).strip()
 
     source_macros = {}
     for match in re.finditer(rb"(?m)^[\t ]*#[\t ]*define[\t ]+([A-Za-z_]\w*)", content):
@@ -5800,7 +5801,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         return any(isinstance(candidate, (MappingValue, SequenceValue)) for candidate in value_possibilities(value))
 
     def known_non_http_value(value):
-        return value is None or isinstance(value, (str, LiteralValue, MappingValue, SequenceValue)) or value == non_http_value
+        return isinstance(value, (str, LiteralValue, MappingValue, SequenceValue)) or value == non_http_value
 
     def known_http_url(value):
         if not isinstance(value, str):
@@ -6977,6 +6978,20 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return "true" if value else "false"
         return str(value)
 
+    def recompose_http_url(parts, original):
+        result = urlunsplit(parts)
+        query_present = "?" in original.split("#", 1)[0]
+        fragment_present = "#" in original
+        if query_present and not parts[3]:
+            fragment_offset = result.find("#")
+            if fragment_offset >= 0:
+                result = result[:fragment_offset] + "?" + result[fragment_offset:]
+            else:
+                result += "?"
+        if fragment_present and not parts[4] and not result.endswith("#"):
+            result += "#"
+        return result
+
     def apply_query_params(url, params, style):
         if params is None:
             return url
@@ -6988,7 +7003,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         query = urlencode(pairs, doseq=True)
         parts = urlsplit(url)
         if style == "httpx":
-            return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
+            return recompose_http_url((parts.scheme, parts.netloc, parts.path, query, parts.fragment), url)
         query = parts.query + "&" + query if parts.query and query else parts.query or query
         return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
 
@@ -7024,11 +7039,16 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     path = path[index:]
         return output
 
-    def requests_requote(value, uppercase=True):
+    def requests_requote(value, uppercase=True, brackets=False, at_sign=True):
         if uppercase:
             value = uppercase_percent_escapes(value)
+        safe_without_percent = "!#$&'()*+,/:;=?@~" + ("[]" if brackets else "")
+        safe_with_percent = "!#$%&'()*+,/:;=?@~" + ("[]" if brackets else "")
+        if not at_sign:
+            safe_without_percent = safe_without_percent.replace("@", "")
+            safe_with_percent = safe_with_percent.replace("@", "")
         if re.search(r"%(?![0-9A-Fa-f]{2})", value):
-            return quote(value, safe="!#$&'()*+,/:;=?@~")
+            return quote(value, safe=safe_without_percent)
         parts = value.split("%")
         unreserved = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
         for index in range(1, len(parts)):
@@ -7038,7 +7058,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 parts[index] = character + parts[index][2:]
             else:
                 parts[index] = "%" + parts[index]
-        return quote("".join(parts), safe="!#$%&'()*+,/:;=?@~")
+        return quote("".join(parts), safe=safe_with_percent)
 
     def normalize_hostname(parts, style):
         hostname = (parts.hostname or "").lower()
@@ -7069,9 +7089,9 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if raw_userinfo is None:
             userinfo = ""
         elif style == "requests":
-            userinfo = requests_requote(raw_userinfo) + "@"
+            userinfo = requests_requote(raw_userinfo, at_sign=False) + "@"
         else:
-            userinfo = quote(raw_userinfo, safe="!#$%&'()*+,/:;=?@~") + "@"
+            userinfo = quote(raw_userinfo, safe="!#$%&'()*+,/:;=?~") + "@"
         default_port = parts.scheme == "http" and parts.port == 80 or parts.scheme == "https" and parts.port == 443
         return f"{userinfo}{hostname}" if style == "httpx" and default_port or parts.port is None else f"{userinfo}{hostname}:{parts.port}"
 
@@ -7082,7 +7102,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         return requests_requote(urlunsplit((
             parts.scheme, normalized_netloc(parts, "requests"), requests_requote(path),
             requests_requote(parts.query), requests_requote(parts.fragment),
-        )), uppercase=False)
+        )), uppercase=False, brackets=True)
 
     def normalize_http_url(url, style):
         if style == "requests":
@@ -7092,10 +7112,10 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 raise ParityError("invalid HTTPX URL: non-printable ASCII character")
             parts = urlsplit(url)
             safe = "!#$%&'()*+,/:;=?@[]~\\|^"
-            return urlunsplit((
+            return recompose_http_url((
                 parts.scheme, normalized_netloc(parts, "httpx"), quote(remove_dot_segments(parts.path), safe=safe),
                 quote(parts.query, safe=safe), quote(parts.fragment, safe=safe),
-            ))
+            ), url)
         return url
 
     def merge_param_inputs(default, call, style):
@@ -8369,7 +8389,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                         continue
                     repository_identity = repository.removeprefix("hf-hub:") if repository else None
                     config_revision = (resolved_revisions or {}).get(resolution_key)
-                    tokenizer_revision = caller_revision or (resolved_revisions or {}).get(tokenizer_key) or config_revision
+                    tokenizer_revision = caller_revision or (resolved_revisions or {}).get(tokenizer_key)
                     config_url = None
                     if repository_identity and config_revision:
                         config_url = f"https://huggingface.co/{repository_identity}/resolve/{quote(config_revision, safe='')}/open_clip_config.json"
@@ -8396,12 +8416,57 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                         emit_unresolved_openclip_model(expression, resolution_key)
                 continue
             if api in openclip_apis:
+                def openclip_option_values(names, default, presence=False):
+                    explicit = explicit_argument(names, -1)
+                    found = explicit is not None
+                    candidates = []
+                    if explicit is not None:
+                        candidates.extend(value_possibilities(live_value(http_value(explicit, constants), constants)))
+                    for keyword in node.keywords:
+                        if keyword.arg is not None:
+                            continue
+                        expanded = live_value(http_value(keyword.value, constants), constants)
+                        for candidate in value_possibilities(expanded):
+                            if not isinstance(candidate, MappingValue):
+                                found = True
+                                candidates.append(None)
+                                continue
+                            matches = [value for key, value, _ in candidate.entries if key in names]
+                            if matches:
+                                found = True
+                                candidates.extend(value_possibilities(live_value(reaching_values(*matches), constants)))
+                            if candidate.open or candidate.open_keys.intersection(names):
+                                found = True
+                                candidates.append(None)
+                    if not found:
+                        return {default}
+                    if has_open_keyword_mapping(node):
+                        candidates.append(None)
+                    values = set()
+                    for candidate in candidates:
+                        if candidate is None:
+                            values.add(None)
+                        elif isinstance(candidate, LiteralValue):
+                            values.add(candidate.value is not None if presence else bool(candidate.value))
+                        elif isinstance(candidate, str):
+                            values.add(True if presence else bool(candidate))
+                        elif isinstance(candidate, MappingValue):
+                            values.add(None if candidate.open and not candidate.entries else bool(candidate.entries))
+                        elif isinstance(candidate, SequenceValue):
+                            values.add(None if candidate.open and not candidate.elements else bool(candidate.elements))
+                        else:
+                            values.add(None)
+                    return values or {None}
+
                 pretrained_sources = alternative_argument({"pretrained"}, 1)
                 pretrained_node = explicit_argument({"pretrained"}, 1)
                 local_pretrained_expression = isinstance(pretrained_node, python_ast.JoinedStr) and any(
                     isinstance(value, python_ast.Constant) and isinstance(value.value, str) and value.value.startswith((".", "/"))
                     for value in pretrained_node.values
                 )
+                load_weight_options = openclip_option_values({"load_weights"}, True)
+                pretrained_text_options = openclip_option_values({"pretrained_text"}, True)
+                text_path_options = openclip_option_values({"pretrained_text_path"}, False, presence=True)
                 for repository, expression in repositories:
                     if repository and repository.startswith(("local-dir:", ".", "/")):
                         continue
@@ -8409,20 +8474,25 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     selected = False
                     unresolved = False
                     repository_identity = repository
+                    checkpoint_candidates = set()
                     local_config = registered_openclip_config(repository) if repository and not repository.startswith("hf-hub:") else None
                     if repository is None:
                         include_config = True
                         selected = True
                         unresolved = True
+                        checkpoint_candidates.update((True, None))
                     elif repository.startswith("hf-hub:"):
                         repository_identity = repository.removeprefix("hf-hub:")
                         include_config = True
                         selected = True
+                        checkpoint_candidates.add(True)
                     else:
                         for pretrained, pretrained_expression in pretrained_sources:
                             if pretrained is None and pretrained_expression in {"", "None"}:
+                                checkpoint_candidates.add(False)
                                 continue
                             if local_pretrained_expression or pretrained and pretrained.startswith((".", "/")):
+                                checkpoint_candidates.add(True)
                                 continue
                             _fail(
                                 (repository, pretrained) == ("ViT-B-32", "openai"),
@@ -8430,13 +8500,27 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                             )
                             repository_identity = "timm/vit_base_patch32_clip_224.openai"
                             selected = True
+                            checkpoint_candidates.add(True)
                         if not selected and local_config is None and repository not in {"ViT-B-32", "ViT-H-14"}:
                             unresolved = True
+                    checkpoint_states = {
+                        False if candidate is False or load is False else None if candidate is None or load is None else True
+                        for candidate in checkpoint_candidates for load in load_weight_options
+                    }
+                    clip_weights_required = any(state is not False for state in checkpoint_states)
+                    text_pretrained_states = {
+                        False if pretrained_text is False or text_path is True or checkpoint is True
+                        else True if pretrained_text is True and text_path is False and checkpoint is False
+                        else None
+                        for pretrained_text in pretrained_text_options
+                        for text_path in text_path_options
+                        for checkpoint in checkpoint_states
+                    }
+                    text_pretrained_required = any(state is not False for state in text_pretrained_states)
                     filenames = [
                         *(("open_clip_config.json",) if include_config else ()),
-                        "open_clip_model.safetensors",
-                        "open_clip_pytorch_model.bin",
-                    ] if selected else []
+                        *(("open_clip_model.safetensors", "open_clip_pytorch_model.bin") if selected and clip_weights_required else ()),
+                    ]
                     resolution_key = f"{path}:{api}:{target.lineno}:{target.col_offset}:{expression}:"
                     resolved_revision = (resolved_revisions or {}).get(resolution_key)
                     for filename in filenames:
@@ -8454,27 +8538,35 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                                 "repo_type": "model", "filename": filename, "endpoint": "https://huggingface.co",
                                 "repository_identity": repository_identity,
                                 "openclip_config": filename == "open_clip_config.json",
+                                "openclip_text_pretrained_states": sorted(text_pretrained_states, key=repr),
                                 "config_resolution_key": resolution_key,
                             }
                     if unresolved and not (filenames and all((resolved_urls or {}).get(f"{resolution_key}:{filename}") for filename in filenames)):
                         emit_unresolved_openclip_model(expression, resolution_key)
+                    text_model_name = (local_config or {}).get("text_cfg", {}).get("hf_model_name")
+                    text_resolution_base = resolution_key + "local:" + quote(repository, safe="") + ":" if local_config else resolution_key
                     for text_api, text_key, text_tower in (
-                        ("AutoConfig.from_pretrained", resolution_key + ":text-config", "config"),
-                        ("AutoModel.from_pretrained", resolution_key + ":text-model", "model"),
+                        ("AutoConfig.from_pretrained", text_resolution_base + ":text-config", "config"),
+                        ("AutoModel.from_pretrained", text_resolution_base + ":text-model", "model"),
                     ):
-                        if not selected or text_key not in (resolved_urls or {}) and text_key not in (resolved_revisions or {}):
+                        if text_tower == "model" and not text_pretrained_required:
                             continue
-                        text_revision = (resolved_revisions or {}).get(text_key) or resolved_revision
+                        if not text_model_name and text_key not in (resolved_urls or {}) and text_key not in (resolved_revisions or {}):
+                            continue
+                        text_revision = (resolved_revisions or {}).get(text_key)
+                        text_repository = text_model_name or repository_identity
                         text_url = None
-                        if repository_identity and text_revision:
-                            text_url = f"https://huggingface.co/{repository_identity}/tree/{quote(text_revision, safe='')}"
+                        if text_repository and text_revision:
+                            text_url = f"https://huggingface.co/{text_repository}/tree/{quote(text_revision, safe='')}"
                         text_url = text_url or (resolved_urls or {}).get(text_key)
-                        download_results[(target, "huggingface", api, expression, text_tower, text_revision, text_url)] = {
+                        download_results[(target, "huggingface", api, expression, text_resolution_base, text_tower, text_revision, text_url)] = {
                             "url": text_url, "expression": expression, "offset": (target.lineno, target.col_offset),
                             "revision": text_revision, "revision_expression": "", "resolution_key": text_key,
                             "kind": "snapshot", "api": text_api, "repo_type": "model", "filename": None,
-                            "endpoint": "https://huggingface.co", "repository_identity": repository_identity,
-                            "text_tower": text_tower, "config_resolution_key": resolution_key,
+                            "endpoint": "https://huggingface.co", "repository_identity": text_repository,
+                            "text_tower": text_tower, "config_resolution_key": text_resolution_base,
+                            "openclip_local_config": local_config is not None,
+                            "openclip_text_pretrained": text_pretrained_required,
                         }
                 continue
             revision, revision_expression = scalar_argument({"revision", "commit_hash", "commit"}, -1, "revision")
@@ -9785,7 +9877,11 @@ def _source_inventory(
                         _fail(len(legacy_http_callsites[legacy_key]) == 1, f"legacy Python download URL resolver is ambiguous for {legacy_key}; use callsite-specific resolution keys")
                     url = (resolved_urls or {})[legacy_key]
                 if download.get("text_tower"):
-                    text_model_name, text_pretrained = openclip_text_model_sources.get(download["config_resolution_key"], (None, True))
+                    fallback_text_model = download["repository_identity"] if download.get("openclip_local_config") else None
+                    text_model_name, text_pretrained = openclip_text_model_sources.get(
+                        download["config_resolution_key"],
+                        (fallback_text_model, download.get("openclip_text_pretrained", True)),
+                    )
                     if not text_model_name or download["text_tower"] == "model" and not text_pretrained:
                         continue
                     expected_url = f"https://huggingface.co/{text_model_name}/tree/{quote(download['revision'], safe='')}"
@@ -9819,7 +9915,8 @@ def _source_inventory(
                     text_config = model_config.get("text_cfg", {}) if isinstance(model_config, dict) else {}
                     openclip_tokenizer_sources[download["config_resolution_key"]] = text_config.get("hf_tokenizer_name") or download["repository_identity"]
                     text_model_name = text_config.get("hf_model_name")
-                    text_pretrained = text_config.get("hf_model_pretrained", True)
+                    text_pretrained_states = download.get("openclip_text_pretrained_states", [True])
+                    text_pretrained = any(state is not False for state in text_pretrained_states)
                     openclip_text_model_sources[download["config_resolution_key"]] = (text_model_name, text_pretrained)
                     if text_model_name:
                         existing_keys = {item["resolution_key"] for item in python_downloads}
@@ -9829,7 +9926,7 @@ def _source_inventory(
                         ):
                             if text_key in existing_keys or text_tower == "model" and not text_pretrained:
                                 continue
-                            text_revision = (resolved_revisions or {}).get(text_key) or download["revision"]
+                            text_revision = (resolved_revisions or {}).get(text_key)
                             text_url = f"https://huggingface.co/{text_model_name}/tree/{quote(text_revision, safe='')}" if text_revision else None
                             python_downloads.append({
                                 "url": text_url, "expression": download["expression"], "offset": download["offset"],
@@ -9837,6 +9934,7 @@ def _source_inventory(
                                 "kind": "snapshot", "api": text_api, "repo_type": "model", "filename": None,
                                 "endpoint": "https://huggingface.co", "repository_identity": text_model_name,
                                 "text_tower": text_tower, "config_resolution_key": download["config_resolution_key"],
+                                "openclip_text_pretrained": text_pretrained,
                             })
                 if "kind" in download:
                     expected_kind = download["kind"]
