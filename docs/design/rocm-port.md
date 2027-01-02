@@ -2913,9 +2913,14 @@ removes mounted targets, preserves unaffected original hardlink groups, and
 appends sealed trees with canonical hardlink groups. Original and derived
 image/archive identities remain separate, with exact
 create/export/import/import-inspect/load/inspect/save executions for every mount
-delivery. Independent validation recomputes that archive byte-for-byte from the
-export and construction-time mount metadata and verifies the derived OCI config
-and flattened diff ID. Every imported rootfs is inspected and followed by a
+delivery. Production and independent validation rebuild every construction
+entry from the physical sealed mount, including root metadata and canonical
+hardlink groups, and require exact equality with recorded `delivery_entries`
+before recomputing that archive byte-for-byte from the export and verified
+metadata. Coordinated changes to recorded entries and regenerated derived
+artifacts or digests fail with a sealed-source/construction-metadata mismatch.
+Independent validation verifies the derived OCI config and flattened diff ID.
+Every imported rootfs is inspected and followed by a
 deterministic `config_image_archive` load. That archive is recomputed from the
 complete original image Config and the inspected import result, avoiding
 Dockerfile reparse ambiguity. Every mount import passes the original
@@ -2939,8 +2944,10 @@ through `tarfile`'s lossy float, and real-container `stat` checks exact
 nanoseconds; unaffected original archive members and nested/hardlink semantics
 are preserved. Host writes to the original or sealed mount therefore cannot
 alter container reads, even when restored before exit and validation. Initial
-sealing requires the original file digest or directory tree identity to equal
-the sealed identity, catching copy-time mutation. Post-run and independent
+directory sealing uses an inode-to-destination mapping that preserves every
+hardlink group before calculating identity. Initial sealing requires the
+original file digest or directory tree identity to equal the sealed identity,
+catching copy-time mutation. Post-run and independent
 validation still recompute both the sealed snapshot and the original file or
 complete original directory tree, covering permanent changes and mutations
 observed before a later restore. Every directory entry and the root metadata

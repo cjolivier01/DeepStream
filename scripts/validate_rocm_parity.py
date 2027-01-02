@@ -44,7 +44,7 @@ from scripts.rocm_execution import ACTIVITY_DEVICE_SEARCH_PATHS, activity_behavi
 from scripts.rocm_numerical import compute_metric, normalized_elementwise_error, validate_tensor_datatype
 from scripts.rocm_loader import DEFAULT_LIBRARY_PATHS, loader_dependencies, resolve_library
 from scripts.rocm_oci_evidence import _canonical_container_working_dir, _logical_layer_path, inspect_oci_layout
-from scripts.rocm_oci_runtime import _denial_observed, _docker_base_inspection_matches, _docker_container_not_found, _docker_digest_reference, _docker_entry_build_reference, _docker_import_changes, _docker_import_platform, _docker_onbuild_external_references, _docker_userns_remapping, _materialize_oci_rootfs, _original_directory_mount_entries_match, _prepare_oci_archive_layout, _probe_events, _sealed_context_tar_filter, _tree_identity, _validate_docker_oci_equivalence, _verify_userns_confinement, _write_mount_config_image_archive, _write_mount_image_archive, docker_external_image_references, docker_logical_instructions, docker_pin_build_definition, docker_stages, docker_syntax_references, docker_target_stage
+from scripts.rocm_oci_runtime import _denial_observed, _docker_base_inspection_matches, _docker_container_not_found, _docker_digest_reference, _docker_entry_build_reference, _docker_import_changes, _docker_import_platform, _docker_onbuild_external_references, _docker_userns_remapping, _materialize_oci_rootfs, _original_directory_mount_entries_match, _prepare_oci_archive_layout, _probe_events, _rebuild_mount_delivery_entries, _sealed_context_tar_filter, _tree_identity, _validate_docker_oci_equivalence, _verify_userns_confinement, _write_mount_config_image_archive, _write_mount_image_archive, docker_external_image_references, docker_logical_instructions, docker_pin_build_definition, docker_stages, docker_syntax_references, docker_target_stage
 from scripts.rocm_results import validate_class_scopes, validate_coverage, validate_result_manifest
 from scripts.rocm_profiler import MEMORY_PROFILER_FORMAT, MEMORY_PROFILER_PROTOCOL, memory_profiler_argv
 
@@ -2044,6 +2044,12 @@ def _mount_image_config_matches(original_config: dict[str, Any], derived_config:
     return derived_config == expected
 
 
+def _check_mount_construction_entries(sealed: list[dict[str, Any]]) -> None:
+    for mount in sealed:
+        rebuilt = _rebuild_mount_delivery_entries(mount)
+        _fail(rebuilt == mount.get("delivery_entries"), f"sealed-source/construction-metadata mismatch for {mount['target']}")
+
+
 def _check_mount_delivery_timestamps(derived_path: Path, sealed: list[dict[str, Any]], archive_inspection: dict[str, Any]) -> None:
     rootfs = {entry["path"]: entry for entry in archive_inspection["rootfs_entries"]}
     targets = {
@@ -2094,6 +2100,7 @@ def _check_mount_delivery(runtime: dict[str, Any], acceptance_run_id: str, backe
     create_invocation = json.loads(Path(create).read_text())
     helper = create_invocation["argv"][3]
     _fail(create_invocation["argv"] == [docker, "create", "--name", helper, runtime["image_config_digest"], "/bin/true"], "mount delivery create argv mismatch")
+    _check_mount_construction_entries(sealed)
     export_path = Path(delivery["rootfs_export_path"])
     derived_path = Path(delivery["derived_rootfs_path"])
     _fail(_file_digest(export_path) == delivery["rootfs_export_digest"], "mount delivery rootfs export identity mismatch")

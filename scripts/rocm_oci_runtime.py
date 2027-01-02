@@ -1060,6 +1060,23 @@ def docker_target_stage(text: str, build_args: Mapping[str, str] | None = None, 
     return {"selected": ancestors[0], "ancestors": ancestors}
 
 
+def _copytree_with_hardlinks(source: Path, destination: Path) -> None:
+    hardlinks = {}
+
+    def copy_file(source_path: str, destination_path: str) -> str:
+        metadata = os.stat(source_path, follow_symlinks=False)
+        identity = metadata.st_dev, metadata.st_ino
+        if identity in hardlinks:
+            os.link(hardlinks[identity], destination_path)
+            shutil.copystat(source_path, destination_path, follow_symlinks=False)
+        else:
+            shutil.copy2(source_path, destination_path)
+            hardlinks[identity] = destination_path
+        return destination_path
+
+    shutil.copytree(source, destination, symlinks=True, copy_function=copy_file)
+
+
 def _seal_build_context(context: Path, evidence_root: Path, execution_id: str) -> tuple[Path, Path]:
     identity = hashlib.sha256(execution_id.encode()).hexdigest()[:24]
     sealed_root = evidence_root / f"{identity}.sealed-build-inputs"
@@ -1067,20 +1084,7 @@ def _seal_build_context(context: Path, evidence_root: Path, execution_id: str) -
         raise ValueError("build evidence root cannot be inside the source context when sealing build inputs")
     sealed_root.mkdir(parents=True, exist_ok=False)
     sealed_context = sealed_root / "context"
-    hardlinks = {}
-
-    def copy_file(source: str, destination: str) -> str:
-        metadata = os.stat(source, follow_symlinks=False)
-        identity = metadata.st_dev, metadata.st_ino
-        if identity in hardlinks:
-            os.link(hardlinks[identity], destination)
-            shutil.copystat(source, destination, follow_symlinks=False)
-        else:
-            shutil.copy2(source, destination)
-            hardlinks[identity] = destination
-        return destination
-
-    shutil.copytree(context, sealed_context, symlinks=True, copy_function=copy_file)
+    _copytree_with_hardlinks(context, sealed_context)
     return sealed_root, sealed_context
 
 
@@ -2057,7 +2061,7 @@ def _seal_directory_mounts(mounts: Iterable[Mapping[str, Any]], evidence_root: P
             snapshot_root.mkdir(parents=True, exist_ok=True)
             staging = snapshot_root / f".{uuid.uuid4().hex}.tmp"
             if source_is_directory:
-                shutil.copytree(source, staging, symlinks=True)
+                _copytree_with_hardlinks(source, staging)
                 sealed_digest = _tree_identity(staging)[0]
             else:
                 shutil.copy2(source, staging)
@@ -3066,6 +3070,24 @@ def _pax_mount_mtime(mtime_ns: int) -> tuple[int, str | None]:
     return member_seconds, f"{sign}{seconds}.{nanoseconds:09d}"
 
 
+def _rebuild_mount_delivery_entries(mount: Mapping[str, Any]) -> list[dict[str, Any]]:
+    source_root = Path(mount["source"])
+    details = source_root.lstat()
+    metadata = {
+        "mode": stat.S_IMODE(details.st_mode), "uid": details.st_uid, "gid": details.st_gid,
+        "size": details.st_size, "mtime_ns": details.st_mtime_ns,
+    }
+    if mount["source_type"] == "file":
+        return [{
+            "path": "", "type": "file", "digest": file_digest(source_root),
+            **metadata,
+        }]
+    entries = [{"path": "", "type": "directory", **metadata}]
+    _, mounted_entries = _tree_identity(source_root)
+    entries.extend(mounted_entries)
+    return entries
+
+
 def _write_mount_image_archive(original: Path, mounts: list[dict[str, Any]], inspection: Mapping[str, Any], output: Path) -> str:
     rootfs = {entry["path"]: entry for entry in inspection["rootfs_entries"]}
     targets = {
@@ -3143,24 +3165,10 @@ def _write_mount_image_archive(original: Path, mounts: list[dict[str, Any]], ins
         for mount_index, mount in enumerate(mounts):
             target = targets[mount["target"]]
             source_root = Path(mount["source"])
-            if "delivery_entries" in mount:
-                entries = mount["delivery_entries"]
-            else:
-                if mount["source_type"] == "file":
-                    details = source_root.lstat()
-                    entries = [{
-                        "path": "", "type": "file", "digest": file_digest(source_root), "mode": stat.S_IMODE(details.st_mode),
-                        "uid": details.st_uid, "gid": details.st_gid, "size": details.st_size, "mtime_ns": details.st_mtime_ns,
-                    }]
-                else:
-                    details = source_root.lstat()
-                    entries = [{
-                        "path": "", "type": "directory", "mode": stat.S_IMODE(details.st_mode),
-                        "uid": details.st_uid, "gid": details.st_gid, "size": details.st_size, "mtime_ns": details.st_mtime_ns,
-                    }]
-                    _, mounted_entries = _tree_identity(source_root)
-                    entries.extend(mounted_entries)
-                mount["delivery_entries"] = entries
+            entries = _rebuild_mount_delivery_entries(mount)
+            if "delivery_entries" in mount and mount["delivery_entries"] != entries:
+                raise ValueError(f"sealed-source/construction-metadata mismatch for {mount['target']}")
+            mount["delivery_entries"] = entries
             for path in list(pending):
                 if covered(path, target):
                     del pending[path]

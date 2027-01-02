@@ -86,6 +86,7 @@ from scripts.validate_rocm_parity import (
     _check_oci_launch_state,
     _check_oci_mount_identities,
     _check_mount_delivery,
+    _check_mount_construction_entries,
     _check_mount_delivery_timestamps,
     _check_mount_import_platform,
     _mount_image_config_matches,
@@ -15269,33 +15270,58 @@ def test_mount_archive_preserves_original_and_mounted_hardlinks_with_exact_pax_m
         archive.addfile(link)
     source = tmp_path / "source"
     source.mkdir()
-    (source / "first").write_bytes(b"mounted hardlink payload\n")
+    (source / "first").write_bytes(b"mounted first hardlink group\n")
     os.link(source / "first", source / "second")
-    for path in (source, source / "first", source / "second"):
+    (source / "third").write_bytes(b"mounted second hardlink group\n")
+    os.link(source / "third", source / "fourth")
+    paths = [source, source / "first", source / "second", source / "third", source / "fourth"]
+    for path in paths:
         os.utime(path, ns=(timestamp_ns, timestamp_ns))
-    _, entries = _tree_identity(source)
+    mounts = oci_runtime_module._normalize_mounts(oci_runtime_module._seal_directory_mounts(
+        [{"source": str(source), "target": "/mounted", "read_only": True}], tmp_path / "evidence",
+    ))
+    sealed = Path(mounts[0]["source"])
+    assert _tree_identity(source) == _tree_identity(sealed)
+    assert mounts[0]["source_digest"] == mounts[0]["original_source_digest"]
+    assert (sealed / "first").stat().st_ino == (sealed / "second").stat().st_ino
+    assert (sealed / "third").stat().st_ino == (sealed / "fourth").stat().st_ino
+    assert (sealed / "first").stat().st_ino != (sealed / "third").stat().st_ino
+    _, original_entries = _tree_identity(source)
     details = source.lstat()
-    delivery_entries = [{
+    expected_entries = [{
         "path": "", "type": "directory", "mode": details.st_mode & 0o7777,
         "uid": details.st_uid, "gid": details.st_gid, "size": details.st_size, "mtime_ns": details.st_mtime_ns,
-    }, *entries]
-    mounts = [{
-        "source": str(source), "target": "/mounted", "source_type": "directory",
-        "read_only": True, "sealed": True, "delivery_entries": delivery_entries,
-    }]
+    }, *original_entries]
     derived = tmp_path / "derived.tar"
     oci_runtime_module._write_mount_image_archive(original, mounts, {"rootfs_entries": []}, derived)
+    assert mounts[0]["delivery_entries"] == expected_entries
+    assert {
+        frozenset(entry["hardlink_group"])
+        for entry in mounts[0]["delivery_entries"] if "hardlink_group" in entry
+    } == {frozenset(("first", "second")), frozenset(("third", "fourth"))}
+    _check_mount_construction_entries(mounts)
     with tarfile.open(derived, "r:*") as archive:
         for name in ("keep", "keep-link"):
             assert archive.getmember(name).pax_headers["mtime"] == pax_mtime
         assert archive.getmember("keep-link").islnk() and archive.getmember("keep-link").linkname == "keep"
         first = archive.getmember("mounted/first")
         second = archive.getmember("mounted/second")
-        assert first.isfile() and archive.extractfile(first).read() == b"mounted hardlink payload\n"
+        third = archive.getmember("mounted/third")
+        fourth = archive.getmember("mounted/fourth")
+        assert first.isfile() and archive.extractfile(first).read() == b"mounted first hardlink group\n"
         assert second.islnk() and second.linkname == "mounted/first"
-        for member in (archive.getmember("mounted"), first, second):
+        assert fourth.isfile() and archive.extractfile(fourth).read() == b"mounted second hardlink group\n"
+        assert third.islnk() and third.linkname == "mounted/fourth"
+        for member in (archive.getmember("mounted"), first, second, third, fourth):
             assert member.pax_headers["mtime"] == pax_mtime
     _check_mount_delivery_timestamps(derived, mounts, {"rootfs_entries": []})
+
+    forged = copy.deepcopy(mounts)
+    next(entry for entry in forged[0]["delivery_entries"] if entry["path"] == "first")["mtime_ns"] += 1
+    with pytest.raises(ValueError, match="sealed-source/construction-metadata mismatch"):
+        oci_runtime_module._write_mount_image_archive(original, forged, {"rootfs_entries": []}, tmp_path / "forged.tar")
+    with pytest.raises(ParityError, match="sealed-source/construction-metadata mismatch"):
+        _check_mount_construction_entries(forged)
 
 
 @pytest.mark.parametrize("mtime_ns,expected_seconds,expected_pax", [
@@ -15314,16 +15340,10 @@ def test_mount_archive_signed_mtime_roundtrip(tmp_path, mtime_ns, expected_secon
     source = tmp_path / f"source-{mtime_ns}"
     content = b"signed timestamp payload\n"
     source.write_bytes(content)
-    details = source.lstat()
-    entry = {
-        "path": "", "type": "file", "digest": "sha256:" + hashlib.sha256(content).hexdigest(),
-        "mode": details.st_mode & 0o7777, "uid": details.st_uid, "gid": details.st_gid,
-        "size": len(content), "mtime_ns": mtime_ns,
-    }
-    mounts = [{
-        "source": str(source), "target": "/payload", "source_type": "file",
-        "read_only": True, "sealed": True, "delivery_entries": [entry],
-    }]
+    os.utime(source, ns=(mtime_ns, mtime_ns))
+    mounts = oci_runtime_module._normalize_mounts(oci_runtime_module._seal_directory_mounts(
+        [{"source": str(source), "target": "/payload", "read_only": True}], tmp_path / f"evidence-{mtime_ns}",
+    ))
     derived = tmp_path / f"derived-{mtime_ns}.tar"
     oci_runtime_module._write_mount_image_archive(original, mounts, {"rootfs_entries": []}, derived)
     with tarfile.open(derived, "r:*") as archive:
@@ -15331,6 +15351,7 @@ def test_mount_archive_signed_mtime_roundtrip(tmp_path, mtime_ns, expected_secon
         assert member.pax_headers.get("mtime") == expected_pax
         if expected_pax is None:
             assert member.mtime == expected_seconds
+    _check_mount_construction_entries(mounts)
     _check_mount_delivery_timestamps(derived, mounts, {"rootfs_entries": []})
     forged = copy.deepcopy(mounts)
     forged[0]["delivery_entries"][0]["mtime_ns"] += 1
@@ -15416,10 +15437,23 @@ def test_mount_archive_and_real_container_preserve_exact_mtime_nanoseconds(tmp_p
         assert derived.extractfile(derived_worker).read() == original.extractfile(original_worker).read()
     _check_oci_runtime_evidence(result, "acceptance", {result["runtime_identity"]["docker_cli_path"]})
 
-    forged = copy.deepcopy(result["requested_mounts"])
-    next(entry for entry in forged[0]["delivery_entries"] if entry["path"] == "payload")["mtime_ns"] += 1
-    with pytest.raises(ParityError, match="mounted PAX mtime mismatch for mounted/payload"):
-        _check_mount_delivery_timestamps(Path(delivery["derived_rootfs_path"]), forged, result["archive_inspection"]["inspection"])
+    forged = copy.deepcopy(result)
+    forged_entry = next(entry for entry in forged["requested_mounts"][0]["delivery_entries"] if entry["path"] == "payload")
+    forged_entry["mtime_ns"] += 1
+    forged_path = tmp_path / "coordinated-derived.tar"
+    with tarfile.open(delivery["derived_rootfs_path"], "r:*") as source_archive, tarfile.open(forged_path, "w", format=tarfile.PAX_FORMAT) as destination:
+        for member in source_archive.getmembers():
+            content = source_archive.extractfile(member).read() if member.isfile() else None
+            member = copy.deepcopy(member)
+            if member.name == "mounted/payload":
+                seconds, nanoseconds = divmod(forged_entry["mtime_ns"], 1_000_000_000)
+                member.mtime = seconds
+                member.pax_headers["mtime"] = f"{seconds}.{nanoseconds:09d}"
+            destination.addfile(member, io.BytesIO(content) if content is not None else None)
+    forged["mount_delivery"]["derived_rootfs_path"] = str(forged_path)
+    forged["mount_delivery"]["derived_rootfs_digest"] = oci_runtime_module.file_digest(forged_path)
+    with pytest.raises(ParityError, match="sealed-source/construction-metadata mismatch"):
+        _check_mount_delivery(forged, "acceptance")
 
 
 @pytest.mark.parametrize("kind", ["copy", "run"])
