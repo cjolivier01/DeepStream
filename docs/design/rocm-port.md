@@ -2908,8 +2908,8 @@ unresolved callsite and cannot bind independent repositories or filenames.
 Resolved URLs must also match every statically known repository identity,
 revision, filename, repository type, and endpoint before their assets are
 accepted, including model repositories without a URL prefix. Repository paths
-are canonicalized before comparison so dot segments cannot substitute a
-different repository.
+are canonicalized before comparison, including percent-encoded dot segments, so
+literal or encoded traversal cannot substitute a different repository.
 `datasets.load_dataset` requires an immutable revision and dataset snapshot
 evidence for Hub repositories, while direct `data_files` URLs independently
 require file evidence and reject contradictory resolver entries. Lists, tuples,

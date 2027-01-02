@@ -19574,6 +19574,7 @@ def test_huggingface_repository_identity_is_validated_with_dynamic_filename(tmp_
     for wrong in (
         f"https://huggingface.co/org/other/resolve/{revision}/weights.onnx",
         f"https://huggingface.co/org/actual/../other/resolve/{revision}/weights.onnx",
+        f"https://huggingface.co/org/actual/%2e%2e/other/resolve/{revision}/weights.onnx",
         f"https://huggingface.co/datasets/org/actual/resolve/{revision}/weights.onnx",
     ):
         arguments["resolved_urls"] = {key: wrong}

@@ -9545,7 +9545,7 @@ def _source_inventory(
                     _fail(parts.path.startswith(endpoint_path + "/" + prefix), f"Hugging Face repository-type/resolution contradiction for {download['resolution_key']}")
                 repository = download.get("repository_identity")
                 if repository:
-                    relative_path = posixpath.normpath(parts.path[len(endpoint_path):])
+                    relative_path = posixpath.normpath(re.sub(r"%2[eE]", ".", parts.path[len(endpoint_path):]))
                     expected_repository = posixpath.normpath(f"/{prefix}{repository}/")
                     _fail(relative_path.startswith(expected_repository), f"Hugging Face repository/resolution contradiction for {download['resolution_key']}")
                 revision = download.get("revision")
