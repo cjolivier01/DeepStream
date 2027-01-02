@@ -14520,12 +14520,71 @@ def test_cached_file_alias_is_rejected_at_seal_normalize_and_independent_checks(
         _check_oci_mount_identities({"requested_mounts": [mount]})
 
 
+def test_cached_directory_cross_original_hardlink_is_rejected_and_cannot_leak_mutation(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    payload = source / "payload"
+    payload.write_bytes(b"original directory payload\n")
+    request = [{"source": str(source), "target": "/directory", "read_only": True}]
+    sealed_mount = oci_runtime_module._seal_directory_mounts(request, tmp_path)[0]
+    mount = oci_runtime_module._normalize_mounts([sealed_mount])[0]
+    snapshot = Path(mount["source"])
+    sealed_payload = snapshot / "payload"
+    sealed_payload.unlink()
+    os.link(payload, sealed_payload)
+    with pytest.raises(ValueError, match="sealed directory snapshot.*external hardlink|sealed directory snapshot is not independent"):
+        oci_runtime_module._seal_directory_mounts(request, tmp_path)
+    with pytest.raises(ValueError, match="sealed directory snapshot.*external hardlink|sealed directory snapshot is not independent"):
+        oci_runtime_module._normalize_mounts([sealed_mount])
+    with pytest.raises(ValueError, match="sealed directory snapshot.*external hardlink|sealed directory snapshot is not independent"):
+        oci_runtime_module._assert_mounts_unchanged([mount])
+    with pytest.raises(ParityError, match="sealed directory snapshot.*external hardlink|sealed directory snapshot is not independent"):
+        _check_oci_mount_identities({"requested_mounts": [mount]})
+
+    shutil.rmtree(snapshot)
+    Path(mount["source"] + ".json").unlink()
+    mount = oci_runtime_module._normalize_mounts(oci_runtime_module._seal_directory_mounts(request, tmp_path))[0]
+    sealed_payload = Path(mount["source"]) / "payload"
+    original_timestamp = sealed_payload.stat().st_mtime_ns
+    payload.write_bytes(b"mutated original payload\n")
+    assert sealed_payload.read_bytes() == b"original directory payload\n"
+    payload.write_bytes(b"original directory payload\n")
+    os.utime(payload, ns=(original_timestamp, original_timestamp))
+    oci_runtime_module._assert_mounts_unchanged([mount])
+    _check_oci_mount_identities({"requested_mounts": [mount]})
+
+
+def test_directory_internal_hardlinks_remain_independent(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    first = source / "first"
+    second = source / "second"
+    first.write_bytes(b"internal hardlink payload\n")
+    os.link(first, second)
+    request = [{"source": str(source), "target": "/directory", "read_only": True}]
+    mount = oci_runtime_module._normalize_mounts(oci_runtime_module._seal_directory_mounts(request, tmp_path))[0]
+    snapshot = Path(mount["source"])
+    assert (snapshot / "first").stat().st_ino == (snapshot / "second").stat().st_ino
+    assert (snapshot / "first").stat().st_nlink == 2
+    oci_runtime_module._assert_mounts_unchanged([mount])
+    _check_oci_mount_identities({"requested_mounts": [mount]})
+    timestamp = (snapshot / "first").stat().st_mtime_ns
+    first.write_bytes(b"changed original payload\n")
+    assert (snapshot / "first").read_bytes() == (snapshot / "second").read_bytes() == b"internal hardlink payload\n"
+    first.write_bytes(b"internal hardlink payload\n")
+    os.utime(first, ns=(timestamp, timestamp))
+    oci_runtime_module._assert_mounts_unchanged([mount])
+    _check_oci_mount_identities({"requested_mounts": [mount]})
+
+
+@pytest.mark.parametrize("read_only_state", [True, False])
 @pytest.mark.parametrize("missing", ["original_source", "original_source_digest"])
-def test_sealed_mount_provenance_is_required(tmp_path, missing):
+def test_sealed_mount_provenance_is_required(tmp_path, missing, read_only_state):
     source = tmp_path / "source"
     source.write_bytes(b"payload\n")
     sealed_mount = oci_runtime_module._seal_directory_mounts([{"source": str(source), "target": "/payload", "read_only": True}], tmp_path)[0]
     mount = oci_runtime_module._normalize_mounts([sealed_mount])[0]
+    sealed_mount["read_only"] = mount["read_only"] = read_only_state
     del sealed_mount[missing]
     del mount[missing]
     with pytest.raises(ValueError, match=missing):
@@ -14555,6 +14614,16 @@ def test_canonical_json_handles_all_unpaired_surrogates_without_collisions(tmp_p
             document = json.loads(path.read_text())
             assert document["host"] == value
             assert document["record_digest"] == _digest({"host": value})
+    pair = "\ud800\udcff"
+    scalar = "\U000100ff"
+    assert canonical_digest(pair) == canonical_digest(scalar) == _digest(pair) == _digest(scalar)
+    assert execution_module.record_json_dumps({"host": pair}) == execution_module.record_json_dumps({"host": scalar})
+    for writer in (execution_module._write_json, oci_runtime_module._write_record):
+        path = tmp_path / f"pair-{writer.__module__.replace('.', '-')}.json"
+        writer(path, {"host": pair})
+        document = execution_module._load_json(path, execution_module.file_digest(path), "surrogate pair")
+        assert document["host"] == scalar
+        assert document["record_digest"] == _digest({"host": scalar}) == _digest({"host": pair})
     assert execution_module.record_json_dumps("\ud800") != execution_module.record_json_dumps("\\ud800")
     for ordinary in ("ascii", "\u00ff", "\U0001f600", "\udc80", "\udcff"):
         payload = json.dumps(ordinary, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "surrogateescape")

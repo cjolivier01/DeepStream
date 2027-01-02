@@ -2081,8 +2081,26 @@ def _validate_file_snapshot_independence(snapshot: Path, original: Path) -> None
         raise ValueError(f"sealed file snapshot is not an independent regular file: {snapshot}") from error
 
 
+def _validate_directory_snapshot_independence(snapshot: Path, original: Path, entries: list[dict[str, Any]]) -> None:
+    try:
+        if not snapshot.is_dir() or snapshot.is_symlink() or snapshot.samefile(original):
+            raise ValueError("sealed directory snapshot is not independent of the original")
+        for entry in entries:
+            if entry["type"] != "file":
+                continue
+            path = snapshot.joinpath(*entry["path"].split("/"))
+            details = path.lstat()
+            expected_links = len(entry.get("hardlink_group") or [entry["path"]])
+            if not stat.S_ISREG(details.st_mode) or details.st_nlink != expected_links:
+                raise ValueError(f"sealed directory snapshot has an external hardlink: {path}")
+    except (OSError, ValueError) as error:
+        raise ValueError(f"sealed directory snapshot is not independent of the original: {snapshot}") from error
+
+
 def _validate_mount_snapshot(source: Path, original_digest: str, snapshot: Path, identity_path: Path, source_is_directory: bool) -> None:
-    if not source_is_directory:
+    if source_is_directory:
+        _validate_directory_snapshot_independence(snapshot, source, _tree_identity(snapshot)[1])
+    else:
         _validate_file_snapshot_independence(snapshot, source)
     try:
         identity = json.loads(identity_path.read_text())
@@ -2212,7 +2230,9 @@ def _normalize_mounts(
             source_digest = file_digest(source)
         elif source.is_dir():
             source_type = "directory"
-            source_digest = _tree_identity(source)[0]
+            source_digest, source_entries = _tree_identity(source)
+            if mount.get("sealed") is True and "original_source" in mount:
+                _validate_directory_snapshot_independence(source, Path(str(mount["original_source"])), source_entries)
         else:
             raise ValueError(f"bind mount source must be a regular file or directory: {source}")
         if mount.get("sealed") is True and source_type == "file" and "original_source" in mount:
@@ -2241,9 +2261,9 @@ def _original_directory_mount_entries_match(original_entries: list[dict[str, Any
 
 def _assert_mounts_unchanged(mounts: Iterable[Mapping[str, Any]]) -> None:
     for mount in mounts:
+        _validate_sealed_mount_provenance(mount)
         if not mount["read_only"]:
             continue
-        _validate_sealed_mount_provenance(mount)
         source = Path(str(mount["source"]))
         source_entries = None
         if mount["source_type"] == "file" and mount.get("sealed") is True and "original_source" in mount:
@@ -2252,6 +2272,8 @@ def _assert_mounts_unchanged(mounts: Iterable[Mapping[str, Any]]) -> None:
             current = file_digest(source)
         else:
             current, source_entries = _tree_identity(source)
+            if mount.get("sealed") is True and "original_source" in mount:
+                _validate_directory_snapshot_independence(source, Path(str(mount["original_source"])), source_entries)
         if current != mount["source_digest"]:
             raise ValueError(f"bind mount source changed during container execution: {source}")
         original = mount.get("original_source")

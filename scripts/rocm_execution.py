@@ -66,12 +66,20 @@ _REQUIRED_SEALS = _F_SEAL_SEAL | _F_SEAL_WRITE | _F_SEAL_GROW | _F_SEAL_SHRINK
 def canonical_json_bytes(value: Any) -> bytes:
     text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     escaped = []
-    for character in text:
-        codepoint = ord(character)
+    index = 0
+    while index < len(text):
+        codepoint = ord(text[index])
+        if 0xD800 <= codepoint <= 0xDBFF and index + 1 < len(text):
+            low = ord(text[index + 1])
+            if 0xDC00 <= low <= 0xDFFF:
+                escaped.append(chr(0x10000 + ((codepoint - 0xD800) << 10) + low - 0xDC00))
+                index += 2
+                continue
         if 0xD800 <= codepoint <= 0xDFFF and not 0xDC80 <= codepoint <= 0xDCFF:
             escaped.append(f"\\u{codepoint:04x}")
         else:
-            escaped.append(character)
+            escaped.append(text[index])
+        index += 1
     return "".join(escaped).encode("utf-8", "surrogateescape")
 
 
