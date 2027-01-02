@@ -89,17 +89,6 @@ def _validate_auxiliary_operation(method: dict[str, Any]) -> None:
             raise ValueError(f"acceptance method {method_id} must use inline reviewed installation logic")
 
 
-def _uses_chmod_reference(argv: list[str]) -> bool:
-    if len(argv) != 3 or argv[:2] != ["/bin/sh", "-c"]:
-        return False
-    commands = auxiliary_shell_commands(argv[2])
-    return any(
-        command and command[0] == "/bin/chmod"
-        and any(argument == "--reference" or argument.startswith("--reference=") for argument in command[1:])
-        for command in commands
-    )
-
-
 def _validate_compilation_method(method: dict[str, Any], environment: dict[str, str]) -> None:
     method_type = method.get("method_type")
     if method_type not in {"compilation", "auxiliary", "package"}:
@@ -256,7 +245,7 @@ def run_production(manifest_path: Path) -> dict[str, Any]:
                 raise ValueError(f"acceptance method {method_id} compiler link-input declaration mismatch: actual={sorted(expanded_link_inputs)} declared={method.get('link_inputs', [])}")
         else:
             operation = method.get("operation")
-            metadata_required = operation in {"metadata", "link-assets"} or operation in {"install-assets", "native-finalize"} and _uses_chmod_reference(invocation["argv"])
+            metadata_required = operation in {"metadata", "link-assets", "install-assets", "native-finalize"}
             actual_inputs = activity_inputs | activity_metadata_inputs if metadata_required else activity_inputs
             if actual_inputs != set(source_inputs):
                 raise ValueError(f"acceptance method {method_id} auxiliary actual/declared input closure mismatch: actual={sorted(actual_inputs)} declared={sorted(source_inputs)}")

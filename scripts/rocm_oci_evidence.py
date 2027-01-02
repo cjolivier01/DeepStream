@@ -610,6 +610,32 @@ def _ensure_parents(rootfs: dict[str, dict[str, Any]], path: str, label: str) ->
             _fail(entry["type"] == "directory", f"nondirectory parent {parent} while applying {label}: {path}")
 
 
+def _logical_layer_path(rootfs: dict[str, dict[str, Any]], path: str, follow_final: bool) -> str:
+    pending = path.split("/") if path else []
+    resolved: list[str] = []
+    seen = set()
+    while pending:
+        part = pending.pop(0)
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            _fail(bool(resolved), f"escaping logical whiteout path: {path}")
+            resolved.pop()
+            continue
+        current = "/".join([*resolved, part])
+        entry = rootfs.get(current)
+        if entry is not None and entry["type"] == "symlink" and (pending or follow_final):
+            _fail(current not in seen, f"symlink cycle in logical whiteout path: {path}")
+            seen.add(current)
+            pending = [*entry["target"].split("/"), *pending]
+            resolved = []
+            continue
+        if pending and entry is not None:
+            _fail(entry["type"] == "directory", f"nondirectory parent {current} in logical whiteout path: {path}")
+        resolved.append(part)
+    return "/".join(resolved)
+
+
 def _bind_hardlink(rootfs: dict[str, dict[str, Any]], path: str, visiting: set[str], label: str) -> dict[str, Any]:
     entry = rootfs.get(path)
     _fail(entry is not None, f"missing hardlink target in {label}: {path}")
@@ -632,9 +658,9 @@ def _apply_layer(rootfs: dict[str, dict[str, Any]], operations: list[dict[str, A
     label = f"OCI layer {layer_index}"
     for operation in operations:
         if operation["type"] == "whiteout":
-            _remove_path(rootfs, operation["path"])
+            _remove_path(rootfs, _logical_layer_path(rootfs, operation["path"], follow_final=False))
         elif operation["type"] == "opaque":
-            _remove_children(rootfs, operation["path"])
+            _remove_children(rootfs, _logical_layer_path(rootfs, operation["path"], follow_final=True))
     for operation in operations:
         if operation["type"] in {"whiteout", "opaque"}:
             continue

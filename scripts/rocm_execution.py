@@ -656,6 +656,7 @@ def read_activity_trace(
     ordinal = 0
     pending_inheritance = {}
     proc_exec_inheritance = {}
+    pending_child_candidates = {}
     exited_pids = set()
     exec_unshared = set()
     cwd_unshared = set()
@@ -695,6 +696,8 @@ def read_activity_trace(
             if len(pending_inheritance) > 1:
                 raise ValueError("ambiguous process inheritance in activity trace")
             parent_pid = next(reversed(pending_inheritance))
+            if pending_child_candidates.setdefault(parent_pid, pid) != pid:
+                raise ValueError("ambiguous process inheritance in activity trace")
             parent_context, parent_descriptors, arguments = pending_inheritance[parent_pid]
             working_directories[pid] = parent_context if "CLONE_FS" in arguments else {"cwd": parent_context["cwd"]}
             descriptor_tables[pid] = parent_descriptors if "CLONE_FILES" in arguments else dict(parent_descriptors)
@@ -800,7 +803,7 @@ def read_activity_trace(
             raise ValueError("RESOLVE_IN_ROOT and RESOLVE_BENEATH are mutually exclusive")
         if no_xdev:
             raise ValueError("RESOLVE_NO_XDEV requires mount identity evidence")
-        proc_match = re.fullmatch(r"/proc/(?:self|(\d+))/exe", value)
+        proc_match = re.fullmatch(r"/proc/+(?:self|(\d+))/+exe", value)
         if proc_match and (not preserve_final or syscall in {"readlink", "readlinkat"}):
             if no_magiclinks:
                 raise ValueError("magic-link traversal is disabled by openat2")
@@ -1113,6 +1116,10 @@ def read_activity_trace(
         close_generation = pending_close_generations.pop((pid, syscall), None) if syscall == "close" else None
         if result.startswith("-") or not result[:1].isdigit():
             satisfied_closes.discard((pid, syscall))
+            if syscall in process_syscalls:
+                pending_child_candidates.pop(pid, None)
+                pending_inheritance.pop(pid, None)
+                proc_exec_inheritance.pop(pid, None)
             if syscall in {"execve", "execveat", "close_range"} and pid in unshared_tables:
                 descriptor_tables[pid] = unshared_tables.pop(pid)
                 if not unshared_previous.pop(pid, False):
@@ -1135,6 +1142,9 @@ def read_activity_trace(
             child = result.split()[0]
             if not child.isdigit() or int(child) <= 0:
                 raise ValueError(f"invalid child PID in activity trace: {line}")
+            candidate = pending_child_candidates.pop(pid, None)
+            if candidate is not None and candidate != child:
+                raise ValueError(f"process child identity mismatch in activity trace: expected {candidate}, got {child}")
             if child in exited_pids:
                 reset_reused_pid(child)
             inherited_target = proc_exec_inheritance.pop(pid, proc_exec_state.get(pid))
