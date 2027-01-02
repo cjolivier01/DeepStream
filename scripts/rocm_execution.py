@@ -33,8 +33,9 @@ ACTIVITY_DEVICE_SEARCH_PATHS = (
     Path("/sys/class/kfd"), Path("/sys/class/drm"), Path("/sys/dev/char"),
     Path("/sys/devices/system/cpu"), Path("/sys/devices/system/memory"), Path("/sys/devices/system/node"),
 )
-EXECUTION_SUPERVISOR_DELAY_US = 100000
+EXECUTION_SUPERVISOR_DELAY_US = 1000000
 EXECUTION_SUPERVISOR_READLINK_DELAY_US = 100000
+EXECUTION_SUPERVISOR_EXEC_DELAY_US = 1000000
 EXECUTION_SUPERVISOR_TIMEOUT_NS = 120_000_000_000
 EXECUTION_SUPERVISOR_SYSCALLS = {
     "x86_64": {"open": 2, "openat": 257, "openat2": 437},
@@ -111,6 +112,23 @@ def resolve_executable(executable: str, cwd: Path, environment: dict[str, str]) 
     raise FileNotFoundError(errno.ENOENT, "executable not found using execvp PATH semantics", executable)
 
 
+def logical_executable_candidate(executable: str, cwd: Path, environment: dict[str, str]) -> str:
+    if "/" in executable:
+        return executable
+    working_directory = Path(cwd).resolve(strict=True)
+    for directory in environment.get("PATH", os.defpath).split(os.pathsep):
+        candidate_text = f"{directory or '.'}/{executable}"
+        candidate = Path(candidate_text)
+        resolved_candidate = candidate if candidate.is_absolute() else working_directory / candidate
+        try:
+            resolved = resolved_candidate.resolve(strict=True)
+        except FileNotFoundError:
+            continue
+        if resolved.is_file() and os.access(resolved, os.X_OK):
+            return candidate_text
+    return executable
+
+
 @dataclass
 class _SealedImage:
     fd: int
@@ -123,6 +141,10 @@ class _SealedImage:
     @property
     def source_path(self) -> str:
         return self.evidence["source"]["path"]
+
+    @property
+    def exec_path(self) -> str:
+        return self.evidence["source"]["exec_path"]
 
 
 @dataclass
@@ -173,7 +195,7 @@ def _memfd_create(name: str) -> int:
     return descriptor
 
 
-def _seal_executable(path: Path, role: str) -> _SealedImage:
+def _seal_executable(path: Path, role: str, exec_path: str | None = None) -> _SealedImage:
     source_path = Path(path).resolve(strict=True)
     if not source_path.is_file() or not os.access(source_path, os.X_OK):
         raise PermissionError(errno.EACCES, "sealed execution source is not a regular executable", str(source_path))
@@ -228,6 +250,7 @@ def _seal_executable(path: Path, role: str) -> _SealedImage:
             "kind": kind,
             "source": {
                 "path": str(source_path),
+                "exec_path": exec_path if exec_path is not None else str(source_path),
                 "digest": copied_digest,
                 "device": source_stat.st_dev,
                 "inode": source_stat.st_ino,
@@ -291,6 +314,7 @@ def _image_reference(image: _SealedImage) -> dict[str, Any]:
         "role": image.evidence["role"],
         "kind": image.evidence["kind"],
         "source_path": image.source_path,
+        "exec_path": image.exec_path,
         "source_digest": image.evidence["source"]["digest"],
         "sealed_digest": image.evidence["memfd"]["digest"],
         "sealed_device": image.evidence["memfd"]["device"],
@@ -317,55 +341,101 @@ def _origin_execution_environment(source_path: str, environment: dict[str, str],
     origin = str(Path(source_path).parent)
     source_rpath = list(inspection["rpath"])
     source_runpath = list(inspection["runpath"])
-    expanded_rpath = [entry.replace("$ORIGIN", origin) for entry in source_rpath]
-    expanded_runpath = [entry.replace("$ORIGIN", origin) for entry in source_runpath]
-    actual = dict(environment)
-    origin_rewritten = any("$ORIGIN" in entry for entry in [*source_rpath, *source_runpath])
-    if origin_rewritten:
-        inherited = environment.get("LD_LIBRARY_PATH")
-        inherited_entries = [] if inherited is None else inherited.split(os.pathsep)
-        actual["LD_LIBRARY_PATH"] = os.pathsep.join([*expanded_rpath, *inherited_entries, *expanded_runpath])
+    origin_rewritten = any("$ORIGIN" in entry or "${ORIGIN}" in entry for entry in [*source_rpath, *source_runpath])
     evidence = {
         "origin": origin,
         "origin_rewritten": origin_rewritten,
         "source_rpath": source_rpath,
         "source_runpath": source_runpath,
-        "expanded_rpath": expanded_rpath,
-        "expanded_runpath": expanded_runpath,
+        "library_path_synthesized": False,
         "logical_library_path": environment.get("LD_LIBRARY_PATH"),
-        "actual_library_path": actual.get("LD_LIBRARY_PATH"),
+        "actual_library_path": environment.get("LD_LIBRARY_PATH"),
     }
-    return actual, evidence
+    return dict(environment), evidence
 
 
-def _prepare_execution_image(executable_path: Path, arguments: list[str], cwd: Path, environment: dict[str, str]) -> _PreparedExecutionImage:
+def _env_runtime(optional: str | None, cwd: Path, environment: dict[str, str]) -> tuple[Path, str, list[str], dict[str, Any]]:
+    if optional is None:
+        raise ValueError("/usr/bin/env shebang requires a runtime command")
+    form = "simple"
+    if optional.startswith("-S"):
+        form = "split-string"
+        declaration = optional[2:].lstrip(" \t")
+    elif optional.startswith("--split-string="):
+        form = "split-string"
+        declaration = optional.removeprefix("--split-string=").lstrip(" \t")
+    elif optional.startswith("--split-string"):
+        form = "split-string"
+        declaration = optional.removeprefix("--split-string").lstrip(" \t")
+    else:
+        declaration = optional
+    if form == "split-string":
+        if not declaration or any(character in declaration for character in ("'", '"', "\\")):
+            raise ValueError("env -S quoting and escapes are unsupported for sealed execution")
+        fields = declaration.split()
+    else:
+        if optional.startswith("--"):
+            declaration = optional.removeprefix("--")
+            if not declaration or any(character.isspace() for character in declaration):
+                raise ValueError("unsupported env command after option delimiter")
+            fields = [declaration]
+        else:
+            if optional.startswith("-") or any(character.isspace() for character in optional):
+                raise ValueError("unsupported /usr/bin/env shebang options for sealed execution")
+            fields = [optional]
+    runtime = fields[0]
+    runtime_path = resolve_executable(runtime, cwd, environment)
+    exec_path = logical_executable_candidate(runtime, cwd, environment)
+    return runtime_path, exec_path, fields[1:], {
+        "form": form,
+        "selected_runtime": runtime,
+        "resolved_runtime_path": str(runtime_path),
+        "runtime_exec_path": exec_path,
+        "runtime_arguments": fields[1:],
+    }
+
+
+def _prepare_execution_image(executable_path: Path, arguments: list[str], cwd: Path, environment: dict[str, str], logical_exec_path: str) -> _PreparedExecutionImage:
     images: list[_SealedImage] = []
     chain = []
     actual_argv = list(arguments)
     try:
-        current = _seal_executable(executable_path, "logical_executable")
+        current = _seal_executable(executable_path, "logical_executable", logical_exec_path)
         images.append(current)
         while current.evidence["kind"] == "shebang":
             if len(chain) >= 4:
                 raise ValueError("shebang interpreter recursion exceeds four scripts")
             interpreter, optional = _shebang_declaration(current)
+            env_resolution = None
+            runtime_arguments = []
+            effective_interpreter = interpreter
+            interpreter_exec_path = interpreter
             interpreter_path = resolve_executable(interpreter, cwd, environment)
-            following = _seal_executable(interpreter_path, "shebang_interpreter")
+            if interpreter_path == Path("/usr/bin/env"):
+                interpreter_path, interpreter_exec_path, runtime_arguments, env_resolution = _env_runtime(optional, cwd, environment)
+                effective_interpreter = env_resolution["selected_runtime"]
+            following = _seal_executable(interpreter_path, "shebang_interpreter", interpreter_exec_path)
             images.append(following)
             chain.append({
                 "script_path": current.source_path,
+                "script_exec_path": current.exec_path,
                 "script_digest": current.evidence["source"]["digest"],
                 "script_sealed_digest": current.evidence["memfd"]["digest"],
                 "interpreter_argument": interpreter,
+                "effective_interpreter_argument": effective_interpreter,
                 "interpreter_path": following.source_path,
+                "interpreter_exec_path": following.exec_path,
                 "interpreter_digest": following.evidence["source"]["digest"],
                 "interpreter_sealed_digest": following.evidence["memfd"]["digest"],
                 "optional_argument": optional,
+                "runtime_arguments": runtime_arguments,
+                "env_resolution": env_resolution,
             })
             actual_argv = [
-                interpreter,
-                *([optional] if optional is not None else []),
-                current.source_path,
+                effective_interpreter,
+                *runtime_arguments,
+                *([] if env_resolution is not None else [optional] if optional is not None else []),
+                current.exec_path,
                 *actual_argv[1:],
             ]
             current = following
@@ -373,8 +443,8 @@ def _prepare_execution_image(executable_path: Path, arguments: list[str], cwd: P
             if os.uname().machine.lower() not in EXECUTION_SUPERVISOR_SYSCALLS:
                 raise ValueError("script supervision is unsupported on this architecture")
             for image in images[:-1]:
-                if len(image.descriptor_path.encode()) > len(image.source_path.encode()):
-                    raise ValueError(f"original script path is too short for sealed supervision: {image.source_path}")
+                if len(image.descriptor_path.encode()) > 4096:
+                    raise ValueError(f"sealed script descriptor path is too long for supervision: {image.source_path}")
         actual_environment, loader = _origin_execution_environment(current.source_path, environment, _sealed_elf_inspection(current))
         if loader["origin_rewritten"] and len(current.evidence["memfd"]["proc_link"].encode()) != len(current.source_path.encode()):
             raise ValueError(f"original executable path is outside the supported proc-exe length range: {current.source_path}")
@@ -808,6 +878,13 @@ def _script_injection_arguments() -> list[str]:
     return arguments
 
 
+def _exec_injection_arguments() -> list[str]:
+    arguments = []
+    for syscall in ("execve", "execveat"):
+        arguments.extend(["-e", f"inject={syscall}:delay_exit={EXECUTION_SUPERVISOR_EXEC_DELAY_US}"])
+    return arguments
+
+
 def _proc_readlink_injection_arguments() -> list[str]:
     arguments = []
     for syscall in ("readlink", "readlinkat"):
@@ -822,6 +899,7 @@ def _attached_tracer_arguments(tool_path: str, trace_path: str, activity_trace: 
         tool_path, "-f", "-q", "-s", "4096",
         "-e", f"trace={ACTIVITY_TRACE_SYSCALLS if activity_trace else 'open,openat,openat2,readlink,readlinkat,process'}",
     ]
+    arguments.extend(_exec_injection_arguments())
     if proc_supervised:
         arguments.extend(_proc_readlink_injection_arguments())
     arguments.extend(["-o", trace_path, "-A"])
@@ -865,13 +943,32 @@ def _proc_path_write(pid: int, address: int, value: bytes) -> None:
 
 def _proc_exe_trace_events(path: str, proc_link: str, source_path: str) -> int:
     count = 0
-    for line in Path(path).read_text().splitlines():
-        if not re.search(r"\breadlink(?:at)?\(", line):
+    pending = set()
+    for original_line in Path(path).read_text().splitlines():
+        pid_prefix = re.match(r"^\[pid\s+(\d+)\]\s+(.+)$", original_line)
+        line = f"{pid_prefix.group(1)} {pid_prefix.group(2)}" if pid_prefix else original_line
+        if "resumed>" not in line and not re.search(r"\breadlink(?:at)?\(", line):
             continue
-        if '"/proc/self/exe"' not in line and '"/proc/thread-self/exe"' not in line:
+        if "resumed>" not in line and '"/proc/self/exe"' not in line and '"/proc/thread-self/exe"' not in line:
+            continue
+        unfinished = re.match(r"^(\d+)\s+(readlink|readlinkat)\(.*<unfinished \.\.\.>$", line)
+        if unfinished is not None:
+            key = (unfinished.group(1), unfinished.group(2))
+            if key in pending:
+                raise ValueError(f"duplicate unfinished proc-exe readlink: {key}")
+            pending.add(key)
+            continue
+        resumed = re.match(r"^(\d+)\s+<\.\.\.\s+(readlink|readlinkat)\s+resumed>.*\s+=\s+(.+)$", line)
+        if resumed is not None:
+            key = (resumed.group(1), resumed.group(2))
+            if key in pending:
+                pending.remove(key)
+                count += 1
             continue
         if f'"{proc_link}"' in line or f'"{source_path}"' in line:
             count += 1
+    if pending:
+        raise ValueError("unfinished proc-exe readlink in activity trace")
     return count
 
 
@@ -889,10 +986,11 @@ def _workload_exit_status(path: str, pid: int) -> int | None:
 
 
 class _ExecutionSupervision:
-    def __init__(self, process: subprocess.Popen, images: list[_SealedImage], required_source_path: str | None, proc_image: _SealedImage | None, trace_path: str, handoff_config: dict[str, Any] | None = None) -> None:
+    def __init__(self, process: subprocess.Popen, images: list[_SealedImage], required_source_path: str | None, required_exec_path: str | None, proc_image: _SealedImage | None, trace_path: str, handoff_config: dict[str, Any] | None = None) -> None:
         self.process = process
         self.images = images
         self.required_source_path = required_source_path
+        self.required_exec_path = required_exec_path
         self.proc_image = proc_image
         self.trace_path = trace_path
         self.handoff_config = handoff_config
@@ -950,13 +1048,30 @@ class _ExecutionSupervision:
         redirect = self.redirects[-1]
         deadline = time.monotonic() + 5.0
         prefix = f"{redirect['pid']} "
+        pending = {}
         while time.monotonic() < deadline:
             try:
                 lines = Path(self.trace_path).read_text().splitlines()
             except OSError:
                 lines = []
-            for line in lines:
-                if line.startswith(prefix) and (redirect["source_path"] in line or redirect["descriptor_path"] in line) and re.search(rf"=\s+{redirect['fd']}(?:\s|$)", line):
+            for original_line in lines:
+                pid_prefix = re.match(r"^\[pid\s+(\d+)\]\s+(.+)$", original_line)
+                line = f"{pid_prefix.group(1)} {pid_prefix.group(2)}" if pid_prefix else original_line
+                if not line.startswith(prefix):
+                    continue
+                if (redirect["matched_path"] not in line and redirect["descriptor_path"] not in line) and not pending:
+                    continue
+                unfinished = re.match(r"^(\d+)\s+(open|openat|openat2)\(.*<unfinished \.\.\.>$", line)
+                if unfinished is not None:
+                    pending[(unfinished.group(1), unfinished.group(2))] = True
+                    continue
+                resumed = re.match(r"^(\d+)\s+<\.\.\.\s+(open|openat|openat2)\s+resumed>.*\s+=\s+(.+)$", line)
+                if resumed is not None:
+                    key = (resumed.group(1), resumed.group(2))
+                    if pending.pop(key, None) is not None and re.fullmatch(rf"{redirect['fd']}(?:\s+\(.*\))?", resumed.group(3).strip()):
+                        return
+                    continue
+                if re.search(rf"=\s+{redirect['fd']}(?:\s|$)", line):
                     return
             time.sleep(0.001)
         raise TimeoutError("initial sealed script open was not present in the tracer output")
@@ -1156,18 +1271,20 @@ class _ExecutionSupervision:
                     address = int(fields[1 if syscall == "open" else 2], 0)
                     key = (pid, address)
                     if key in self.pending:
-                        image, original = self.pending[key]
+                        image, original, matched_path = self.pending[key]
                         opened = self._sealed_descriptor(pid, image)
                         if opened is None:
                             continue
-                        _proc_path_write(pid, address, original + b"\0")
-                        if _proc_path_read(pid, address, len(original)) != original:
+                        _proc_path_write(pid, address, original_region)
+                        if _proc_path_read(pid, address, len(original_region)) != original_region:
                             raise ValueError("could not restore the original script pathname")
-                        self.redirected.add(image.source_path)
+                        self.redirected.add(image.exec_path)
                         self.redirects.append({
                             "pid": pid,
                             "syscall": syscall,
                             "source_path": image.source_path,
+                            "exec_path": image.exec_path,
+                            "matched_path": matched_path,
                             "descriptor_path": image.descriptor_path,
                             "sealed_digest": image.evidence["memfd"]["digest"],
                             **opened,
@@ -1176,18 +1293,20 @@ class _ExecutionSupervision:
                         del self.pending[key]
                         continue
                     for image in self.images:
-                        if image.source_path in self.redirected:
+                        if image.exec_path in self.redirected:
                             continue
-                        original = image.source_path.encode()
-                        try:
-                            current = _proc_path_read(pid, address, len(original))
-                        except OSError:
-                            continue
-                        if current == original:
-                            _proc_path_write(pid, address, image.descriptor_path.encode() + b"\0")
-                            self.pending[key] = (image, original)
-                            break
-                if self.handoff_config is not None and self.handoff_observation is None and self.required_source_path in self.redirected and not self.pending:
+                        sealed = image.descriptor_path.encode()
+                        for candidate in dict.fromkeys((image.exec_path, image.source_path)):
+                            original = candidate.encode()
+                            try:
+                                original_region = _proc_path_read(pid, address, max(len(original) + 1, len(sealed) + 1))
+                            except OSError:
+                                continue
+                            if original_region[:len(original)] == original:
+                                _proc_path_write(pid, address, sealed + b"\0")
+                                self.pending[key] = (image, original_region, candidate)
+                                break
+                if self.handoff_config is not None and self.handoff_observation is None and self.required_exec_path in self.redirected and not self.pending:
                     self._handoff_tracer()
                 time.sleep(0.0002)
             if self.proc_image is not None:
@@ -1196,7 +1315,7 @@ class _ExecutionSupervision:
                     raise ValueError(f"proc-exe supervision missed {expected_rewrites - len(self.proc_exe_rewrites)} readlink results")
             if self.pending:
                 raise ValueError("script supervision ended with an unrestored script pathname")
-            if self.required_source_path is not None and self.required_source_path not in self.redirected:
+            if self.required_exec_path is not None and self.required_exec_path not in self.redirected:
                 raise ValueError(f"script supervision did not seal the required initial read: {self.required_source_path}")
         except Exception as error:
             if self.error is None:
@@ -1224,11 +1343,12 @@ class _ExecutionSupervision:
             "workload_pid": self.workload_pid,
             "workload_exit_code": workload_exit_code,
             "required_source_path": self.required_source_path,
+            "required_exec_path": self.required_exec_path,
             "redirects": self.redirects,
             "proc_exe_rewrites": self.proc_exe_rewrites,
             "handoff": self.handoff_observation,
             "pending_repairs": len(self.pending),
-            "completed": self.error is None and (self.required_source_path is None or self.required_source_path in self.redirected and self.handoff_observation is not None and self.handoff_observation.get("completed") is True and workload_exit_code is not None) and not self.pending and not self.thread.is_alive(),
+            "completed": self.error is None and (self.required_exec_path is None or self.required_exec_path in self.redirected and self.handoff_observation is not None and self.handoff_observation.get("completed") is True and workload_exit_code is not None) and not self.pending and not self.thread.is_alive(),
             "error": self.error,
             "open_event_limit": None,
             "timeout_ns": EXECUTION_SUPERVISOR_TIMEOUT_NS,
@@ -1468,7 +1588,7 @@ def execute(
     report_write = None
     images = []
     try:
-        prepared = _prepare_execution_image(executable_path, arguments, cwd, environment)
+        prepared = _prepare_execution_image(executable_path, arguments, cwd, environment, logical_executable_candidate(arguments[0], cwd, environment))
         images.extend(prepared.images)
         executable_digest = prepared.images[0].evidence["source"]["digest"]
         launch_arguments = prepared.actual_argv
@@ -1492,6 +1612,7 @@ def execute(
                 "-e", f"trace={ACTIVITY_TRACE_SYSCALLS if activity_trace else 'open,openat,openat2,readlink,readlinkat,process'}",
             ]
             if scripted:
+                trace_arguments.extend(_exec_injection_arguments())
                 trace_arguments.extend(_script_injection_arguments())
             if proc_supervised:
                 trace_arguments.extend(_proc_readlink_injection_arguments())
@@ -1513,11 +1634,11 @@ def execute(
                 search_paths = list(dict.fromkeys([
                     *activity_search_paths(cwd, prepared.evidence["actual_environment"]),
                     *activity_search_paths(cwd, tracer_environment),
-                    *script_activity_search_paths(prepared.evidence["images"]),
+                    *script_activity_search_paths(prepared.evidence["images"], cwd),
                     *ACTIVITY_DEVICE_SEARCH_PATHS,
                 ]))
                 symlinks, symlink_inodes, non_symlinks, sealed_directories = _activity_symlink_snapshot(
-                    cwd, snapshot_paths, search_paths, script_activity_shallow_paths(prepared.evidence["images"]),
+                    cwd, snapshot_paths, search_paths, script_activity_shallow_paths(prepared.evidence["images"], cwd),
                 )
                 inherited_descriptors = {
                     "0": {"path": "/dev/null", "directory": False, "cloexec": False},
@@ -1569,6 +1690,7 @@ def execute(
                     "argv": trace_arguments,
                     "scripts": [_image_reference(image) for image in prepared.images[:-1]] if scripted else [],
                     "required_source_path": prepared.images[-2].source_path if scripted else None,
+                    "required_exec_path": prepared.images[-2].exec_path if scripted else None,
                     "proc_image": _image_reference(prepared.final_image) if proc_supervised else None,
                     "handoff_required": scripted,
                     "handoff_mechanism": "stop-tree-append-attached-tracer-or-original-completion" if scripted else None,
@@ -1577,6 +1699,7 @@ def execute(
                     "delay_exit_us": EXECUTION_SUPERVISOR_DELAY_US,
                     "readlink_delay_enter_us": EXECUTION_SUPERVISOR_READLINK_DELAY_US,
                     "readlink_delay_exit_us": EXECUTION_SUPERVISOR_READLINK_DELAY_US,
+                    "exec_delay_us": EXECUTION_SUPERVISOR_EXEC_DELAY_US,
                     "open_event_limit": None,
                     "timeout_ns": EXECUTION_SUPERVISOR_TIMEOUT_NS,
                 }
@@ -1696,7 +1819,7 @@ def execute(
                             "activity_trace": activity_trace,
                         }
                     supervision = _ExecutionSupervision(
-                        process, prepared.images[:-1] if scripted else [], execution_supervisor["required_source_path"],
+                        process, prepared.images[:-1] if scripted else [], execution_supervisor["required_source_path"], execution_supervisor["required_exec_path"],
                         prepared.final_image if proc_supervised else None, execution_supervisor["path"], handoff_config,
                     )
                     supervision.start()
@@ -1920,18 +2043,23 @@ def activity_search_paths(cwd: Path, environment: dict[str, str]) -> list[Path]:
     return paths
 
 
-def script_activity_search_paths(images: Iterable[dict[str, Any]]) -> list[Path]:
+def _script_exec_parent(image: dict[str, Any], cwd: Path | None) -> Path:
+    parent = Path(image["source"]["exec_path"]).parent
+    return parent if parent.is_absolute() or cwd is None else cwd / parent
+
+
+def script_activity_search_paths(images: Iterable[dict[str, Any]], cwd: Path | None = None) -> list[Path]:
     paths = []
     for image in images:
         if image.get("kind") != "shebang":
             continue
-        parent = Path(image["source"]["path"]).parent
+        parent = _script_exec_parent(image, cwd)
         paths.extend([parent, parent / "../lib", parent / "../lib64", parent / "../llvm", parent / "../share", parent / "../libexec", parent / "../include", parent / "../etc"])
     return paths
 
 
-def script_activity_shallow_paths(images: Iterable[dict[str, Any]]) -> list[Path]:
-    return list(dict.fromkeys(Path(image["source"]["path"]).parent.parent for image in images if image.get("kind") == "shebang"))
+def script_activity_shallow_paths(images: Iterable[dict[str, Any]], cwd: Path | None = None) -> list[Path]:
+    return list(dict.fromkeys(_script_exec_parent(image, cwd).parent for image in images if image.get("kind") == "shebang"))
 
 
 def activity_behavior_metadata_inputs(closure: dict[str, list[str]], evidence_paths: Iterable[Path] = (), search_paths: Iterable[Path] = ()) -> set[str]:
@@ -1969,6 +2097,7 @@ def read_activity_trace(
     trace_lines = Path(path).read_text().splitlines()
     proc_exec_state = {}
     proc_exec_links = {}
+    resolved_descriptor_entry = None
     pending_exec_links = {}
     initial_cwd = Path(cwd).resolve(strict=True)
     working_directories: dict[str, dict[str, Path | None]] = {}
@@ -2157,6 +2286,8 @@ def read_activity_trace(
         raise ValueError(f"unresolved empty-path descriptor for PID {pid}: {dirfd}")
 
     def resolve(pid: str, value: str, dirfd: str = "AT_FDCWD", preserve_final: bool = False, in_root: bool = False, beneath: bool = False, no_symlinks: bool = False, no_magiclinks: bool = False, no_xdev: bool = False) -> str:
+        nonlocal resolved_descriptor_entry
+        resolved_descriptor_entry = None
         if in_root and beneath:
             raise ValueError("RESOLVE_IN_ROOT and RESOLVE_BENEATH are mutually exclusive")
         if no_xdev:
@@ -2178,6 +2309,7 @@ def read_activity_trace(
                 raise ValueError("magic-link traversal is disabled by openat2")
             if syscall in {"execve", "execveat"}:
                 pending_exec_links[pid] = entry.get("proc_link") or entry["path"]
+            resolved_descriptor_entry = entry
             value = entry["path"]
         proc_match = re.fullmatch(r"/proc/+(?:self|(\d+))/+exe", value)
         if proc_match and (not preserve_final or syscall in {"readlink", "readlinkat"}):
@@ -2759,11 +2891,8 @@ def read_activity_trace(
                 continue
             advance_descriptor_generation(descriptor_tables[pid], result_number)
             descriptor_tables[pid][result_number] = {
-                "path": entry["path"],
+                **entry,
                 "cloexec": syscall == "dup3" and len(fields) > 2 and "O_CLOEXEC" in fields[2],
-                "directory": entry.get("directory", False),
-                "enumerated": entry.get("enumerated", False),
-                "anonymous": entry.get("anonymous", False),
             }
             continue
         if syscall == "fcntl":
@@ -2781,9 +2910,7 @@ def read_activity_trace(
             if command in {"F_DUPFD", "F_DUPFD_CLOEXEC"}:
                 result_number = returned_descriptor(result)
                 advance_descriptor_generation(descriptor_tables[pid], result_number)
-                descriptor_tables[pid][result_number] = {
-                    "path": entry["path"], "cloexec": command == "F_DUPFD_CLOEXEC", "directory": entry.get("directory", False), "enumerated": entry.get("enumerated", False), "anonymous": entry.get("anonymous", False),
-                }
+                descriptor_tables[pid][result_number] = {**entry, "cloexec": command == "F_DUPFD_CLOEXEC"}
             elif command == "F_SETFD":
                 descriptor_tables[pid][number] = {**entry, "cloexec": "FD_CLOEXEC" in arguments}
             continue
@@ -2865,6 +2992,7 @@ def read_activity_trace(
                 satisfied_closes.add(reused_close)
             advance_descriptor_generation(descriptor_tables[pid], result_number)
             descriptor_tables[pid][result_number] = {
+                **(resolved_descriptor_entry or {}),
                 "path": filename, "cloexec": "O_CLOEXEC" in flags, "directory": directory_descriptor,
             }
         if "O_DIRECTORY" in flags:
@@ -3154,6 +3282,7 @@ def _historical_image_reference(image: dict[str, Any]) -> dict[str, Any]:
         "role": image["role"],
         "kind": image["kind"],
         "source_path": source["path"],
+        "exec_path": source["exec_path"],
         "source_digest": source["digest"],
         "sealed_digest": memfd["digest"],
         "sealed_device": memfd["device"],
@@ -3175,6 +3304,8 @@ def _validate_sealed_image(image: dict[str, Any], mapped_path: Callable[[str], P
     source_path = source.get("path")
     if not isinstance(source_path, str) or not Path(source_path).is_absolute():
         raise ValueError(f"invalid {label} source path")
+    if not isinstance(source.get("exec_path"), str) or not source["exec_path"] or "\0" in source["exec_path"]:
+        raise ValueError(f"invalid {label} exec path")
     source_digest = _evidence_digest(source.get("digest"), f"{label} source digest")
     sealed_digest = _evidence_digest(memfd.get("digest"), f"{label} sealed digest")
     if source_digest != sealed_digest:
@@ -3279,8 +3410,10 @@ def _validate_execution_image_evidence(invocation: dict[str, Any], mapped_path: 
         raise ValueError("sealed execution logical argv mismatch")
     if records[0]["source"]["path"] != invocation["executable_path"] or records[0]["source"]["digest"] != invocation["executable_digest"]:
         raise ValueError("sealed execution root identity mismatch")
-    actual_argv = list(invocation["argv"])
     cwd = mapped_path(invocation["cwd"])
+    if records[0]["source"]["exec_path"] != logical_executable_candidate(invocation["argv"][0], cwd, invocation["environment"]):
+        raise ValueError("sealed execution logical exec path mismatch")
+    actual_argv = list(invocation["argv"])
     for index, transition in enumerate(chain):
         current = records[index]
         following = records[index + 1]
@@ -3291,17 +3424,35 @@ def _validate_execution_image_evidence(invocation: dict[str, Any], mapped_path: 
         expected_script = (current["source"]["path"], current["source"]["digest"], current["memfd"]["digest"])
         if (transition.get("script_path"), transition.get("script_digest"), transition.get("script_sealed_digest")) != expected_script:
             raise ValueError(f"shebang script identity mismatch at level {index}")
+        if transition.get("script_exec_path") != current["source"]["exec_path"]:
+            raise ValueError(f"shebang script exec path mismatch at level {index}")
         interpreter, optional = _read_source_shebang(validated[index]["physical"])
         if transition.get("interpreter_argument") != interpreter or transition.get("optional_argument") != optional:
             raise ValueError(f"shebang declaration mismatch at level {index}")
         expected_interpreter = (following["source"]["path"], following["source"]["digest"], following["memfd"]["digest"])
         if (transition.get("interpreter_path"), transition.get("interpreter_digest"), transition.get("interpreter_sealed_digest")) != expected_interpreter:
             raise ValueError(f"shebang interpreter identity mismatch at level {index}")
-        resolved = resolve_executable(str(mapped_path(interpreter)), cwd, invocation["environment"])
+        effective_interpreter = interpreter
+        runtime_arguments = []
+        if interpreter == "/usr/bin/env":
+            expected_path, expected_exec_path, runtime_arguments, expected_env = _env_runtime(optional, cwd, invocation["environment"])
+            effective_interpreter = expected_env["selected_runtime"]
+            if transition.get("env_resolution") != expected_env:
+                raise ValueError(f"env runtime evidence mismatch at level {index}")
+            resolved = expected_path
+        else:
+            if transition.get("env_resolution") is not None:
+                raise ValueError(f"unexpected env runtime evidence at level {index}")
+            expected_exec_path = interpreter
+            resolved = resolve_executable(str(mapped_path(interpreter)), cwd, invocation["environment"])
+        if transition.get("effective_interpreter_argument") != effective_interpreter or transition.get("runtime_arguments") != runtime_arguments:
+            raise ValueError(f"effective interpreter argv mismatch at level {index}")
+        if transition.get("interpreter_exec_path") != following["source"]["exec_path"] or following["source"]["exec_path"] != expected_exec_path:
+            raise ValueError(f"interpreter exec path mismatch at level {index}")
         following_physical = validated[index + 1]["physical"]
         if resolved != following_physical and not resolved.samefile(following_physical):
             raise ValueError(f"shebang interpreter path mismatch at level {index}")
-        actual_argv = [interpreter, *([optional] if optional is not None else []), current["source"]["path"], *actual_argv[1:]]
+        actual_argv = [effective_interpreter, *runtime_arguments, *([] if interpreter == "/usr/bin/env" else [optional] if optional is not None else []), current["source"]["exec_path"], *actual_argv[1:]]
     final = validated[-1]
     if final["image"]["kind"] != "elf":
         raise ValueError("shebang chain does not terminate in an ELF interpreter")
@@ -3422,11 +3573,11 @@ def _validate_activity_execution_identity(terminal: dict[str, Any], final_refere
         raise ValueError("activity final process image identity mismatch")
 
 
-def _validate_execution_supervision_observation(invocation: dict[str, Any], terminal: dict[str, Any], images: list[dict[str, Any]], required_source_path: str | None, proc_image: dict[str, Any] | None, mapped_path: Callable[[str], Path]) -> None:
+def _validate_execution_supervision_observation(invocation: dict[str, Any], terminal: dict[str, Any], images: list[dict[str, Any]], required_source_path: str | None, required_exec_path: str | None, proc_image: dict[str, Any] | None, mapped_path: Callable[[str], Path]) -> None:
     observation = terminal.get("execution_supervision_observation")
     if not isinstance(observation, dict) or observation.get("schema") != EXECUTION_SUPERVISOR_OBSERVATION_SCHEMA:
         raise ValueError("invalid script supervision observation schema")
-    if observation.get("required_source_path") != required_source_path or observation.get("completed") is not True or observation.get("error") is not None:
+    if observation.get("required_source_path") != required_source_path or observation.get("required_exec_path") != required_exec_path or observation.get("completed") is not True or observation.get("error") is not None:
         raise ValueError("script supervision did not complete")
     if observation.get("pending_repairs") != 0 or observation.get("open_event_limit") is not None or observation.get("timeout_ns") != EXECUTION_SUPERVISOR_TIMEOUT_NS:
         raise ValueError("script supervision limits or repairs mismatch")
@@ -3434,11 +3585,15 @@ def _validate_execution_supervision_observation(invocation: dict[str, Any], term
     if not isinstance(redirects, list) or required_source_path is not None and not redirects:
         raise ValueError("script supervision has no sealed-read redirect")
     by_source = {image["source_path"]: image for image in images}
-    required_observed = required_source_path is None
+    required_observed = required_source_path is None and required_exec_path is None
     for redirect in redirects:
         if not isinstance(redirect, dict) or redirect.get("source_path") not in by_source:
             raise ValueError("invalid script supervision redirect")
         image = by_source[redirect["source_path"]]
+        if redirect.get("exec_path") != image["exec_path"]:
+            raise ValueError("script supervision redirect exec path mismatch")
+        if redirect.get("matched_path") not in {image["exec_path"], image["source_path"]}:
+            raise ValueError("script supervision matched path mismatch")
         if redirect.get("descriptor_path") != image["descriptor_path"] or redirect.get("sealed_digest") != image["sealed_digest"]:
             raise ValueError("script supervision redirect image mismatch")
         if redirect.get("syscall") not in EXECUTION_SUPERVISOR_SYSCALLS[os.uname().machine.lower()]:
@@ -3451,7 +3606,7 @@ def _validate_execution_supervision_observation(invocation: dict[str, Any], term
             raise ValueError("script supervision sealed descriptor identity mismatch")
         if redirect.get("original_path_restored") is not True:
             raise ValueError("script supervision did not restore the original path")
-        required_observed = required_observed or redirect["source_path"] == required_source_path
+        required_observed = required_observed or (redirect["source_path"] == required_source_path and redirect["exec_path"] == required_exec_path)
     if not required_observed:
         raise ValueError("script supervision missed the required initial read")
     rewrites = observation.get("proc_exe_rewrites")
@@ -3596,7 +3751,7 @@ def validate_execution_record(
         raise ValueError(f"execution argv mismatch for {execution_id}")
     executable = invocation["argv"][0]
     if "/" in executable:
-        executable = str(mapped_path(executable))
+        executable = str(mapped_path(executable)) if Path(executable).is_absolute() else str(mapped_path(invocation["cwd"]) / executable)
     resolved = resolve_executable(executable, mapped_path(invocation["cwd"]), invocation["environment"])
     captured = mapped_path(invocation["executable_path"])
     if resolved != captured and not resolved.samefile(captured):
@@ -3639,6 +3794,9 @@ def validate_execution_record(
         required_source_path = execution_image["images"][-2]["source"]["path"] if scripted else None
         if execution_supervisor.get("scripts") != expected_scripts or execution_supervisor.get("required_source_path") != required_source_path:
             raise ValueError(f"script supervisor image chain mismatch for {execution_id}")
+        expected_exec_path = execution_image["images"][-2]["source"]["exec_path"] if scripted else None
+        if execution_supervisor.get("required_exec_path") != expected_exec_path:
+            raise ValueError(f"script supervisor required exec path mismatch for {execution_id}")
         expected_proc_image = final_reference if proc_supervised else None
         if execution_supervisor.get("proc_image") != expected_proc_image:
             raise ValueError(f"execution supervisor proc image mismatch for {execution_id}")
@@ -3651,6 +3809,8 @@ def validate_execution_record(
             raise ValueError(f"script supervisor delay mismatch for {execution_id}")
         if execution_supervisor.get("readlink_delay_enter_us") != EXECUTION_SUPERVISOR_READLINK_DELAY_US or execution_supervisor.get("readlink_delay_exit_us") != EXECUTION_SUPERVISOR_READLINK_DELAY_US:
             raise ValueError(f"script supervisor readlink delay mismatch for {execution_id}")
+        if execution_supervisor.get("exec_delay_us") != EXECUTION_SUPERVISOR_EXEC_DELAY_US:
+            raise ValueError(f"script supervisor exec delay mismatch for {execution_id}")
         if execution_supervisor.get("open_event_limit") is not None or execution_supervisor.get("timeout_ns") != EXECUTION_SUPERVISOR_TIMEOUT_NS:
             raise ValueError(f"script supervisor limits mismatch for {execution_id}")
         if not isinstance(execution_supervisor.get("path"), str) or not Path(execution_supervisor["path"]).is_absolute():
@@ -3661,6 +3821,7 @@ def validate_execution_record(
             "-e", f"trace={ACTIVITY_TRACE_SYSCALLS if trace is not None else 'open,openat,openat2,readlink,readlinkat,process'}",
         ]
         if scripted:
+            expected_supervisor_argv.extend(_exec_injection_arguments())
             expected_supervisor_argv.extend(_script_injection_arguments())
         if proc_supervised:
             expected_supervisor_argv.extend(_proc_readlink_injection_arguments())
@@ -3699,6 +3860,7 @@ def validate_execution_record(
         target_library_path = execution_image["actual_environment"].get("LD_LIBRARY_PATH")
         expected_trace_argv = [trace["tool_path"], "-f", "-qq", "-s", "4096", "-e", f"trace={ACTIVITY_TRACE_SYSCALLS}"]
         if scripted:
+            expected_trace_argv.extend(_exec_injection_arguments())
             expected_trace_argv.extend(_script_injection_arguments())
         if proc_supervised:
             expected_trace_argv.extend(_proc_readlink_injection_arguments())
@@ -3806,7 +3968,7 @@ def validate_execution_record(
     if supervisor_validated is not None:
         _validate_execution_supervision_observation(
             invocation, terminal, [entry["reference"] for entry in execution_image["validated_images"][:-1]],
-            execution_supervisor["required_source_path"], execution_supervisor["proc_image"], mapped_path,
+            execution_supervisor["required_source_path"], execution_supervisor["required_exec_path"], execution_supervisor["proc_image"], mapped_path,
         )
     if require_success and terminal["exit_code"] != 0:
         detail = f": {terminal['observer_error']}" if terminal.get("observer_error") else ""

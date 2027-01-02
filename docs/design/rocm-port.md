@@ -501,7 +501,11 @@ helpers for these version, profile, and capture executions live in
 `scripts/rocm_profiler.py`.
 
 The profiler's semantic target must equal `workload_argv` and the workload
-command. Direct profiling on a host uses the argv following `--`; attach-style
+command. Direct AMD profiling separately authenticates the sealed-read profiler
+workload PID and attached tracer PID. A mandatory independent observation
+execution reads the target's live `/proc/<pid>/status` PPid and start ticks,
+with ancestor consistency checked from that observation rather than assigning
+the attached tracer as the parent. Direct profiling on a host uses the argv following `--`; attach-style
 profiling uses the exact traced PID and runner-observed ancestry. Host
 attach-style profiling also requires a runner-issued
 `workload_process_observation_execution` with exact observation code and output.
@@ -2651,12 +2655,15 @@ execution, monotonic/wall timestamps, raw stdout/stderr, and final status. It
 copies each opened executable into a write/grow/shrink/seal-locked memfd,
 hashes the sealed bytes on readback, and executes only that inherited
 descriptor. The original logical argv and environment remain distinct from
-the actual sealed-descriptor launch. Digest-bound ELF RPATH/RUNPATH entries
-containing `$ORIGIN` are expanded from the sealed source's original directory
-into separate target and tracer library-path environments; `strace -E` keeps
-those environments distinct. Shebang scripts seal each script and interpreter,
-record the final ELF interpreter as the process image, and preserve every
-original absolute script pathname in argv. A sealed `strace` execution supervisor delays
+the actual sealed-descriptor launch. No `LD_LIBRARY_PATH` is synthesized:
+origin-sensitive ELFs instead restore their original `/proc/self/exe` result,
+preserving transitive RPATH/RUNPATH scope and child-exec behavior. Both
+`$ORIGIN` and `${ORIGIN}` are recognized. Shebang scripts seal each script and
+interpreter, record the final effective ELF interpreter as the process image,
+and preserve the selected exec pathname spelling in argv. The sealed source's
+canonical path and the invoked `exec_path` are independent evidence. Simple
+`/usr/bin/env` commands and unquoted `-S` forms resolve and seal the selected
+runtime; unsupported env options fail before spawn. A sealed `strace` execution supervisor delays
 `open`/`openat`/`openat2`, rewrites only an exact original script pathname to
 its sealed memfd before the initial read, proves a new descriptor with the
 sealed device/inode, and restores the original pathname before the interpreter
@@ -2684,7 +2691,11 @@ independently reparses digest-verified shebangs and checks source and memfd
 identities, launch and inherited-descriptor mappings, execution supervisor redirects,
 original-path restoration, and the final activity identity. Descriptor paths
 are historical evidence and are never
-reopened after execution. `/proc/<pid>/exe` observations carry device, inode,
+reopened after execution. Unfinished/resumed open and readlink records are
+paired by PID and syscall, with the entry pathname bound to the resumed result.
+Dup, dup2, dup3, and `F_DUPFD*` copy the complete sealed-descriptor entry,
+including digest, device, inode, descriptor path, and proc link, overriding only
+`cloexec`; proc-fd reopens inherit the same metadata. `/proc/<pid>/exe` observations carry device, inode,
 link, and digest where available; a different image sampled after a valid
 later exec is not a launch mismatch, while any execution-identity error or
 tracer mismatch fails. Every child installs a descendant-inherited
