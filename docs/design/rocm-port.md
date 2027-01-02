@@ -505,10 +505,16 @@ helpers for these version, profile, and capture executions live in
 
 The profiler's semantic target must equal `workload_argv` and the workload
 command. Direct AMD profiling separately authenticates the sealed-read profiler
-workload PID and attached tracer PID. A mandatory independent observation
-execution reads the target's live `/proc/<pid>/status` PPid and start ticks,
-with ancestor consistency checked from that observation rather than assigning
-the attached tracer as the parent. Direct profiling on a host uses the argv following `--`; attach-style
+PID, attached tracer PID, and wrapped workload's exec-time PID/start ticks. A
+mandatory independent observation execution reads the authenticated target's
+live `/proc/<pid>/status` PPid and start ticks and requires its
+`/proc/<pid>/cmdline` to equal `workload_execution_image.actual_argv`, which is
+distinct from logical `workload_argv` for sealed scripts and descriptors. The
+live executable device/inode and profiler metadata PID must match the same exec
+observation. Ancestor consistency uses the observed live chain, including a
+real PPid of 1 after reparenting, rather than assigning the attached tracer or
+profiler as the parent. Direct profiling on a host uses the logical argv
+following `--`; attach-style
 profiling uses the exact traced PID and runner-observed ancestry. Host
 attach-style profiling also requires a runner-issued
 `workload_process_observation_execution` with exact observation code and output.
@@ -2665,20 +2671,41 @@ preserving transitive RPATH/RUNPATH scope and child-exec behavior. Both
 interpreter, record the final effective ELF interpreter as the process image,
 and preserve the selected exec pathname spelling in argv. The sealed source's
 canonical path and the invoked `exec_path` are independent evidence. Simple
-`/usr/bin/env` commands and unquoted `-S` forms resolve and seal the selected
-runtime; unsupported env options fail before spawn. A sealed `strace` execution supervisor delays
-`open`/`openat`/`openat2`, rewrites only an exact original script pathname to
-its sealed memfd before the initial read, proves a new descriptor with the
-sealed device/inode, and restores the original pathname before the interpreter
-resumes. After the required sealed read is traced, a supervised handoff stops
-the descendants, replaces the delayed tracer with an appended attached tracer,
-and removes open delays for the remaining workload while preserving proc-exe
-supervision. If the original tracer has already exited, an authenticated
+`/usr/bin/env` commands and unquoted `-S <declaration>`,
+`--split-string <declaration>`, and `--split-string=<declaration>` forms resolve
+and seal the selected runtime; concatenated long-option spellings and
+unsupported env options fail before spawn. A sealed `strace` execution
+supervisor delays `open`/`openat`/`openat2`, rewrites only an exact
+NUL-terminated original script pathname to its sealed memfd before the initial
+read, proves a new descriptor with the sealed device/inode, and restores the
+original pathname before the interpreter resumes. Complete and
+unfinished/resumed trace records independently decode and compare the open
+entry pathname, so a sibling such as `/tmp/toolkit/...` cannot match
+`/tmp/tool`. After the required sealed read is traced, a supervised handoff
+stops the descendants and replaces the delayed tracer with an appended
+attached tracer. If the original tracer has already exited, an authenticated
 original-tracer completion with a complete trace and workload exit status is
-used instead of attaching a replacement. Workload identity comes from the
-authenticated sealed-read PID rather than racy early child enumeration.
-Handoff PIDs, stopped-descendant census, argv, workload exit
-status, and replacement policy/image observations are mandatory evidence.
+used instead of attaching a replacement. Bare and `[pid N]` exit records,
+negative signal statuses, and optional signal suffixes such as `(core dumped)`
+are preserved.
+
+Direct AMD profiler execution prepares a second complete sealed image for the
+workload following `--`, including its shebang and env-selected runtime chain.
+The profiler receives the sealed target descriptor and actual target argv while
+its logical argv remains unchanged. Every sealed descriptor is inherited and
+recorded. The supervisor authenticates the target's exec-time PID, start ticks,
+logical exec spelling, actual argv, and `/proc/<pid>/exe` device, inode, link,
+and digest in `workload_exec_observation`; invocation evidence separately
+contains `workload_execution_image`. Validation requires the corresponding
+successful sealed exec in the trace and, for scripts, a sealed-open redirect on
+that same PID. Wrapped-script handoffs remove open delays for profiler imports,
+enable them between the wrapped exec and sealed script read, and remove them
+again afterward while preserving exec and proc-exe supervision. The bounded
+supervision interval is five minutes with process-tree cleanup. Handoff chains,
+PIDs, stopped-descendant censuses, argv, workload exit status, and replacement
+policy/image observations are mandatory evidence. Workload identity comes from
+authenticated exec and sealed-read observations rather than racy early child
+enumeration.
 Script-origin `lib`, `share`, `llvm`, and shallow installation-alias snapshots
 plus bounded GPU/topology sysfs snapshots keep profiler path replay closed.
 This preserves `$0`,

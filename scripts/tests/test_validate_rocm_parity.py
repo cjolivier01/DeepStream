@@ -14,6 +14,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -17295,7 +17296,8 @@ def test_workload_observation_handles_process_names_with_spaces(tmp_path):
     assert process["process_id"] > 0 and process["parent_process_id"] > 0 and process["ended_monotonic_ns"] >= process["started_monotonic_ns"]
 
 
-def test_workload_gpu_activity_binds_profiler_process(tmp_path):
+@pytest.mark.parametrize("workload_kind", ["binary", "shebang", "env-split"], ids=["binary", "shebang", "env-S"])
+def test_workload_gpu_activity_binds_profiler_process(tmp_path, workload_kind):
     tool_path = "/home/colivier/.local/rocm/bin/rocminfo"
     device_tool_path = "/home/colivier/.local/rocm/bin/amd-smi"
     _, _, probe, _ = _run_platform_probe(tmp_path, "amd", tool_path, device_tool_path, "activity-platform-info", "production-test")
@@ -17316,13 +17318,27 @@ def test_workload_gpu_activity_binds_profiler_process(tmp_path):
     ]
     trace_path = prefix + "_results.json"
     workload_argv = argv[argv.index("--") + 1:]
+    if workload_kind != "binary":
+        declaration = "/usr/bin/env python3" if workload_kind == "shebang" else "/usr/bin/env -S python3 -u"
+        workload = tmp_path / f"workload-{workload_kind}.py"
+        workload.write_text(f"#!{declaration}\n{threaded_code}")
+        workload.chmod(0o755)
+        workload_argv = [str(workload)]
+        argv = workload_profiler_argv(
+            {"path": profiler_path, "format": "rocprofiler-sdk-json-v1"}, prefix, workload_argv=workload_argv,
+        )
     result_digest = _digest({"test": DIGEST})
     process_observation_path = tmp_path / "workload-process.json"
     observation = {}
 
     def start_observation(process):
         terminal_path = tmp_path / f"{hashlib.sha256(b'workload').hexdigest()[:24]}.terminal.json"
-        code = _direct_workload_process_observation_code("workload", workload_argv, trace_path, result_digest, str(terminal_path))
+        invocation_path = tmp_path / f"{hashlib.sha256(b'workload').hexdigest()[:24]}.invocation.json"
+        invocation = json.loads(invocation_path.read_text())
+        actual_argv = invocation["workload_execution_image"]["actual_argv"]
+        code = _direct_workload_process_observation_code(
+            "workload", workload_argv, actual_argv, invocation["workload_exec_observation_path"], trace_path, result_digest, str(terminal_path),
+        )
 
         def monitor():
             observation["record"] = execute(
@@ -18028,6 +18044,16 @@ def _run_sealed_execution(root, argv, execution_id, activity_trace=False, enviro
     )
 
 
+def _run_wrapped_sealed_execution(root, workload_argv, execution_id, activity_trace=False, environment=None):
+    code = "import os,sys;i=sys.argv.index('--');os.execvpe(sys.argv[i+1],sys.argv[i+1:],os.environ)"
+    return execute(
+        ["/usr/bin/python3", "-c", code, "--", *workload_argv], wrapped_argv=workload_argv,
+        cwd=root, evidence_root=root, execution_id=execution_id,
+        acceptance_run_id="acceptance", parent_execution_id="driver",
+        environment=environment or {"PATH": "/usr/bin:/bin"}, activity_trace=activity_trace,
+    )
+
+
 def _rewrite_execution_envelopes(record, invocation_mutator=None, terminal_mutator=None, common_mutator=None):
     for kind, mutator in (("invocation", invocation_mutator or common_mutator), ("terminal", terminal_mutator or common_mutator)):
         if mutator is None:
@@ -18144,6 +18170,48 @@ def test_execution_supervision_preserves_sibling_resources(tmp_path, activity_tr
         assert str(script) in closure["inputs"] and str(tmp_path / "resource.txt") in closure["inputs"]
 
 
+def test_execution_supervision_does_not_rewrite_sibling_pathname(tmp_path, monkeypatch):
+    image = execution_module._SealedImage(-1, {
+        "source": {"path": "/tmp/tool", "exec_path": "/tmp/tool"},
+        "memfd": {"descriptor_path": "/proc/self/fd/9", "digest": "sha256:" + "0" * 64},
+    })
+    supervision = object.__new__(execution_module._ExecutionSupervision)
+    supervision.images = [image]
+    supervision.pending = {}
+    supervision.redirected = set()
+    supervision.redirects = []
+    writes = []
+    monkeypatch.setattr(execution_module, "_proc_path_read", lambda pid, address, size: b"/tmp/toolkit/workload\0")
+    monkeypatch.setattr(execution_module, "_proc_path_write", lambda pid, address, value: writes.append((pid, address, value)))
+    supervision._rewrite_script_open(123, "openat", 0x1234)
+    assert writes == [] and supervision.pending == {} and supervision.redirects == [] and supervision.redirected == set()
+
+
+@pytest.mark.parametrize("unfinished", [False, True], ids=["complete", "resumed"])
+def test_initial_trace_rejects_sibling_open_identity(tmp_path, monkeypatch, unfinished):
+    trace = tmp_path / "sibling.strace"
+    if unfinished:
+        trace.write_text(
+            '123 openat(AT_FDCWD, "/tmp/toolkit/workload", O_RDONLY <unfinished ...>\n'
+            "123 <... openat resumed>) = 7\n"
+        )
+    else:
+        trace.write_text('123 openat(AT_FDCWD, "/tmp/toolkit/workload", O_RDONLY) = 7\n')
+    supervision = object.__new__(execution_module._ExecutionSupervision)
+    supervision.trace_path = str(trace)
+    supervision.redirects = [{"pid": 123, "matched_path": "/tmp/tool", "descriptor_path": "/proc/self/fd/9", "fd": 7}]
+    monkeypatch.setattr(execution_module.time, "monotonic", iter([0.0, 0.0, 6.0]).__next__)
+    monkeypatch.setattr(execution_module.time, "sleep", lambda seconds: None)
+    with pytest.raises(TimeoutError, match="initial sealed script open"):
+        supervision._await_initial_trace()
+
+
+def test_trace_open_path_is_an_exact_decoded_entry():
+    assert execution_module._trace_open_path('123 open("/tmp/tool", O_RDONLY) = 3') == "/tmp/tool"
+    assert execution_module._trace_open_path('123 openat(AT_FDCWD, "/tmp/toolkit/workload", O_RDONLY <unfinished ...>') == "/tmp/toolkit/workload"
+    assert execution_module._trace_open_path('123 openat2(AT_FDCWD, "/tmp/tool\\x2dscript", {flags=O_RDONLY}, 24) = 3') == "/tmp/tool-script"
+
+
 @pytest.mark.parametrize("activity_trace", [False, True], ids=["direct", "traced"])
 def test_execution_supervision_preserves_python_file_and_env_descendant(tmp_path, activity_trace):
     script = tmp_path / "script.py"
@@ -18179,6 +18247,68 @@ def _replace_runtime_during_popen(monkeypatch, runtime):
     return original, swapping_popen
 
 
+@pytest.mark.parametrize("activity_trace", [False, True], ids=["direct", "traced"])
+def test_wrapped_workload_target_and_runtime_replacement_are_sealed(tmp_path, monkeypatch, activity_trace):
+    runtime = tmp_path / "runtime"
+    shutil.copy2("/bin/sh", runtime)
+    target = tmp_path / "workload"
+    target_original = f"#!{runtime}\nprintf 'sealed-target %s\\n' \"$0\"\n".encode()
+    target.write_bytes(target_original)
+    target.chmod(0o755)
+    runtime_original = runtime.read_bytes()
+    replacement_runtime = Path("/usr/bin/false").read_bytes()
+    real_popen = subprocess.Popen
+
+    def swapping_popen(*args, **kwargs):
+        target.write_text(f"#!{runtime}\nprintf replaced-target\\n\n")
+        runtime.write_bytes(replacement_runtime)
+        try:
+            return real_popen(*args, **kwargs)
+        finally:
+            target.write_bytes(target_original)
+            runtime.write_bytes(runtime_original)
+
+    monkeypatch.setattr(subprocess, "Popen", swapping_popen)
+    record = _run_wrapped_sealed_execution(tmp_path, [str(target)], f"wrapped-replacement-{activity_trace}", activity_trace)
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    assert target.read_bytes() == target_original and runtime.read_bytes() == runtime_original
+    assert Path(evidence["terminal"]["stdout_path"]).read_text() == f"sealed-target {target}\n"
+    image = evidence["invocation"]["workload_execution_image"]
+    assert image["images"][0]["source"]["digest"] == "sha256:" + hashlib.sha256(target_original).hexdigest()
+    assert image["final_process_image"]["source_digest"] == "sha256:" + hashlib.sha256(runtime_original).hexdigest()
+    observation = evidence["terminal"]["workload_exec_observation"]
+    assert observation["logical_argv"] == [str(target)] and observation["actual_argv"][1:] == [str(target)]
+
+
+@pytest.mark.parametrize("activity_trace", [False, True], ids=["direct", "traced"])
+def test_wrapped_env_split_target_and_runtime_replacement_are_sealed(tmp_path, monkeypatch, activity_trace):
+    runtime, environment = _runtime_replacement_environment(tmp_path)
+    target = tmp_path / "workload.py"
+    target_original = b"#!/usr/bin/env -S python3 -u\nfrom pathlib import Path\nimport sys\nprint('sealed-env-target', Path(__file__).name, sys.executable)\n"
+    target.write_bytes(target_original)
+    target.chmod(0o755)
+    original, swapping = _replace_runtime_during_popen(monkeypatch, runtime)
+    real_popen = subprocess.Popen
+
+    def swapping_target_and_runtime(*args, **kwargs):
+        target.write_text("#!/usr/bin/env -S python3 -u\nprint('replaced-target')\n")
+        try:
+            return swapping(*args, **kwargs)
+        finally:
+            target.write_bytes(target_original)
+
+    monkeypatch.setattr(subprocess, "Popen", swapping_target_and_runtime)
+    record = _run_wrapped_sealed_execution(tmp_path, [str(target)], f"wrapped-env-replacement-{activity_trace}", activity_trace, environment)
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    assert target.read_bytes() == target_original and runtime.read_bytes() == original
+    output = Path(evidence["terminal"]["stdout_path"]).read_text()
+    assert output.startswith(f"sealed-env-target {target.name} /proc/self/fd/")
+    image = evidence["invocation"]["workload_execution_image"]
+    assert image["images"][0]["source"]["digest"] == "sha256:" + hashlib.sha256(target_original).hexdigest()
+    assert image["final_process_image"]["source_path"] == str(runtime.resolve())
+    assert image["shebang_chain"][0]["env_resolution"]["form"] == "split-string"
+
+
 def test_env_split_string_runtime_options_are_sealed(tmp_path):
     script = tmp_path / "split.py"
     script.write_text('#!/usr/bin/env -S python3 -u\nfrom pathlib import Path\nprint(Path(__file__).with_name("resource.txt").read_text().strip())\n')
@@ -18192,13 +18322,28 @@ def test_env_split_string_runtime_options_are_sealed(tmp_path):
     assert transition["env_resolution"]["form"] == "split-string"
 
 
-@pytest.mark.parametrize("declaration", ["-i python3", "python3 -u", "-S 'python3 -u'"])
-def test_unsupported_env_forms_fail_before_spawn(tmp_path, declaration):
+@pytest.mark.parametrize("declaration", [
+    "-i python3", "python3 -u", "-S 'python3 -u'", "-Spython3", "-S",
+    "--split-string", "--split-stringpython3", "--split-stringx=python3",
+])
+def test_unsupported_env_forms_fail_before_spawn(tmp_path, monkeypatch, declaration):
     script = tmp_path / "unsupported.py"
     script.write_text(f"#!/usr/bin/env {declaration}\n")
     script.chmod(0o755)
+
+    def unexpected_spawn(*args, **kwargs):
+        raise AssertionError("malformed env declaration reached spawn")
+
+    monkeypatch.setattr(subprocess, "Popen", unexpected_spawn)
     with pytest.raises(ValueError, match="env"):
         _run_sealed_execution(tmp_path, [str(script)], f"env-unsupported-{declaration}")
+
+
+@pytest.mark.parametrize("declaration", ["-S python3 -u", "--split-string python3 -u", "--split-string=python3 -u"])
+def test_env_split_string_accepts_only_exact_option_forms(tmp_path, declaration):
+    runtime, exec_path, arguments, evidence = execution_module._env_runtime(declaration, tmp_path, {"PATH": "/usr/bin:/bin"})
+    assert runtime == Path("/usr/bin/python3").resolve()
+    assert exec_path == "/usr/bin/python3" and arguments == ["-u"] and evidence["form"] == "split-string"
 
 
 @pytest.mark.parametrize("activity_trace", [False, True], ids=["direct", "traced"])
@@ -18380,6 +18525,31 @@ def test_execution_supervision_retains_failed_script_evidence(tmp_path):
     evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver", require_success=False)
     assert evidence["terminal"]["execution_supervision_observation"]["completed"] is True
     assert Path(evidence["terminal"]["stdout_path"]).read_text() == "before-failure"
+
+
+@pytest.mark.parametrize("line,expected", [
+    ("321 +++ exited with 0 +++", 0),
+    ("[pid 321] +++ exited with 7 +++", 7),
+    ("321 +++ killed by SIGABRT +++", -signal.SIGABRT),
+    ("[pid 321] +++ killed by SIGABRT (core dumped) +++", -signal.SIGABRT),
+])
+def test_workload_exit_status_accepts_bare_bracketed_and_core_suffix(tmp_path, line, expected):
+    trace = tmp_path / "exit.strace"
+    trace.write_text("[pid 999] +++ exited with 0 +++\n" + line + "\n")
+    assert execution_module._workload_exit_status(str(trace), 321) == expected
+
+
+def test_execution_supervision_retains_delayed_abort_evidence(tmp_path):
+    script = tmp_path / "aborted"
+    script.write_text("#!/bin/sh\nulimit -c 0\nsleep 0.2\nkill -ABRT $$\n")
+    script.chmod(0o755)
+    record = _run_sealed_execution(tmp_path, [str(script)], "script-delayed-abort")
+    assert record["exit_code"] == -signal.SIGABRT
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver", require_success=False)
+    terminal = evidence["terminal"]
+    assert terminal["signal"] == signal.SIGABRT
+    assert terminal["execution_supervision_observation"]["completed"] is True
+    assert terminal["execution_supervision_observation"]["workload_exit_code"] == -signal.SIGABRT
 
 
 def test_execution_supervision_timeout_kills_process_tree(tmp_path, monkeypatch):

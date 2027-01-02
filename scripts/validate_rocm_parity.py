@@ -1292,32 +1292,45 @@ def _workload_process_observation_code(execution_id: str, process_id: int, runne
     )
 
 
-def _direct_workload_process_observation_code(execution_id: str, workload_argv: list[str], trace_path: str, result_digest: str, terminal_path: str) -> str:
+def _direct_workload_process_observation_code(execution_id: str, workload_argv: list[str], actual_workload_argv: list[str], workload_exec_observation_path: str, trace_path: str, result_digest: str, terminal_path: str) -> str:
     return (
         "import json,os,socket,time\n"
         "from pathlib import Path\n"
         f"execution_id={execution_id!r}\n"
-        f"expected_argv={workload_argv!r}\n"
+        f"expected_logical_argv={workload_argv!r}\n"
+        f"expected_argv={actual_workload_argv!r}\n"
+        f"workload_exec_observation_path={workload_exec_observation_path!r}\n"
         f"trace_path={trace_path!r}\n"
         f"result_digest={result_digest!r}\n"
         f"terminal_path={terminal_path!r}\n"
         "target_pid=None\n"
         "for _ in range(360000):\n"
-        "    for candidate in Path('/proc').iterdir():\n"
-        "        if not candidate.name.isdigit():\n"
-        "            continue\n"
+        "    try:\n"
+        "        exec_record=json.loads(Path(workload_exec_observation_path).read_text())\n"
+        "    except (FileNotFoundError,json.JSONDecodeError):\n"
+        "        exec_record=None\n"
+        "    if exec_record is not None:\n"
+        "        if exec_record.get('schema')!='deepstream-rocm-workload-exec-observation-v1' or exec_record.get('logical_argv')!=expected_logical_argv or exec_record.get('actual_argv')!=expected_argv:\n"
+        "            raise RuntimeError('authenticated workload exec argv mismatch')\n"
+        "        target_pid=exec_record['pid']\n"
+        "        start_ticks=exec_record['process_start_ticks']\n"
+        "        candidate=Path(f'/proc/{target_pid}')\n"
         "        try:\n"
         "            argv=[os.fsdecode(value) for value in (candidate/'cmdline').read_bytes().split(b'\\0') if value]\n"
         "            if argv != expected_argv:\n"
-        "                continue\n"
-        "            target_pid=int(candidate.name)\n"
+        "                raise RuntimeError('live workload actual argv mismatch')\n"
         "            status=(candidate/'status').read_text()\n"
         "            stat=(candidate/'stat').read_text()\n"
+        "            fields=stat[stat.rfind(') ')+2:].split()\n"
+        "            if int(fields[19])!=start_ticks:\n"
+        "                raise RuntimeError('stale authenticated workload PID')\n"
+        "            exe=(candidate/'exe').stat()\n"
+        "            observed_image=exec_record['process_image']['observed']\n"
+        "            if (exe.st_dev,exe.st_ino)!=(observed_image['device'],observed_image['inode']):\n"
+        "                raise RuntimeError('live workload sealed image mismatch')\n"
         "            break\n"
         "        except (FileNotFoundError,ProcessLookupError):\n"
-        "            continue\n"
-        "    if target_pid is not None:\n"
-        "        break\n"
+        "            target_pid=None\n"
         "    if Path(terminal_path).exists():\n"
         "        raise RuntimeError('workload exited before live process observation')\n"
         "    time.sleep(0.01)\n"
@@ -1340,12 +1353,18 @@ def _direct_workload_process_observation_code(execution_id: str, workload_argv: 
         "observed=time.monotonic_ns()\n"
         "argv=[os.fsdecode(value) for value in Path(f'/proc/{target_pid}/cmdline').read_bytes().split(b'\\0') if value]\n"
         "ancestors=[]\n"
+        "seen={target_pid}\n"
         "current=parent_process_id\n"
         "for _ in range(64):\n"
         "    if current<=1:\n"
         "        break\n"
+        "    if current in seen:\n"
+        "        raise RuntimeError('cyclic live workload ancestry')\n"
         "    ancestors.append(current)\n"
+        "    seen.add(current)\n"
         "    current=int(next(line.split()[1] for line in Path(f'/proc/{current}/status').read_text().splitlines() if line.startswith('PPid:')))\n"
+        "else:\n"
+        "    raise RuntimeError('live workload ancestry is too deep')\n"
         "uptime=float(Path('/proc/uptime').read_text().split()[0])\n"
         "started=time.monotonic_ns()-round(uptime*1_000_000_000)+round(start_ticks*1_000_000_000/os.sysconf('SC_CLK_TCK'))\n"
         "process={'execution_id':execution_id,'process_id':target_pid,'parent_process_id':parent_process_id,'ancestor_process_ids':ancestors,'process_start_ticks':start_ticks,'observed_monotonic_ns':observed,'argv':argv,'host':socket.gethostname(),'host_id':Path('/etc/machine-id').read_text().strip(),'observation_kind':'direct-profiler-child','started_monotonic_ns':started,'ended_monotonic_ns':metadata['fini_time'],'result_digest':result_digest}\n"
@@ -1471,7 +1490,12 @@ def _check_direct_workload_process_observation(run: dict[str, Any], activity: di
     observation_execution = _check_execution(
         {"execution": record}, run["execution"]["execution_id"], acceptance_run_id=run["acceptance_run_id"], check_command=False,
     )
-    expected_code = _direct_workload_process_observation_code(run["execution"]["execution_id"], activity["workload_argv"], activity["path"], activity["result_digest"], run["execution"]["terminal_path"])
+    workload_image = execution["invocation"].get("workload_execution_image")
+    _fail(isinstance(workload_image, dict), f"missing sealed workload execution image for {run_id}")
+    expected_code = _direct_workload_process_observation_code(
+        run["execution"]["execution_id"], activity["workload_argv"], workload_image["actual_argv"],
+        execution["invocation"]["workload_exec_observation_path"], activity["path"], activity["result_digest"], run["execution"]["terminal_path"],
+    )
     invocation = observation_execution["invocation"]
     terminal = observation_execution["terminal"]
     _fail(invocation["argv"] == ["/usr/bin/python3", "-I", "-S", "-B", "-c", expected_code], f"direct workload process observation argv mismatch for {run_id}")
@@ -1575,7 +1599,13 @@ def _check_workload_process(
     _fail(process.get("host") == platform["host"] and process.get("host_id") == platform["host_id"], f"workload process host mismatch for {run_id}")
     workload_argv = activity["workload_argv"]
     _fail(isinstance(workload_argv, list) and bool(workload_argv) and all(isinstance(argument, str) and argument for argument in workload_argv), f"workload argv missing for {run_id}")
-    _fail(process.get("argv") == workload_argv and run["command"] == shlex.join(workload_argv), f"workload command/profiler target mismatch for {run_id}")
+    _fail(run["command"] == shlex.join(workload_argv), f"workload command/profiler target mismatch for {run_id}")
+    actual_workload_argv = workload_argv
+    if direct and activity["profiler"]["format"] == "rocprofiler-sdk-json-v1":
+        workload_image = profiler_execution["invocation"].get("workload_execution_image")
+        _fail(isinstance(workload_image, dict), f"missing sealed workload execution image for {run_id}")
+        actual_workload_argv = workload_image.get("actual_argv")
+    _fail(process.get("argv") == actual_workload_argv, f"workload actual process argv mismatch for {run_id}")
     _fail(process.get("result_digest") == activity["result_digest"] == _digest(run["result_digests"]), f"workload GPU result binding mismatch for {run_id}")
     argv = profiler_execution["invocation"]["argv"]
     execution_backend = execution["invocation"]["execution_backend"]
@@ -1591,7 +1621,10 @@ def _check_workload_process(
             profiler_workload_pid = supervision.get("workload_pid")
             _fail(isinstance(profiler_workload_pid, int) and not isinstance(profiler_workload_pid, bool) and profiler_workload_pid > 0 and profiler_workload_pid != profiler_execution["terminal"]["process_id"], f"direct profiler workload/tracer identity mismatch for {run_id}")
             _check_direct_workload_process_observation(run, activity, execution, process)
-            _fail(process.get("observation_kind") == "direct-profiler-child" and process.get("process_id") == profiler_workload_pid, f"workload direct-child identity mismatch for {run_id}")
+            exec_observation = profiler_execution["terminal"].get("workload_exec_observation")
+            _fail(isinstance(exec_observation, dict), f"missing sealed workload exec observation for {run_id}")
+            _fail(process.get("observation_kind") == "direct-profiler-child" and process.get("process_id") == exec_observation.get("pid") == expected_process_id, f"workload sealed-exec identity mismatch for {run_id}")
+            _fail(process.get("process_start_ticks") == exec_observation.get("process_start_ticks"), f"workload sealed-exec start-tick mismatch for {run_id}")
             parent_process_id = process.get("parent_process_id")
             _fail(isinstance(parent_process_id, int) and not isinstance(parent_process_id, bool) and parent_process_id > 0, f"workload direct-child ancestry missing for {run_id}")
             ancestors = process.get("ancestor_process_ids")

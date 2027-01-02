@@ -122,8 +122,13 @@ def execute_workload_profiler(
     environment: dict[str, str],
     **execution_options: Any,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    arguments = [str(argument) for argument in argv]
+    wrapped_argv = None
+    if "--runtime-trace" in arguments and "--" in arguments:
+        wrapped_argv = arguments[arguments.index("--") + 1:]
     profile = execute(
-        argv,
+        arguments,
+        wrapped_argv=wrapped_argv,
         cwd=cwd,
         evidence_root=evidence_root,
         execution_id=execution_id,
