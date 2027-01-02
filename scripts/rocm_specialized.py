@@ -19,6 +19,7 @@ from scripts.rocm_numerical import (
     _paired_values,
     _policy_tolerances,
     _records,
+    _reid_embedding_scope_key,
     _result,
     _shape,
     _structured_field_datatypes,
@@ -349,8 +350,11 @@ def _reid_embedding_metric(scope: str, records: list[dict[str, Any]], policy: di
             pairs = _paired_values(embeddings["reference"][gallery_id], embeddings["amd"][gallery_id], f"{path} gallery {gallery_id!r}", nan_inf_policy, classifications)
             errors = _normalized_errors(pairs, atol, rtol, f"{path} gallery {gallery_id!r}")
             for axis, error in enumerate(errors):
-                scope_values[f"{record['id']}[{gallery_id}][{axis}]"] = error
+                key = _reid_embedding_scope_key(record["id"], gallery_id, axis)
+                _fail(key not in scope_values, f"duplicate ReID embedding scope key {key!r}")
+                scope_values[key] = error
             sample_count += len(errors)
+    _fail(len(scope_values) == sample_count, "ReID embedding scope-value count must equal sample_count")
     value = max(scope_values.values())
     return _result(value, sample_count, scope_values, classifications, {"embedding_elements": sample_count})
 

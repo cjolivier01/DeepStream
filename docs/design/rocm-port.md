@@ -361,9 +361,10 @@ PSNR, and full-array SSIM algorithms. Specialized comparators cover instance
 AP/PQ, ReID Rank-1, OCR CER/WER, optical-flow endpoint error, and
 reprojection/trajectory error, including class scopes and valid-vector counts.
 A ReID policy requires both Rank-1 and `reid-embedding-v1`; embedding records
-share the Rank-1 collection and contain `[gallery-count, dimension]` vectors,
-with every `record[gallery-id][axis]` error and its sample count independently
-covered. `per-plane-per-pixel` emits every `record[element-index]` error, never
+share the Rank-1 collection and contain `[gallery-count, dimension]` vectors.
+Every error uses a compact canonical JSON `[record-id,gallery-id,axis]` key,
+with one distinct scope value per sampled element and independent sample-count
+coverage. `per-plane-per-pixel` emits every `record[element-index]` error, never
 just per-plane maxima. Detector AP/recall and instance AP/PQ reject every
 zero-ground-truth class as undefined instead of manufacturing a zero difference
 from equal prediction counts. PSNR/SSIM policies require a minimum quality value; error and difference

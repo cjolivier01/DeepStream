@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import struct
 from typing import Any, Callable, Iterable, Sequence
@@ -77,6 +78,10 @@ def _identifier(value: Any, path: str) -> str:
         return value
     _fail(isinstance(value, int) and not isinstance(value, bool), f"{path} must be a string or integer")
     return str(value)
+
+
+def _reid_embedding_scope_key(record_id: str, gallery_id: str, axis: int) -> str:
+    return json.dumps([record_id, gallery_id, axis], ensure_ascii=True, allow_nan=False, separators=(",", ":"))
 
 
 def _shape(record: dict[str, Any], path: str) -> tuple[int, ...]:

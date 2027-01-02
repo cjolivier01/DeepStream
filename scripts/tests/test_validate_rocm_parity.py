@@ -26229,7 +26229,10 @@ def test_reid_requires_rank_and_per_element_embedding_evidence():
         "comparator": "reid-embedding-v1", "binding_datatype": "FP32", "atol": 1e-3, "rtol": 1e-3,
     })
     assert rank["value"] == 0
-    assert embedding["scope_values"] == {"sample0[g0][0]": 0.0, "sample0[g0][1]": 0.0}
+    assert embedding["scope_values"] == {
+        '["sample0","g0",0]': 0.0,
+        '["sample0","g0",1]': 0.0,
+    }
     validate_ledger(data)
 
     changed = copy.deepcopy(sample)
@@ -26251,6 +26254,47 @@ def test_reid_requires_rank_and_per_element_embedding_evidence():
     ]
     with pytest.raises(ParityError, match="ReID requires both Rank-1 and embedding comparators"):
         validate_ledger(data)
+
+
+def test_reid_embedding_scope_keys_are_injective():
+    policy = {
+        "comparator": "reid-embedding-v1",
+        "binding_datatype": "FP32",
+        "atol": 1.0,
+        "rtol": 0.0,
+    }
+    sample = raw_evidence("other")
+    sample["records"] = [
+        {
+            "id": "r",
+            "shape": [1, 2],
+            "reference": [{"gallery_id": "a][0", "embedding": [0.0, 0.0]}],
+            "amd": [{"gallery_id": "a][0", "embedding": [100.0, 0.0]}],
+        },
+        {
+            "id": "r[a]",
+            "shape": [1, 2],
+            "reference": [{"gallery_id": "0", "embedding": [0.0, 0.0]}],
+            "amd": [{"gallery_id": "0", "embedding": [0.0, 0.0]}],
+        },
+    ]
+    computed = compute_metric("other", "embedding-error", "per-element", sample, policy)
+    assert computed["value"] == 100
+    assert len(computed["scope_values"]) == computed["sample_count"] == 4
+    assert computed["scope_values"] == {
+        '["r","a][0",0]': 100.0,
+        '["r","a][0",1]': 0.0,
+        '["r[a]","0",0]': 0.0,
+        '["r[a]","0",1]': 0.0,
+    }
+    oracle = {"metric": "embedding-error", "scope": "per-element"}
+    set_oracle_coverage(oracle, "other", sample, computed, {"numerical_classes": []}, policy)
+    validate_coverage(sample, oracle["coverage"], "other", "embedding-error", "per-element", computed)
+
+    incomplete = copy.deepcopy(computed)
+    incomplete["scope_values"].pop('["r[a]","0",1]')
+    with pytest.raises(ValueError, match="ReID embedding scope-value count must equal sample_count"):
+        validate_coverage(sample, oracle["coverage"], "other", "embedding-error", "per-element", incomplete)
 
 
 @pytest.mark.parametrize("scope", ["overall", "class:cat"])

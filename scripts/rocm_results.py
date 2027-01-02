@@ -11,6 +11,8 @@ import re
 from pathlib import PurePosixPath
 from typing import Any
 
+from scripts.rocm_numerical import _reid_embedding_scope_key
+
 __all__ = [
     "build_result_artifact",
     "build_result_manifest",
@@ -662,7 +664,11 @@ def _derived_sample_count(
 def _expected_scope_keys(profile: str, scope: str, records: list[dict[str, Any]], classes: list[str], comparator: str | None = None) -> set[str]:
     if comparator in _REID_EMBEDDING_COMPARATORS:
         return {
-            f"{record['id']}[{_identifier(candidate['gallery_id'], 'ReID gallery identity', stringify=True)}][{axis}]"
+            _reid_embedding_scope_key(
+                record["id"],
+                _identifier(candidate["gallery_id"], "ReID gallery identity", stringify=True),
+                axis,
+            )
             for record in records
             for candidate in record["output"]
             for axis in range(record["shape"][1])
@@ -723,6 +729,8 @@ def validate_coverage(collection: dict, expected: dict, profile: str, metric: st
     _fail(expected_count == derived_count, f"expected {scope!r} sample count {expected_count} does not match raw record count {derived_count}")
     _, scope_values, actual_count, value = _computed_values(computed)
     _fail(actual_count == expected_count, f"computed/expected {scope!r} sample count mismatch: {actual_count} != {expected_count}")
+    if comparator in _REID_EMBEDDING_COMPARATORS:
+        _fail(len(scope_values) == actual_count, "computed ReID embedding scope-value count must equal sample_count")
     expected_scope_keys = _expected_scope_keys(profile, scope, reference_records, classes, comparator)
     _fail(set(scope_values) == expected_scope_keys, f"computed/expected {scope!r} scope-value key-set mismatch")
     if scope == "overall" or scope.startswith("class:"):
