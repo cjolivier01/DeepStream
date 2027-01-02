@@ -113,11 +113,13 @@ literal factories, Clang-AST public declarations, samples, workflows, URLs,
 container definitions/bases/produced images, immutable dependency locks, and
 the reviewed behavior/PR catalog. The generator digest covers the validator and,
 conservatively, every `scripts/rocm_*.py` producer/parser module, including OCI,
-runtime, loader, binary-evidence, and source-inventory helpers. Clang and its
-arguments are pinned by digest; failed or partial parses are not accepted.
-Multiline public macros retain their complete original continuation text and
-source offsets; normalized Clang definitions are used only to match the
-corresponding original declarations. Bare
+runtime, loader, binary-evidence, and source-inventory helpers, plus the installed
+Requests and HTTPX versions used for URL construction. Clang and its arguments
+are pinned by digest; failed or partial parses are not accepted. Multiline public
+macros retain their complete original continuation text and source offsets;
+comment/directive whitespace is tokenized for matching, and preprocessor source
+locations select active definitions, including identical mutually-exclusive
+branches. Unmappable source macros fail with `ParityError`. Bare
 Git object mirrors can supply
 recursive pinned trees without initialized worktrees, while acceptance worktree
 checks remain separate. `FetchContent` and Git-clone repositories require a
@@ -3059,19 +3061,24 @@ official `hf-hub:` config, safetensors, and default-weight file evidence;
 built-in `ViT-B-32`/`openai` resolution requires both weight alternatives.
 Unresolved dynamic model names retain a typed local-model alternative and
 require explicit Hub resolution with independent per-file URL keys or fail
-closed. `add_model_config` registrations read local JSON from the same pinned
-source tree; registered local checkpoints and `local-dir:` sources do not invent
-Hub config or weight assets. Config-selected `model_cfg.text_cfg.hf_model_name`
-always requires sealed `AutoConfig.from_pretrained` snapshot evidence, including
-for locally registered models and checkpoints. OpenCLIP 3.2.0 clears the CLIP
-checkpoint path when `load_weights=False`, suppressing attempted CLIP weight
-downloads, and overwrites JSON `hf_model_pretrained` from that flag,
-`pretrained_text`, `pretrained_text_path`, and checkpoint state. Default text
-weights still require `AutoModel.from_pretrained` when those effective inputs
-enable them, regardless of the JSON value. Explicit `pretrained_text=False` or a
-text checkpoint path suppresses only AutoModel; unresolved state preserves every
-alternative. Tokenizer, text-config, and text-model revisions require independent
-immutable resolutions and never inherit the CLIP config revision. OpenCLIP's
+closed. `add_model_config` registrations and `local-dir:` schemas read sealed
+local JSON from the pinned source tree; local checkpoints and directories do not
+invent Hub config or weight assets. An unsealable `local-dir:` config fails with
+a typed unresolved disposition. Config-selected
+`model_cfg.text_cfg.hf_model_name` always requires sealed
+`AutoConfig.from_pretrained` snapshot evidence, including
+for locally registered models and checkpoints. OpenCLIP 3.2.0 acquires config and
+both CLIP weight alternatives before clearing checkpoint state, so
+`load_weights=False` retains acquisition evidence while still affecting default
+text loading. JSON `hf_model_pretrained` is overwritten from that flag,
+`pretrained_text`, `pretrained_text_path`, and checkpoint state. `pretrained_hf`
+takes priority over `pretrained_text`, with open mappings retaining both
+possibilities. Default text weights still require `AutoModel.from_pretrained`
+when those effective inputs enable them, regardless of the JSON value. Explicit
+`pretrained_text=False` or a text checkpoint path suppresses only AutoModel;
+unresolved state preserves every alternative. Tokenizer, text-config, and
+text-model revisions require independent immutable resolutions and never inherit
+the CLIP config revision. OpenCLIP's
 `revision` argument is absorbed into model kwargs and is not a Hub pin, so only
 an independently resolved immutable commit can seal those file URLs and their
 fallbacks. The `endpoint`
@@ -3185,13 +3192,14 @@ so scheme, userinfo, port, host, repository path, query, or empty-path
 differences cannot collide at one member path. The hex suffix is deterministic,
 injective, and schema-compatible; the complete unencoded URL remains in the
 release record's typed `origin` for validation.
-Raw URLs are normalized like the corresponding client: Requests applies
-`requote_uri` semantics to the complete recomposed URL, including the query,
-retains IPv6 brackets, escapes userinfo `@`, and drops empty `?`/`#` delimiters.
-HTTPX preserves valid and invalid escape triplets and trailing empty delimiters,
-and removes default HTTP/HTTPS ports. Both remove dot segments without
-collapsing duplicate slashes and use punycode for raw Unicode hosts. Requests
-decodes percent-encoded unreserved host letters, while HTTPX preserves them;
+Raw URLs are normalized with the installed Requests and HTTPX request
+constructors, whose versions are bound into generator identity. Requests retains
+IPv6 brackets, escapes userinfo `@` and later fragment `#` characters, and drops
+empty `?`/`#` delimiters. HTTPX preserves valid and invalid escape triplets,
+uppercase-scheme default ports, query braces, and trailing empty delimiters;
+empty parameters replace the old query and remove its delimiter. Both remove dot
+segments without collapsing duplicate slashes and use punycode for raw Unicode
+hosts. Requests decodes percent-encoded unreserved host letters, while HTTPX preserves them;
 both lowercase hosts and percent hex. They percent-encode
 raw Unicode, userinfo, tabs, `|`, `^`, and control characters according to their
 own rules: Requests adds `/` for an empty path and encodes backslashes and square

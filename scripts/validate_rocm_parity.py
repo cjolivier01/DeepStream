@@ -25,11 +25,13 @@ import zipfile
 from email.parser import Parser
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Iterator
-from urllib.parse import quote, unquote, urlencode, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlsplit
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import httpx
+import requests
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
 from packaging.requirements import Requirement
@@ -5388,6 +5390,9 @@ def _inventory_generator_digest() -> str:
         content = path.read_bytes()
         digest.update(len(content).to_bytes(8, "big"))
         digest.update(content)
+    for name, version in (("httpx", httpx.__version__), ("requests", requests.__version__)):
+        digest.update(f"{name}=={version}".encode())
+        digest.update(b"\0")
     return "sha256:" + digest.hexdigest()
 
 
@@ -5405,8 +5410,13 @@ def _clang_public_declarations(path: str, content: bytes, clang_path: str, clang
             check=False,
             capture_output=True,
         )
-    if result.returncode != 0 or preprocessor.returncode != 0:
-        raise ParityError(f"Clang AST extraction failed for {path}: {result.stderr.decode(errors='replace')} {preprocessor.stderr.decode(errors='replace')}")
+        definitions = subprocess.run(
+            [clang_path, "-x", "c++-header", "-std=c++17", "-Wno-everything", *clang_arguments, "-dD", "-E", str(source)],
+            check=False,
+            capture_output=True,
+        )
+    if result.returncode != 0 or preprocessor.returncode != 0 or definitions.returncode != 0:
+        raise ParityError(f"Clang AST extraction failed for {path}: {result.stderr.decode(errors='replace')} {preprocessor.stderr.decode(errors='replace')} {definitions.stderr.decode(errors='replace')}")
     try:
         tree = json.loads(result.stdout)
     except json.JSONDecodeError as error:
@@ -5419,7 +5429,8 @@ def _clang_public_declarations(path: str, content: bytes, clang_path: str, clang
         return re.sub(r"\s+", " ", value).strip()
 
     source_macros = {}
-    for match in re.finditer(rb"(?m)^[\t ]*#[\t ]*define[\t ]+([A-Za-z_]\w*)", content):
+    directive = rb"(?m)^[\t ]*#(?:[\t ]|/\*.*?\*/)*define(?:[\t ]|/\*.*?\*/)+([A-Za-z_]\w*)"
+    for match in re.finditer(directive, content, flags=re.DOTALL):
         offset = content.find(b"#", match.start(), match.end())
         end = match.end()
         while True:
@@ -5433,22 +5444,46 @@ def _clang_public_declarations(path: str, content: bytes, clang_path: str, clang
                 end = newline + 1
                 break
         definition = content[offset:end].decode(errors="replace")
-        source_macros.setdefault(match.group(1).decode(), []).append((offset, normalized_macro_definition(definition), definition))
+        line = content.count(b"\n", 0, offset) + 1
+        source_macros.setdefault(match.group(1).decode(), []).append((offset, line, normalized_macro_definition(definition), definition))
+
+    active_macro_locations = {}
+    current_file = None
+    current_line = 0
+    for output_line in definitions.stdout.splitlines():
+        marker = re.match(rb"#\s+(\d+)\s+\"([^\"]+)\"", output_line)
+        if marker is not None:
+            current_file = marker.group(2)
+            current_line = int(marker.group(1))
+            continue
+        if current_file == str(source).encode():
+            macro_match = re.match(rb"#define\s+([A-Za-z_]\w*)", output_line)
+            if macro_match is not None:
+                active_macro_locations.setdefault(macro_match.group(1).decode(), []).append(current_line)
+        current_line += 1
 
     for match in re.finditer(rb"(?m)^#define\s+([A-Za-z_]\w*)([^\n]*)", preprocessor.stdout):
         name = match.group(1).decode()
         declaration = match.group(0).decode()
         candidates = source_macros.get(name, [])
-        normalized = normalized_macro_definition(declaration)
-        matching = [(offset, source_definition) for offset, candidate_definition, source_definition in candidates if candidate_definition == normalized]
-        if len(matching) != 1:
+        if not candidates:
             continue
+        normalized = normalized_macro_definition(declaration)
+        active_locations = active_macro_locations.get(name, [])
+        matching = [
+            (offset, line, source_definition)
+            for offset, line, candidate_definition, source_definition in candidates
+            if candidate_definition == normalized and line in active_locations
+        ]
+        if not matching:
+            raise ParityError(f"unable to map active macro definition for {path}:{name}")
+        offset, _, source_definition = max(matching, key=lambda item: item[1])
         declarations.append({
             "name": name,
             "qualified_name": name,
             "kind": "MacroDefinition",
-            "offset": matching[0][0],
-            "declaration": matching[0][1],
+            "offset": offset,
+            "declaration": source_definition,
             "pure_virtual": False,
             "const": False,
         })
@@ -5616,6 +5651,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             document = json.loads(content)
         except (OSError, TypeError, UnicodeError, json.JSONDecodeError, subprocess.CalledProcessError):
             return None
+        if isinstance(document, dict):
+            document = document.get("model_cfg", document)
         if not isinstance(document, dict) or not all(key in document for key in ("embed_dim", "vision_cfg", "text_cfg")):
             return None
         return document
@@ -5646,6 +5683,17 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 if config is not None:
                     break
         openclip_model_configs[model_name] = config
+        return config
+
+    def openclip_config_for_repository(repository):
+        if not repository.startswith("local-dir:"):
+            return registered_openclip_config(repository)
+        if repository in openclip_model_configs:
+            return openclip_model_configs[repository]
+        directory = repository.removeprefix("local-dir:")
+        location = directory if posixpath.isabs(directory) else posixpath.join(posixpath.dirname(path), directory)
+        config = read_openclip_model_config(posixpath.join(posixpath.normpath(location), "open_clip_config.json"))
+        openclip_model_configs[repository] = config
         return config
 
     class_attribute_values = {}
@@ -5687,6 +5735,9 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 targets = candidate.targets if isinstance(candidate, python_ast.Assign) else [candidate.target]
                 attribute_names = {target.attr for target in targets if isinstance(target, python_ast.Attribute)}
                 if isinstance(candidate.value, python_ast.Call) and queue_type_syntax(candidate.value.func):
+                    attributes.update(attribute_names)
+                    continue
+                if isinstance(candidate.value, (python_ast.Constant, python_ast.Dict, python_ast.List, python_ast.Tuple, python_ast.Set)):
                     attributes.update(attribute_names)
                 else:
                     http_attributes.update(attribute_names)
@@ -7119,131 +7170,19 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return "true" if value else "false"
         return str(value)
 
-    def recompose_http_url(parts, original):
-        result = urlunsplit(parts)
-        query_present = "?" in original.split("#", 1)[0]
-        fragment_present = "#" in original
-        if query_present and not parts[3]:
-            fragment_offset = result.find("#")
-            if fragment_offset >= 0:
-                result = result[:fragment_offset] + "?" + result[fragment_offset:]
-            else:
-                result += "?"
-        if fragment_present and not parts[4] and not result.endswith("#"):
-            result += "#"
-        return result
-
     def apply_query_params(url, params, style):
         if params is None:
             return url
         raw_pairs = params.pairs if isinstance(params, ParamsInput) else params
         if style == "httpx":
-            pairs = [(httpx_param_value(key), httpx_param_value(value)) for key, value in raw_pairs]
-        else:
-            pairs = [(key, value) for key, value in raw_pairs if value is not None]
-        query = urlencode(pairs, doseq=True)
-        parts = urlsplit(url)
-        if style == "httpx":
-            return recompose_http_url((parts.scheme, parts.netloc, parts.path, query, parts.fragment), url)
-        query = parts.query + "&" + query if parts.query and query else parts.query or query
-        return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
-
-    def uppercase_percent_escapes(value):
-        return re.sub(r"%[0-9A-Fa-f]{2}", lambda match: match.group(0).upper(), value)
-
-    def remove_dot_segments(path):
-        output = ""
-        while path:
-            if path.startswith("../"):
-                path = path[3:]
-            elif path.startswith("./"):
-                path = path[2:]
-            elif path.startswith("/./"):
-                path = "/" + path[3:]
-            elif path == "/.":
-                path = "/"
-            elif path.startswith("/../"):
-                path = "/" + path[4:]
-                output = output[:output.rfind("/")] if "/" in output else ""
-            elif path == "/..":
-                path = "/"
-                output = output[:output.rfind("/")] if "/" in output else ""
-            elif path in {".", ".."}:
-                path = ""
-            else:
-                index = path.find("/", 1) if path.startswith("/") else path.find("/")
-                if index < 0:
-                    output += path
-                    path = ""
-                else:
-                    output += path[:index]
-                    path = path[index:]
-        return output
-
-    def requests_requote(value, uppercase=True, brackets=False, at_sign=True):
-        if uppercase:
-            value = uppercase_percent_escapes(value)
-        safe_without_percent = "!#$&'()*+,/:;=?@~" + ("[]" if brackets else "")
-        safe_with_percent = "!#$%&'()*+,/:;=?@~" + ("[]" if brackets else "")
-        if not at_sign:
-            safe_without_percent = safe_without_percent.replace("@", "")
-            safe_with_percent = safe_with_percent.replace("@", "")
-        if re.search(r"%(?![0-9A-Fa-f]{2})", value):
-            return quote(value, safe=safe_without_percent)
-        parts = value.split("%")
-        unreserved = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
-        for index in range(1, len(parts)):
-            token = parts[index][:2]
-            character = chr(int(token, 16))
-            if character in unreserved:
-                parts[index] = character + parts[index][2:]
-            else:
-                parts[index] = "%" + parts[index]
-        return quote("".join(parts), safe=safe_with_percent)
-
-    def normalize_hostname(parts, style):
-        hostname = (parts.hostname or "").lower()
-        unreserved = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
-        if style == "requests":
-            hostname = re.sub(
-                r"%([0-9a-f]{2})",
-                lambda match: chr(int(match.group(1), 16)) if chr(int(match.group(1), 16)) in unreserved else match.group(0),
-                hostname,
-            )
-        labels = []
-        for label in hostname.split("."):
-            if not label or label.startswith("xn--"):
-                labels.append(label)
-                continue
-            try:
-                label.encode("ascii")
-                labels.append(label)
-            except UnicodeEncodeError:
-                labels.append("xn--" + label.encode("punycode").decode("ascii"))
-        return ".".join(labels)
-
-    def normalized_netloc(parts, style):
-        hostname = normalize_hostname(parts, style)
-        if ":" in hostname:
-            hostname = f"[{hostname}]"
-        raw_userinfo = parts.netloc.rsplit("@", 1)[0] if "@" in parts.netloc else None
-        if raw_userinfo is None:
-            userinfo = ""
-        elif style == "requests":
-            userinfo = requests_requote(raw_userinfo, at_sign=False) + "@"
-        else:
-            userinfo = quote(raw_userinfo, safe="!#$%&'()*+,/:;=?~") + "@"
-        default_port = parts.scheme == "http" and parts.port == 80 or parts.scheme == "https" and parts.port == 443
-        return f"{userinfo}{hostname}" if style == "httpx" and default_port or parts.port is None else f"{userinfo}{hostname}:{parts.port}"
+            expanded_pairs = [(key, item) for key, value in raw_pairs for item in (value if isinstance(value, list) else [value])]
+            pairs = [(httpx_param_value(key), httpx_param_value(value)) for key, value in expanded_pairs]
+            return str(httpx.Request("GET", url, params=pairs).url)
+        pairs = [(key, value) for key, value in raw_pairs if value is not None]
+        return requests.Request("GET", url, params=pairs).prepare().url
 
     def requests_normalize_url(url):
-        url = url.replace("\t", "%09").replace("\r", "%0D").replace("\n", "%0A")
-        parts = urlsplit(url)
-        path = remove_dot_segments(parts.path) if parts.path else "/"
-        return requests_requote(urlunsplit((
-            parts.scheme, normalized_netloc(parts, "requests"), requests_requote(path),
-            requests_requote(parts.query), requests_requote(parts.fragment),
-        )), uppercase=False, brackets=True)
+        return requests.Request("GET", url).prepare().url
 
     def normalize_http_url(url, style):
         if style == "requests":
@@ -7251,12 +7190,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if style == "httpx":
             if any(ord(character) < 0x20 or ord(character) == 0x7F for character in url):
                 raise ParityError("invalid HTTPX URL: non-printable ASCII character")
-            parts = urlsplit(url)
-            safe = "!#$%&'()*+,/:;=?@[]~\\|^"
-            return recompose_http_url((
-                parts.scheme, normalized_netloc(parts, "httpx"), quote(remove_dot_segments(parts.path), safe=safe),
-                quote(parts.query, safe=safe), quote(parts.fragment, safe=safe),
-            ), url)
+            return str(httpx.Request("GET", url).url)
         return url
 
     def merge_param_inputs(default, call, style):
@@ -8599,6 +8533,38 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                             values.add(None)
                     return values or {None}
 
+                def openclip_option_present(names):
+                    if explicit_argument(names, -1) is not None:
+                        return True
+                    present = False
+                    open = False
+                    for keyword in node.keywords:
+                        if keyword.arg is not None:
+                            continue
+                        expanded = live_value(http_value(keyword.value, constants), constants)
+                        for candidate in value_possibilities(expanded):
+                            if not isinstance(candidate, MappingValue):
+                                open = True
+                                continue
+                            if any(key in names for key, _, _ in candidate.entries):
+                                present = True
+                            if candidate.open or candidate.open_keys.intersection(names):
+                                open = True
+                    if present and open:
+                        return None
+                    if present:
+                        return True
+                    return None if open else False
+
+                pretrained_text_options = openclip_option_values({"pretrained_text"}, True)
+                pretrained_hf_presence = openclip_option_present({"pretrained_hf"})
+                if pretrained_hf_presence is not False:
+                    pretrained_hf_options = openclip_option_values({"pretrained_hf"}, True)
+                    if pretrained_hf_presence is True:
+                        pretrained_text_options = pretrained_hf_options
+                    else:
+                        pretrained_text_options = pretrained_text_options | pretrained_hf_options
+
                 pretrained_sources = alternative_argument({"pretrained"}, 1)
                 pretrained_node = explicit_argument({"pretrained"}, 1)
                 local_pretrained_expression = isinstance(pretrained_node, python_ast.JoinedStr) and any(
@@ -8606,22 +8572,24 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     for value in pretrained_node.values
                 )
                 load_weight_options = openclip_option_values({"load_weights"}, True)
-                pretrained_text_options = openclip_option_values({"pretrained_text"}, True)
                 text_path_options = openclip_option_values({"pretrained_text_path"}, False, presence=True)
                 for repository, expression in repositories:
-                    if repository and repository.startswith(("local-dir:", ".", "/")):
+                    if repository and repository.startswith((".", "/")):
                         continue
                     include_config = False
                     selected = False
                     unresolved = False
                     repository_identity = repository
                     checkpoint_candidates = set()
-                    local_config = registered_openclip_config(repository) if repository and not repository.startswith("hf-hub:") else None
+                    local_config = openclip_config_for_repository(repository) if repository and not repository.startswith("hf-hub:") else None
                     if repository is None:
                         include_config = True
                         selected = True
                         unresolved = True
                         checkpoint_candidates.update((True, None))
+                    elif repository.startswith("local-dir:"):
+                        unresolved = local_config is None
+                        checkpoint_candidates.add(None)
                     elif repository.startswith("hf-hub:"):
                         repository_identity = repository.removeprefix("hf-hub:")
                         include_config = True
@@ -8648,7 +8616,6 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                         False if candidate is False or load is False else None if candidate is None or load is None else True
                         for candidate in checkpoint_candidates for load in load_weight_options
                     }
-                    clip_weights_required = any(state is not False for state in checkpoint_states)
                     text_pretrained_states = {
                         False if pretrained_text is False or text_path is True or checkpoint is True
                         else True if pretrained_text is True and text_path is False and checkpoint is False
@@ -8660,7 +8627,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     text_pretrained_required = any(state is not False for state in text_pretrained_states)
                     filenames = [
                         *(("open_clip_config.json",) if include_config else ()),
-                        *(("open_clip_model.safetensors", "open_clip_pytorch_model.bin") if selected and clip_weights_required else ()),
+                        *(("open_clip_model.safetensors", "open_clip_pytorch_model.bin") if selected else ()),
                     ]
                     resolution_key = f"{path}:{api}:{target.lineno}:{target.col_offset}:{expression}:"
                     resolved_revision = (resolved_revisions or {}).get(resolution_key)

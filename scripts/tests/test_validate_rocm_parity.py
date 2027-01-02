@@ -18883,6 +18883,12 @@ def test_clang_public_declarations_preserve_complete_multiline_macros():
         b"#define MULTI(x) \\\n  ((x) + \\\n    1)\n"
         b"#define SPACING    2\n"
         b"#  define SPACED_DIRECTIVE(x) \\\n    ((x) + 2)\n"
+        b"# /* leading */ define /* name */ COMMENTED(x) \\\n  ((x) + 1)\n"
+        b"#if 0\n"
+        b"# /* inactive */ define /* name */ BRANCH 1\n"
+        b"#else\n"
+        b"# /* active */ define /* name */ BRANCH 1\n"
+        b"#endif\n"
     )
     declarations = _clang_public_declarations("probe.h", content, clang, [])
     macros = {item["name"]: item for item in declarations if item["kind"] == "MacroDefinition"}
@@ -18892,6 +18898,9 @@ def test_clang_public_declarations_preserve_complete_multiline_macros():
     assert macros["SPACING"]["declaration"] == "#define SPACING    2\n"
     assert macros["SPACED_DIRECTIVE"]["declaration"] == "#  define SPACED_DIRECTIVE(x) \\\n    ((x) + 2)\n"
     assert macros["SPACED_DIRECTIVE"]["offset"] == content.index(b"#  define SPACED_DIRECTIVE")
+    assert macros["COMMENTED"]["declaration"] == "# /* leading */ define /* name */ COMMENTED(x) \\\n  ((x) + 1)\n"
+    assert macros["BRANCH"]["declaration"] == "# /* active */ define /* name */ BRANCH 1\n"
+    assert macros["BRANCH"]["offset"] == content.index(b"# /* active */ define /* name */ BRANCH 1")
 
     root = Path(__file__).resolve().parents[2]
     buffer_path = root / "includes/nvbufsurface.h"
@@ -18938,6 +18947,9 @@ def test_inventory_generator_digest_covers_parser_modules_and_rejects_stale_cata
         return content
 
     monkeypatch.setattr(Path, "read_bytes", changed_parser_bytes)
+    assert _inventory_generator_digest() != baseline
+    monkeypatch.undo()
+    monkeypatch.setattr(validator.httpx, "__version__", "0")
     assert _inventory_generator_digest() != baseline
     monkeypatch.undo()
 
@@ -21091,7 +21103,7 @@ def test_open_clip_builtin_openai_weights_require_all_fallback_files(tmp_path):
     default_url = f"https://huggingface.co/timm/vit_base_patch32_clip_224.openai/resolve/{revision}/open_clip_pytorch_model.bin"
     source = (
         "import open_clip\n"
-        f"open_clip.create_model_from_pretrained('ViT-B-32', pretrained='openai', load_weights=True, revision='{revision}')\n"
+        f"open_clip.create_model_from_pretrained('ViT-B-32', pretrained='openai', load_weights=False, revision='{revision}')\n"
     )
     _, downloads = _python_dynamic_inventory("fetch.py", source)
     assert len(downloads) == 2
@@ -21290,7 +21302,7 @@ def test_openclip_create_entry_points_share_official_download_graph(tmp_path):
     _, no_weights = _python_dynamic_inventory("no-weights.py", no_weights_source)
     no_weights_key = no_weights[0]["resolution_key"]
     _, no_weights = _python_dynamic_inventory("no-weights.py", no_weights_source, resolved_revisions={no_weights_key: revision})
-    assert [download["url"] for download in no_weights] == [config_url]
+    assert [download["url"] for download in no_weights] == [config_url, hub_safe_url, hub_default_url]
 
 
 def test_huggingface_resolver_components_must_match_static_arguments(tmp_path):
@@ -21741,11 +21753,15 @@ def test_openclip_config_selected_text_tower_tracks_checkpoint_and_load_weights(
     text_config_revision = "2" * 40
     text_model_revision = "3" * 40
     config_url = f"https://huggingface.co/apple/model/resolve/{config_revision}/open_clip_config.json"
+    safe_url = f"https://huggingface.co/apple/model/resolve/{config_revision}/open_clip_model.safetensors"
+    default_url = f"https://huggingface.co/apple/model/resolve/{config_revision}/open_clip_pytorch_model.bin"
     text_config_url = f"https://huggingface.co/org/text-tower/tree/{text_config_revision}"
     text_model_url = f"https://huggingface.co/org/text-tower/tree/{text_model_revision}"
     source = "import open_clip\nopen_clip.create_model_from_pretrained('hf-hub:apple/model', load_weights=False)\n"
     _, downloads = _python_dynamic_inventory("fetch.py", source)
-    assert [download["filename"] for download in downloads] == ["open_clip_config.json"]
+    assert [download["filename"] for download in downloads] == [
+        "open_clip_config.json", "open_clip_model.safetensors", "open_clip_pytorch_model.bin",
+    ]
     config_key = downloads[0]["resolution_key"]
     text_config_key = config_key + ":text-config"
     text_model_key = config_key + ":text-model"
@@ -21753,7 +21769,8 @@ def test_openclip_config_selected_text_tower_tracks_checkpoint_and_load_weights(
         "fetch.py", source,
         resolved_revisions={text_config_key: text_config_revision, text_model_key: text_model_revision},
     )
-    assert not any(download.get("filename") in {"open_clip_model.safetensors", "open_clip_pytorch_model.bin"} for download in resolved)
+    assert any(download.get("filename") == "open_clip_model.safetensors" for download in resolved)
+    assert any(download.get("filename") == "open_clip_pytorch_model.bin" for download in resolved)
     assert any(download["api"] == "AutoConfig.from_pretrained" and download["url"] == f"https://huggingface.co/apple/model/tree/{text_config_revision}" for download in resolved)
     assert any(download["api"] == "AutoModel.from_pretrained" and download["url"] == f"https://huggingface.co/apple/model/tree/{text_model_revision}" for download in resolved)
 
@@ -21777,6 +21794,8 @@ def test_openclip_config_selected_text_tower_tracks_checkpoint_and_load_weights(
             "revision": config_revision,
             "members": [{"path": "open_clip_config.json", "type": "file", "digest": config_digest, "exports": [], "dynamic": []}],
         },
+        safe_url: _python_huggingface_file_asset(tmp_path / "open_clip_model.safetensors", safe_url, config_revision),
+        default_url: _python_huggingface_file_asset(tmp_path / "open_clip_pytorch_model.bin", default_url, config_revision),
     }
     with pytest.raises(ParityError, match="mutable or unresolved Hugging Face revision"):
         _source_inventory(**arguments)
@@ -21802,7 +21821,7 @@ def test_openclip_config_selected_text_tower_tracks_checkpoint_and_load_weights(
     assert {
         record["origin"] for record in records
         if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
-    } == {f"release:fetch.py:{url}" for url in (config_url, text_config_url, text_model_url)}
+    } == {f"release:fetch.py:{url}" for url in (config_url, safe_url, default_url, text_config_url, text_model_url)}
 
     for options in ("", ", pretrained_text=False"):
         checkpoint_source = f"import open_clip\nopen_clip.create_model_from_pretrained('hf-hub:apple/model'{options})\n"
@@ -21880,6 +21899,75 @@ def test_openclip_local_checkpoint_text_tower_requires_independent_snapshots(tmp
         _, uncertain_downloads = _python_dynamic_inventory("fetch.py", uncertain_source, openclip_config_reader=reader)
         assert [download["api"] for download in uncertain_downloads] == ["AutoConfig.from_pretrained", "AutoModel.from_pretrained"]
         assert all(download["revision"] is None for download in uncertain_downloads)
+
+
+def test_openclip_local_dir_text_tower_uses_sealed_config(tmp_path):
+    text_config_revision = "2" * 40
+    text_model_revision = "3" * 40
+    config_document = {
+        "model_cfg": {
+            "embed_dim": 8,
+            "vision_cfg": {},
+            "text_cfg": {"hf_model_name": "org/text-tower", "hf_model_pretrained": False},
+        },
+    }
+    config_bytes = json.dumps(config_document).encode()
+    reader = lambda location: config_bytes if location.endswith("local/open_clip_config.json") else None
+    source = "import open_clip\nopen_clip.create_model('local-dir:./local', load_weights=False)\n"
+    _, downloads = _python_dynamic_inventory("fetch.py", source, openclip_config_reader=reader)
+    assert [download["api"] for download in downloads] == ["AutoConfig.from_pretrained", "AutoModel.from_pretrained"]
+    text_config_key, text_model_key = (download["resolution_key"] for download in downloads)
+    text_config_url = f"https://huggingface.co/org/text-tower/tree/{text_config_revision}"
+    text_model_url = f"https://huggingface.co/org/text-tower/tree/{text_model_revision}"
+
+    arguments = _python_source_inventory_arguments(tmp_path, source, {"local/open_clip_config.json": config_bytes})
+    with pytest.raises(ParityError, match="mutable or unresolved Hugging Face revision"):
+        _source_inventory(**arguments)
+    arguments["resolved_revisions"] = {text_config_key: text_config_revision}
+    with pytest.raises(ParityError, match=f"missing offline input asset for {text_config_url}"):
+        _source_inventory(**arguments)
+    text_config_asset = _snapshot_release_asset("text-config.py", tmp_path / "text-config", {"config.json": b"{}\n"})
+    text_config_asset["revision"] = text_config_revision
+    arguments["offline_assets"] = {text_config_url: text_config_asset}
+    with pytest.raises(ParityError, match="mutable or unresolved Hugging Face revision"):
+        _source_inventory(**arguments)
+    arguments["resolved_revisions"][text_model_key] = text_model_revision
+    with pytest.raises(ParityError, match=f"missing offline input asset for {text_model_url}"):
+        _source_inventory(**arguments)
+    text_model_asset = _snapshot_release_asset("text-model.py", tmp_path / "text-model", {"model.safetensors": b"model\n"})
+    text_model_asset["revision"] = text_model_revision
+    arguments["offline_assets"][text_model_url] = text_model_asset
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{text_config_url}", f"release:fetch.py:{text_model_url}"}
+
+    missing_source = "import open_clip\nopen_clip.create_model('local-dir:./missing')\n"
+    (tmp_path / "missing").mkdir()
+    missing_arguments = _python_source_inventory_arguments(tmp_path / "missing", missing_source)
+    with pytest.raises(ParityError, match="unresolved OpenCLIP local model"):
+        _source_inventory(**missing_arguments)
+
+
+def test_openclip_pretrained_hf_overrides_pretrained_text_with_open_alternatives():
+    config_document = {
+        "model_cfg": {
+            "embed_dim": 8,
+            "vision_cfg": {},
+            "text_cfg": {"hf_model_name": "org/text-tower"},
+        },
+    }
+    config_bytes = json.dumps(config_document).encode()
+    reader = lambda location: config_bytes if location.endswith("local/open_clip_config.json") else None
+    for options, expected_apis in (
+        ("pretrained_text=True, pretrained_hf=False", ["AutoConfig.from_pretrained"]),
+        ("pretrained_text=False, pretrained_hf=True", ["AutoConfig.from_pretrained", "AutoModel.from_pretrained"]),
+        ("pretrained_text=True, **{'pretrained_hf': False, **UNKNOWN}", ["AutoConfig.from_pretrained", "AutoModel.from_pretrained"]),
+    ):
+        source = f"import open_clip\nopen_clip.create_model('local-dir:./local', load_weights=False, {options})\n"
+        _, downloads = _python_dynamic_inventory("fetch.py", source, openclip_config_reader=reader)
+        assert [download["api"] for download in downloads] == expected_apis
 
 
 def test_openclip_tokenizer_revision_does_not_inherit_clip_config(tmp_path):
@@ -23635,9 +23723,17 @@ def test_http_authority_and_empty_delimiter_identity_matches_clients_and_offline
         "http://example.com?#frag",
         "https://example.com/p?q=%7e%41%2f",
         "https://example.com/p?q=%zz%7e%41%2f",
+        "https://example.com/a#a#b",
+        "http://example.com?{}",
+        "HTTP://example.com:80/a",
+        "HTTP://example.com:443/a",
     ]
     source = "import requests, httpx\n" + "".join(
         f"requests.get({url!r})\nhttpx.get({url!r})\n" for url in raw_urls
+    )
+    source += (
+        "httpx.get('http://example.com?old=1', params={})\n"
+        "httpx.get('http://example.com?', params={})\n"
     )
     _, downloads = _python_dynamic_inventory("fetch.py", source)
     expected = [
@@ -23645,6 +23741,10 @@ def test_http_authority_and_empty_delimiter_identity_matches_clients_and_offline
         for raw in raw_urls
         for normalized in (requests.Request("GET", raw).prepare().url, str(httpx.Request("GET", raw).url))
     ]
+    expected.extend([
+        str(httpx.Request("GET", "http://example.com?old=1", params={}).url),
+        str(httpx.Request("GET", "http://example.com?", params={}).url),
+    ])
     assert [download["url"] for download in downloads] == expected
     assert downloads[0]["url"] == "http://[::1]/a"
     assert downloads[2]["url"] == "http://user%40foo@example.com/a"
@@ -23652,6 +23752,12 @@ def test_http_authority_and_empty_delimiter_identity_matches_clients_and_offline
     assert downloads[5]["url"] == "http://example.com"
     assert downloads[6]["url"] == "http://example.com/"
     assert downloads[7]["url"] == "http://example.com?"
+    assert downloads[18]["url"] == "https://example.com/a#a%23b"
+    assert downloads[20]["url"] == "http://example.com/?%7B%7D"
+    assert downloads[21]["url"] == "http://example.com?{}"
+    assert downloads[22]["url"] == downloads[23]["url"] == "http://example.com:80/a"
+    assert downloads[24]["url"] == downloads[25]["url"] == "http://example.com:443/a"
+    assert downloads[-2]["url"] == downloads[-1]["url"] == "http://example.com"
 
     arguments = _python_source_inventory_arguments(tmp_path, source)
     arguments["offline_assets"] = _python_offline_assets(tmp_path, expected)
@@ -26399,3 +26505,13 @@ def test_none_initialized_mapping_receiver_is_not_http():
     _, downloads = _python_dynamic_inventory("probe.py", source)
     assert not any(download.get("url") == "completed" for download in downloads)
     assert any(download.get("url") == "https://example.invalid/asset" for download in downloads)
+
+
+def test_execution_handoff_mapping_does_not_invent_http_download():
+    root = Path(__file__).resolve().parents[2]
+    path = root / "scripts/rocm_execution.py"
+    _, downloads = _python_dynamic_inventory(str(path), path.read_text())
+    assert not any(download["expression"] == "'attached'" for download in downloads)
+
+    _, unknown = _python_dynamic_inventory("parameter.py", "def fetch(session):\n    session.get(PAYLOAD_URL)\n")
+    assert [(download["url"], download["expression"]) for download in unknown] == [(None, "PAYLOAD_URL")]
