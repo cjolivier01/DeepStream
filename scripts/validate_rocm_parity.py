@@ -7484,10 +7484,14 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if not isinstance(node, python_ast.Call):
             return set()
         name = python_ast.unparse(node.func)
-        if name in opener_factories:
+        found_stored = (
+            isinstance(node.func, python_ast.Attribute)
+            and read_location_values(location_for(node.func, constants), constants)[0]
+        )
+        if not found_stored and name in opener_factories:
             receiver = node.func.value if isinstance(node.func, python_ast.Attribute) else node.func
             return set() if known_non_http_expression(receiver, constants) else {("http-alias", opener_factories[name], "")}
-        if name in supported_constructors:
+        if not found_stored and name in supported_constructors:
             receiver = node.func.value if isinstance(node.func, python_ast.Attribute) else node.func
             return set() if known_non_http_expression(receiver, constants) else {client_value(name, node, constants)}
         if name in non_http_constructors:
@@ -7593,6 +7597,12 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if isinstance(node, python_ast.Name):
             return http_named_markers(node, constants) | constructor_values(name_value(node, constants))
         if isinstance(node, python_ast.Attribute):
+            found, stored = read_location_values(location_for(node, constants), constants)
+            if found:
+                stored_constructors = constructor_values(stored)
+                if all(candidate is not None for candidate in value_possibilities(stored)):
+                    return stored_constructors
+                return stored_constructors | http_constructor_attribute(node, constants)
             return http_constructor_attribute(node, constants) | constructor_values(http_value(node, constants))
         if isinstance(node, (python_ast.Call, python_ast.Subscript)):
             return constructor_values(http_value(node, constants))

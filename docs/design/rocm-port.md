@@ -3251,7 +3251,12 @@ urllib aliases without treating arbitrary mapping `.get()` calls as downloads.
 Client semantics follow the resolved library identity rather than the alias spelling.
 Request constructors resolve through the same canonical identity, including both
 cross-aliased spellings, so direct construction and prepare/send flows retain the
-originating library's query and request-object semantics.
+originating library's query and request-object semantics. Stored constructor
+attributes take precedence over syntactic session and opener shortcuts. Concrete
+replacements supply their own constructor and client-parameter semantics, while
+fully resolved local callables continue through local-call return analysis.
+Canonical constructor fallback represents only unresolved stored alternatives and
+forms a conservative union with any concrete stored alternatives.
 Constructor assignments such as `s = requests.Session()` and
 `c = httpx.Client()` mark even abbreviated receivers as HTTP clients;
 `requests.sessions.Session`, imported constructor aliases, and annotated
