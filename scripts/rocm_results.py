@@ -28,6 +28,7 @@ _ARRAY_PROFILES = {"tensor", "image", "segmentation", "codec", "audio"}
 _CLASS_PROFILES = {"detector", "classifier", "segmentation"}
 _INSTANCE_COMPARATORS = {"instance-ap-v1", "instance-pq-v1"}
 _REID_COMPARATORS = {"reid-rank1-v1"}
+_REID_EMBEDDING_COMPARATORS = {"reid-embedding-v1"}
 _OCR_COMPARATORS = {"ocr-cer-v1", "ocr-wer-v1"}
 _VECTOR_COMPARATORS = {"optical-flow-epe-v1", "reprojection-error-v1", "trajectory-error-v1"}
 _SPECIALIZED_CLASS_COMPARATORS = {*_INSTANCE_COMPARATORS, *_REID_COMPARATORS}
@@ -481,6 +482,8 @@ def _validate_scope(profile: str, metric: str, scope: str, classes: list[str], c
         _fail(scope == "overall", f"unsupported {profile} scope {scope!r}")
     elif comparator in _VECTOR_COMPARATORS:
         _fail(scope in {"overall", "per-sequence"}, f"unsupported {profile} scope {scope!r}")
+    elif comparator in _REID_EMBEDDING_COMPARATORS:
+        _fail(scope == "per-element", f"unsupported ReID embedding scope {scope!r}")
     elif profile == "image" and metric == "psnr":
         _fail(scope in {"overall", "per-plane"}, f"unsupported image PSNR scope {scope!r}")
     elif profile == "image":
@@ -606,6 +609,8 @@ def _derived_sample_count(
                 )
                 for record in records
             )
+        if comparator in _REID_EMBEDDING_COMPARATORS:
+            return sum(math.prod(_shape(record["shape"], "ReID embedding shape")) for record in records)
         if comparator in _REID_COMPARATORS:
             if scope == "overall":
                 return len(records)
@@ -655,12 +660,19 @@ def _derived_sample_count(
 
 
 def _expected_scope_keys(profile: str, scope: str, records: list[dict[str, Any]], classes: list[str], comparator: str | None = None) -> set[str]:
+    if comparator in _REID_EMBEDDING_COMPARATORS:
+        return {
+            f"{record['id']}[{_identifier(candidate['gallery_id'], 'ReID gallery identity', stringify=True)}][{axis}]"
+            for record in records
+            for candidate in record["output"]
+            for axis in range(record["shape"][1])
+        }
     if scope == "overall":
         class_scopes = profile in _CLASS_PROFILES or comparator in _SPECIALIZED_CLASS_COMPARATORS
         return {"overall", *("class:" + name for name in classes)} if class_scopes else {"overall"}
     if scope.startswith("class:"):
         return {scope}
-    if scope == "per-element":
+    if scope in {"per-element", "per-plane-per-pixel"}:
         return {
             f"{record['id']}[{index}]"
             for record in records

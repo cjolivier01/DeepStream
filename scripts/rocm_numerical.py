@@ -33,6 +33,7 @@ _DEFAULT_FIELD_DATATYPES = {
     "class_id": "INT64",
     "track_id": "INT64",
     "mask": "INT64",
+    "embedding": "FP32",
 }
 _FIELD_DATATYPE_ALIASES = {
     "boxes": "box",
@@ -40,6 +41,7 @@ _FIELD_DATATYPE_ALIASES = {
     "class": "class_id",
     "track": "track_id",
     "masks": "mask",
+    "embeddings": "embedding",
 }
 
 
@@ -406,13 +408,13 @@ def _elementwise_array_result(
         errors = error_function(record["pairs"], f"record {identity}")
         per_record[identity] = max(errors)
         sample_count += len(errors)
-        if scope == "per-element":
+        if scope in {"per-element", "per-plane-per-pixel"}:
             for index, error in enumerate(errors):
                 per_element[f"{identity}[{index}]"] = error
     value = max(per_record.values())
     if scope == "overall":
         scope_values = {"overall": value}
-    elif scope == "per-element":
+    elif scope in {"per-element", "per-plane-per-pixel"}:
         scope_values = per_element
     else:
         scope_values = per_record
@@ -686,13 +688,14 @@ def _image_metric(
     if metric == "psnr":
         _fail(scope in {"overall", "per-plane"}, f"unsupported image PSNR scope {scope!r}")
         return _quality_array_result(arrays, scope, classifications, _psnr, peaks, "per-plane")
-    detailed_scope = "per-plane" if scope in {"per-plane", "per-plane-per-pixel"} else scope
+    _fail(scope in {"overall", "per-element", "per-plane", "per-plane-per-pixel"}, f"unsupported image error scope {scope!r}")
+    detailed_scope = "per-plane-per-pixel" if scope == "per-plane-per-pixel" else "per-plane"
     if floating and policy.get("comparator") == "paired-element-v1":
         atol, rtol = _policy_tolerances(policy)
         error_function = lambda pairs, path: _normalized_errors(pairs, atol, rtol, path)
     else:
         error_function = _absolute_errors
-    return _elementwise_array_result(arrays, detailed_scope, classifications, error_function, "per-plane")
+    return _elementwise_array_result(arrays, scope, classifications, error_function, detailed_scope)
 
 
 def _box(
@@ -888,13 +891,8 @@ def _detector_metric(
     differences = {}
     for name in class_names:
         ground_truth = reference[name]["counts"]["ground_truth"]
-        if ground_truth == 0:
-            reference_predictions = reference[name]["counts"]["predictions"]
-            amd_predictions = amd[name]["counts"]["predictions"]
-            _fail(reference_predictions == amd_predictions, f"zero-ground-truth detector class {name!r} has unmatched prediction counts")
-            differences[name] = 0.0
-        else:
-            differences[name] = 100 * abs(reference[name][quality_key] - amd[name][quality_key])
+        _fail(ground_truth > 0, f"undefined zero-ground-truth detector {quality_key} for class {name!r}")
+        differences[name] = 100 * abs(reference[name][quality_key] - amd[name][quality_key])
     defined_classes = [name for name in class_names if reference[name]["counts"]["ground_truth"] > 0]
     _fail(bool(defined_classes), "detector collection has no defined per-class metrics")
     if scope == "overall":
@@ -1472,6 +1470,7 @@ def compute_metric(profile: str, metric: str, scope: str, collection: dict, poli
         "instance-ap-v1",
         "instance-pq-v1",
         "reid-rank1-v1",
+        "reid-embedding-v1",
         "ocr-cer-v1",
         "ocr-wer-v1",
         "optical-flow-epe-v1",

@@ -15,6 +15,9 @@ from scripts.rocm_numerical import (
     _list,
     _mapping,
     _nan_inf_policy,
+    _normalized_errors,
+    _paired_values,
+    _policy_tolerances,
     _records,
     _result,
     _shape,
@@ -220,16 +223,12 @@ def _instance_metric(kind: str, scope: str, records: list[dict[str, Any]], polic
     for class_name in class_names:
         counts = reference[class_name]["counts"]
         _fail(counts["ground_truth"] == amd[class_name]["counts"]["ground_truth"], "instance ground-truth count mismatch")
-        if counts["ground_truth"] == 0:
-            _fail(counts["predictions"] == amd[class_name]["counts"]["predictions"], f"zero-ground-truth instance class {class_name!r} has unmatched prediction counts")
+        _fail(counts["ground_truth"] > 0, f"undefined zero-ground-truth instance {kind} for class {class_name!r}")
         reference_quality = reference[class_name][quality_key]
         amd_quality = amd[class_name][quality_key]
-        if reference_quality is None or amd_quality is None:
-            _fail(reference_quality is None and amd_quality is None, f"one-sided undefined instance {kind} for class {class_name}")
-            differences[class_name] = 0.0
-        else:
-            differences[class_name] = 100 * abs(reference_quality - amd_quality)
-            defined_classes.append(class_name)
+        _fail(reference_quality is not None and amd_quality is not None, f"undefined instance {kind} for class {class_name}")
+        differences[class_name] = 100 * abs(reference_quality - amd_quality)
+        defined_classes.append(class_name)
     _fail(bool(defined_classes), f"instance collection has no defined {kind} classes")
     if scope == "overall":
         reference_macro = math.fsum(reference[name][quality_key] for name in defined_classes) / len(defined_classes)
@@ -313,6 +312,47 @@ def _reid_metric(scope: str, records: list[dict[str, Any]], policy: dict[str, An
     value = 100 * abs(reference_accuracy - amd_accuracy)
     counts = {"total": total, "reference_correct": reference_correct, "amd_correct": amd_correct}
     return _result(value, total, scope_values, _classifications(), counts)
+
+
+def _reid_embedding_metric(scope: str, records: list[dict[str, Any]], policy: dict[str, Any]) -> dict[str, Any]:
+    _fail(scope == "per-element", f"unsupported ReID embedding scope {scope!r}")
+    fields = _structured_field_datatypes(policy)
+    datatype = policy.get("binding_datatype")
+    _fail(isinstance(datatype, str) and bool(datatype), "ReID embedding binding_datatype is required")
+    atol, rtol = _policy_tolerances(policy)
+    nan_inf_policy = _nan_inf_policy(policy)
+    classifications = _classifications()
+    scope_values = {}
+    sample_count = 0
+    for index, record in enumerate(records):
+        path = f"collection.records[{index}]"
+        shape = _shape(record, path)
+        _fail(len(shape) == 2, f"{path}.shape must be [gallery-count, embedding-dimension]")
+        embeddings = {}
+        for side in ("reference", "amd"):
+            candidates = _list(_field(record, side, path), f"{path}.{side}", nonempty=True)
+            _fail(shape[0] == len(candidates), f"{path}.shape gallery-count mismatch for {side}")
+            by_identity = {}
+            for candidate_index, raw_candidate in enumerate(candidates):
+                candidate_path = f"{path}.{side}[{candidate_index}]"
+                candidate = _mapping(raw_candidate, candidate_path)
+                gallery_id = _typed_identifier(_field(candidate, "gallery_id", candidate_path), f"{candidate_path}.gallery_id")
+                _fail(gallery_id not in by_identity, f"duplicate gallery identity at {candidate_path}")
+                embedding = _list(_field(candidate, "embedding", candidate_path), f"{candidate_path}.embedding", nonempty=True)
+                _fail(len(embedding) == shape[1], f"{candidate_path}.embedding dimension mismatch")
+                _validate_structured_values(embedding, "embedding", f"{candidate_path}.embedding", fields)
+                validate_tensor_datatype(embedding, datatype)
+                by_identity[gallery_id] = embedding
+            embeddings[side] = by_identity
+        _fail(set(embeddings["reference"]) == set(embeddings["amd"]), f"{path} gallery identities differ between backends")
+        for gallery_id in sorted(embeddings["reference"]):
+            pairs = _paired_values(embeddings["reference"][gallery_id], embeddings["amd"][gallery_id], f"{path} gallery {gallery_id!r}", nan_inf_policy, classifications)
+            errors = _normalized_errors(pairs, atol, rtol, f"{path} gallery {gallery_id!r}")
+            for axis, error in enumerate(errors):
+                scope_values[f"{record['id']}[{gallery_id}][{axis}]"] = error
+            sample_count += len(errors)
+    value = max(scope_values.values())
+    return _result(value, sample_count, scope_values, classifications, {"embedding_elements": sample_count})
 
 
 def _edit_distance(reference: Sequence[Any], candidate: Sequence[Any]) -> int:
@@ -474,6 +514,9 @@ def compute_specialized_metric(metric: str, scope: str, collection: dict, policy
     if comparator == "reid-rank1-v1":
         _expect_metric(metric, {"Rank-1", "rank-1", "reid-rank-1"}, comparator)
         return _reid_metric(scope, records, policy)
+    if comparator == "reid-embedding-v1":
+        _expect_metric(metric, {"embedding-error", "elementwise-error", "ReID-embedding"}, comparator)
+        return _reid_embedding_metric(scope, records, policy)
     if comparator in {"ocr-cer-v1", "ocr-wer-v1"}:
         kind = "CER" if comparator == "ocr-cer-v1" else "WER"
         _expect_metric(metric, {kind, kind.lower(), f"ocr-{kind.lower()}"}, comparator)

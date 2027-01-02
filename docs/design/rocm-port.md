@@ -111,8 +111,14 @@ component mappings. PR1 independently generates and commits
 gitlinks, physical release members, exported/dynamic symbols, computed and
 literal factories, Clang-AST public declarations, samples, workflows, URLs,
 container definitions/bases/produced images, immutable dependency locks, and
-the reviewed behavior/PR catalog. Clang and its arguments are pinned by digest;
-failed or partial parses are not accepted. Bare Git object mirrors can supply
+the reviewed behavior/PR catalog. The generator digest covers the validator and,
+conservatively, every `scripts/rocm_*.py` producer/parser module, including OCI,
+runtime, loader, binary-evidence, and source-inventory helpers. Clang and its
+arguments are pinned by digest; failed or partial parses are not accepted.
+Multiline public macros retain their complete original continuation text and
+source offsets; normalized Clang definitions are used only to match the
+corresponding original declarations. Bare
+Git object mirrors can supply
 recursive pinned trees without initialized worktrees, while acceptance worktree
 checks remain separate. `FetchContent` and Git-clone repositories require a
 physical bare-Git mirror with a content-addressed snapshot, exact commit and
@@ -345,7 +351,13 @@ for HOTA. Codec/audio comparators implement named elementwise, exact-sequence,
 PSNR, and full-array SSIM algorithms. Specialized comparators cover instance
 AP/PQ, ReID Rank-1, OCR CER/WER, optical-flow endpoint error, and
 reprojection/trajectory error, including class scopes and valid-vector counts.
-PSNR/SSIM policies require a minimum quality value; error and difference
+A ReID policy requires both Rank-1 and `reid-embedding-v1`; embedding records
+share the Rank-1 collection and contain `[gallery-count, dimension]` vectors,
+with every `record[gallery-id][axis]` error and its sample count independently
+covered. `per-plane-per-pixel` emits every `record[element-index]` error, never
+just per-plane maxima. Detector AP/recall and instance AP/PQ reject every
+zero-ground-truth class as undefined instead of manufacturing a zero difference
+from equal prediction counts. PSNR/SSIM policies require a minimum quality value; error and difference
 policies require an upper bound. Raw collections resolve to canonical physical
 JSON files bound to both result digests. Each backend run references a canonical
 raw-result artifact and manifest within its evidence root; the manifest binds
@@ -2910,23 +2922,28 @@ typed resolution and mutable revisions fail. OpenCLIP `create_model`,
 `create_model_and_transforms`, and `create_model_from_pretrained` share the same
 official `hf-hub:` config, safetensors, and default-weight file evidence;
 built-in `ViT-B-32`/`openai` resolution requires both weight alternatives.
-Unresolved dynamic model names require typed resolution with independent
-per-file URL keys rather than silently disappearing. Config-selected
-`model_cfg.text_cfg.hf_model_name` additionally requires
-`AutoConfig.from_pretrained` and, when default tower loading is enabled,
-`AutoModel.from_pretrained` snapshot evidence with immutable revisions.
+Unresolved dynamic model names retain a typed local-model alternative and
+require explicit Hub resolution with independent per-file URL keys or fail
+closed. `add_model_config` registrations read local JSON from the same pinned
+source tree; registered local checkpoints and `local-dir:` sources do not invent
+Hub config or weight assets. Config-selected `model_cfg.text_cfg.hf_model_name`
+additionally requires `AutoConfig.from_pretrained` and, when default tower
+loading is enabled, `AutoModel.from_pretrained` snapshot evidence with immutable
+revisions.
 OpenCLIP 3.2.0 downloads those weights before checking `load_weights`, so a
 false flag cannot suppress their evidence. Its `revision` argument is absorbed
 into model kwargs and is not a Hub pin, so only an independently resolved
 immutable commit can seal those file URLs and their fallbacks. The `endpoint`
 argument likewise belongs to model kwargs and cannot invent mirror provenance;
-OpenCLIP evidence uses the official default Hub endpoint. `get_tokenizer`
-additionally requires the Hub config and `AutoTokenizer.from_pretrained`
-snapshot evidence. Sealed `model_cfg.text_cfg.hf_tokenizer_name` selects the
-tokenizer repository, with independent immutable revisions for config and
-tokenizer assets. The caller revision reaches `AutoTokenizer.from_pretrained`
-and cannot be replaced by the config revision; mutable `main` fails without a
-typed immutable resolution. File URLs follow `hf_hub_url` identity:
+OpenCLIP evidence uses the official default Hub endpoint. `get_tokenizer` on an
+`hf-hub:` model additionally requires the Hub config and
+`AutoTokenizer.from_pretrained` snapshot evidence; a locally registered model
+uses its pinned JSON config without a Hub config download. Sealed
+`model_cfg.text_cfg.hf_tokenizer_name` selects the tokenizer repository in both
+cases, with independent immutable revisions for config and tokenizer assets.
+The caller revision reaches `AutoTokenizer.from_pretrained` and cannot be
+replaced by the config revision; mutable `main` fails without a typed immutable
+resolution. File URLs follow `hf_hub_url` identity:
 filename/subfolder paths and revisions are percent-encoded, explicit endpoint
 mirrors are preserved, and unencoded assets cannot satisfy encoded URLs.
 `functools.partial` retains the underlying API and evidence kind even when

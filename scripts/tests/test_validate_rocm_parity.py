@@ -136,6 +136,7 @@ from scripts.validate_rocm_parity import (
     _platform_device_candidates,
     _rdma_endpoint_observation_code,
     _clang_dynamic_loads,
+    _clang_public_declarations,
     _execution_input_path,
     _python_dynamic_inventory,
     _profiler_consumers,
@@ -17053,6 +17054,91 @@ def test_header_dynamic_loads_are_inventoried():
     validate_ledger(data, full_parity=True)
 
 
+def test_clang_public_declarations_preserve_complete_multiline_macros():
+    clang = shutil.which("clang") or "/usr/bin/clang"
+    content = (
+        b"#define SINGLE 1\n"
+        b"#define MULTI(x) \\\n  ((x) + \\\n    1)\n"
+        b"#define SPACING    2\n"
+    )
+    declarations = _clang_public_declarations("probe.h", content, clang, [])
+    macros = {item["name"]: item for item in declarations if item["kind"] == "MacroDefinition"}
+    assert macros["SINGLE"]["declaration"] == "#define SINGLE 1\n"
+    assert macros["MULTI"]["declaration"] == "#define MULTI(x) \\\n  ((x) + \\\n    1)\n"
+    assert macros["MULTI"]["offset"] == content.index(b"#define MULTI")
+    assert macros["SPACING"]["declaration"] == "#define SPACING    2\n"
+
+    root = Path(__file__).resolve().parents[2]
+    buffer_path = root / "includes/nvbufsurface.h"
+    buffer_content = buffer_path.read_bytes()
+    declarations = _clang_public_declarations("includes/nvbufsurface.h", buffer_content, clang, [])
+    macro = next(item for item in declarations if item["name"] == "NVBUFSURFACE_CHROMA_SUBSAMPLING_PARAMS_DEFAULT")
+    assert macro["offset"] == buffer_content.index(b"#define NVBUFSURFACE_CHROMA_SUBSAMPLING_PARAMS_DEFAULT")
+    assert macro["declaration"] == buffer_content[macro["offset"]:buffer_content.index(b"\n\n", macro["offset"]) + 1].decode()
+
+    custom_path = root / "includes/nvdsinfer_custom_impl.h"
+    custom_content = custom_path.read_bytes()
+    declarations = _clang_public_declarations(
+        "includes/nvdsinfer_custom_impl.h", custom_content, clang,
+        [f"-I{root / 'includes'}", "-I/usr/local/cuda/include"],
+    )
+    macro = next(item for item in declarations if item["name"] == "CHECK_CUSTOM_PARSE_FUNC_PROTOTYPE")
+    assert macro["offset"] == custom_content.index(b"#define CHECK_CUSTOM_PARSE_FUNC_PROTOTYPE")
+    assert 'extern "C" bool customParseFunc' in macro["declaration"]
+    assert macro["declaration"] == custom_content[macro["offset"]:custom_content.index(b"\n\n", macro["offset"]) + 1].decode()
+
+
+def test_inventory_generator_digest_covers_parser_modules_and_rejects_stale_catalogs(tmp_path, monkeypatch):
+    import scripts.validate_rocm_parity as validator
+
+    baseline = _inventory_generator_digest()
+    target = (Path(validator.__file__).parent / "rocm_oci_runtime.py").resolve()
+    read_bytes = Path.read_bytes
+
+    def changed_parser_bytes(path):
+        content = read_bytes(path)
+        if path.resolve() == target:
+            return content + b"\n# parser-only identity change\n"
+        return content
+
+    monkeypatch.setattr(Path, "read_bytes", changed_parser_bytes)
+    assert _inventory_generator_digest() != baseline
+    monkeypatch.undo()
+
+    data = ledger()
+    data["baseline_catalog"]["prs"] = []
+    acceptance = data["acceptance_run"]
+    acceptance["repository_root"] = str(tmp_path)
+    acceptance["source_mirror"] = {
+        "path": str(tmp_path / "mirror.git"), "digest": DIGEST,
+        "revision": COMMIT, "checkout_digest": data["baseline_catalog"]["source_tree_digest"],
+    }
+    template = {
+        key: value for key, value in data["baseline_catalog"].items()
+        if key not in {"evaluation_commit", "source_tree_digest", "catalog_digest"}
+    }
+
+    def git(_repository, *arguments):
+        if arguments == ("rev-parse", "HEAD"):
+            return COMMIT.encode() + b"\n"
+        if arguments in {("status", "--porcelain"), ("status", "--porcelain", "--ignored")}:
+            return b""
+        if arguments == ("remote", "get-url", "origin"):
+            return acceptance["source_repository"].encode() + b"\n"
+        if arguments == ("show", f"{COMMIT}:{CATALOG_RELPATH}"):
+            return json.dumps(template).encode()
+        raise AssertionError(arguments)
+
+    monkeypatch.setattr(validator, "_git", git)
+    monkeypatch.setattr(validator, "_verify_physical_repository", lambda *_args: set())
+    monkeypatch.setattr(validator, "_repository_entries", lambda *_args: [{"path": CATALOG_RELPATH, "type": "blob"}])
+    monkeypatch.setattr(validator, "_source_tree_digest", lambda *_args: data["baseline_catalog"]["source_tree_digest"])
+    monkeypatch.setattr(validator, "_dependency_mirror_digest", lambda *_args, **_kwargs: DIGEST)
+    monkeypatch.setattr(validator, "_inventory_generator_digest", lambda: "sha256:" + "f" * 64)
+    with pytest.raises(ParityError, match="inventory generator identity mismatch"):
+        validator._verify_repository_catalog(data)
+
+
 def test_non_scratch_base_reference_and_manifest_are_distinct(tmp_path):
     definition = (
         "ARG BASE=example/rocm-base:1\n"
@@ -18369,6 +18455,37 @@ def test_python_recursive_call_inputs_widen_without_losing_http_markers():
     assert {(download["url"], download["expression"]) for download in downloads} == {(None, "PAYLOAD_URL")}
 
 
+def test_python_structured_defaults_and_recursive_locations_converge():
+    cases = {
+        "default.py": "D=('/a','/b')\ndef f(x=D):\n    return x\n",
+        "locations.py": "while current is not None:\n    current = current['base']\n",
+        "mapping.py": "current = None\nwhile current is not None:\n    current = {'base': current}\n",
+        "sequence.py": "current = ()\nwhile condition:\n    current = (*current, UNKNOWN)\n",
+    }
+    for path, source in cases.items():
+        assert _python_dynamic_inventory(path, source) == ([], [])
+        assert _python_dynamic_inventory(path, source) == _python_dynamic_inventory(path, source)
+
+    source = (
+        "import requests\n"
+        "clients = [requests.Session()]\n"
+        "while condition:\n"
+        "    clients = (*clients, UNKNOWN)\n"
+        "clients[0].get(PAYLOAD_URL)\n"
+    )
+    first = _python_dynamic_inventory("open-sequence.py", source)
+    second = _python_dynamic_inventory("open-sequence.py", source)
+    assert first == second
+    assert [(download["url"], download["expression"]) for download in first[1]] == [(None, "PAYLOAD_URL")]
+
+    root = Path(__file__).resolve().parents[2]
+    for relative_path in ("scripts/rocm_loader.py", "scripts/rocm_oci_runtime.py"):
+        source = (root / relative_path).read_text()
+        first = _python_dynamic_inventory(relative_path, source)
+        second = _python_dynamic_inventory(relative_path, source)
+        assert first == second
+
+
 def test_http_bare_annotations_preserve_existing_clients():
     source = (
         "import httpx\n"
@@ -18475,12 +18592,16 @@ def test_dynamic_fallback_inventory_requires_resolution_without_mapping_provenan
         _source_inventory(**arguments)
 
 
-def _python_source_inventory_arguments(root, source):
+def _python_source_inventory_arguments(root, source, extra_files=None):
     _test_git(root, "init", "-q")
     _test_git(root, "config", "user.name", "Parity Test")
     _test_git(root, "config", "user.email", "parity@example.invalid")
     (root / "fetch.py").write_text(source)
-    _test_git(root, "add", "fetch.py")
+    for relative_path, content in (extra_files or {}).items():
+        path = root / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    _test_git(root, "add", "fetch.py", *(extra_files or {}))
     _test_git(root, "commit", "-q", "-m", "Python inventory probe")
     return dict(
         repository=root, commit=_test_git(root, "rev-parse", "HEAD"), gitlink_roots={},
@@ -19291,7 +19412,7 @@ def test_openclip_create_entry_points_share_official_download_graph(tmp_path):
     arguments["offline_assets"] = {
         safe_url: _python_huggingface_file_asset(tmp_path / "open_clip_model.safetensors", safe_url, revision),
         default_url: _python_huggingface_file_asset(tmp_path / "open_clip_pytorch_model.bin", default_url, revision),
-        config_url: _python_huggingface_file_asset(tmp_path / "open_clip_config.json", config_url, revision),
+        config_url: _python_openclip_config_asset(tmp_path / "open_clip_config.json", config_url, revision),
         hub_safe_url: hub_safe_asset,
         hub_default_url: hub_default_asset,
     }
@@ -19584,12 +19705,14 @@ def test_openclip_dynamic_model_names_require_typed_resolution(tmp_path):
     for api in apis:
         source = f"import open_clip\nopen_clip.{api}(MODEL_NAME)\n"
         _, downloads = _python_dynamic_inventory(f"{api}.py", source)
-        assert len(downloads) == 3
-        assert all(download["url"] is None and download["repository_identity"] is None for download in downloads)
-        assert all(download["kind"] == "file" for download in downloads)
+        assert len(downloads) == 4
+        remote = [download for download in downloads if not download.get("openclip_unresolved")]
+        assert all(download["url"] is None and download["repository_identity"] is None for download in remote)
+        assert all(download["kind"] == "file" for download in remote)
         assert all(download["url_resolution_key"].endswith(filename) for download, filename in zip(
-            downloads, ("open_clip_config.json", "open_clip_model.safetensors", "open_clip_pytorch_model.bin"),
+            remote, ("open_clip_config.json", "open_clip_model.safetensors", "open_clip_pytorch_model.bin"),
         ))
+        assert sum(bool(download.get("openclip_unresolved")) for download in downloads) == 1
 
     source = "import open_clip\nopen_clip.create_model_from_pretrained(MODEL_NAME)\n"
     _, downloads = _python_dynamic_inventory("fetch.py", source)
@@ -19601,7 +19724,7 @@ def test_openclip_dynamic_model_names_require_typed_resolution(tmp_path):
         )
     }
     arguments = _python_source_inventory_arguments(tmp_path, source)
-    with pytest.raises(ParityError, match="mutable or unresolved Hugging Face revision"):
+    with pytest.raises(ParityError, match="unresolved OpenCLIP local model"):
         _source_inventory(**arguments)
     arguments["resolved_revisions"] = {revision_key: revision}
     arguments["resolved_urls"] = urls
@@ -19614,6 +19737,97 @@ def test_openclip_dynamic_model_names_require_typed_resolution(tmp_path):
         record["origin"] for record in records
         if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
     } == {f"release:fetch.py:{url}" for url in urls.values()}
+
+
+def test_openclip_checked_in_nvclip_uses_local_config_checkpoint_and_tokenizer(tmp_path):
+    revision = "1" * 40
+    root = Path(__file__).resolve().parents[2]
+    sample = root / "tools/inference_builder/builder/samples/nvclip"
+    processors_path = sample / "processors.py"
+    config_path = sample / "optimizer/configs/NVCLIP_224_700M_ViTH14.json"
+    source = processors_path.read_text()
+    _, downloads = _python_dynamic_inventory(str(processors_path), source)
+    assert len(downloads) == 1
+    tokenizer = downloads[0]
+    assert tokenizer["openclip_local_config"] is True
+    assert tokenizer["repository_identity"] == "bert-base-uncased"
+    assert tokenizer["api"] == "AutoTokenizer.from_pretrained"
+    assert not tokenizer.get("openclip_config")
+    tokenizer_key = tokenizer["resolution_key"]
+    _, resolved = _python_dynamic_inventory(
+        str(processors_path), source, resolved_revisions={tokenizer_key: revision},
+    )
+    tokenizer_url = f"https://huggingface.co/bert-base-uncased/tree/{revision}"
+    assert [download["url"] for download in resolved] == [tokenizer_url]
+
+    arguments = _python_source_inventory_arguments(
+        tmp_path, source,
+        {"optimizer/configs/NVCLIP_224_700M_ViTH14.json": config_path.read_bytes()},
+    )
+    arguments["resolved_revisions"] = {tokenizer_key.replace(str(processors_path), "fetch.py", 1): revision}
+    with pytest.raises(ParityError, match=f"missing offline input asset for {tokenizer_url}"):
+        _source_inventory(**arguments)
+    tokenizer_asset = _snapshot_release_asset(
+        "processors.py", tmp_path / "tokenizer", {"tokenizer.json": b"{}\n", "vocab.txt": b"vocab\n"},
+    )
+    tokenizer_asset["revision"] = revision
+    arguments["offline_assets"] = {tokenizer_url: tokenizer_asset}
+    records = _source_inventory(**arguments)
+    assert any(record["origin"] == f"release:fetch.py:{tokenizer_url}" for record in records)
+
+    exporter_path = sample / "optimizer/export_to_onnx.py"
+    _, exporter_downloads = _python_dynamic_inventory(str(exporter_path), exporter_path.read_text())
+    local_tokenizers = [download for download in exporter_downloads if download.get("openclip_local_config")]
+    assert len(local_tokenizers) == 1
+    assert local_tokenizers[0]["repository_identity"] == "bert-base-uncased"
+    unresolved = [download for download in exporter_downloads if download.get("openclip_unresolved")]
+    assert len(unresolved) == 2
+    assert all(download["kind"] == "openclip-local-model" for download in unresolved)
+    assert not any(
+        download.get("repository_identity") == "NVCLIP_224_700M_ViTH14"
+        or download.get("url") and "NVCLIP_224_700M_ViTH14" in download["url"]
+        for download in exporter_downloads
+    )
+
+    resolved_revisions = {
+        download["resolution_key"]: revision
+        for download in exporter_downloads if "revision" in download
+    }
+    resolved_urls = {}
+    for download in exporter_downloads:
+        if download.get("openclip_local_config") or download.get("openclip_unresolved") or download["repository_identity"] is not None:
+            continue
+        filename = download.get("filename")
+        if filename:
+            url = f"https://huggingface.co/org/environment/resolve/{revision}/{filename}"
+        else:
+            url = f"https://huggingface.co/org/environment/tree/{revision}"
+        resolved_urls[download.get("url_resolution_key", download["resolution_key"])] = url
+    _, exporter_resolved = _python_dynamic_inventory(
+        str(exporter_path), exporter_path.read_text(),
+        resolved_urls=resolved_urls, resolved_revisions=resolved_revisions,
+    )
+    assert not any(download.get("openclip_unresolved") for download in exporter_resolved)
+    assert any(
+        download.get("openclip_local_config") and download["url"] == tokenizer_url
+        for download in exporter_resolved
+    )
+
+
+def test_openclip_arbitrary_local_checkpoint_has_typed_fail_closed_disposition(tmp_path):
+    source = (
+        "import open_clip\n"
+        "open_clip.add_model_config('configs')\n"
+        "open_clip.create_model('UNPROVEN_LOCAL', pretrained='/checkpoints/model.ckpt')\n"
+    )
+    _, downloads = _python_dynamic_inventory("fetch.py", source)
+    assert len(downloads) == 1
+    assert downloads[0]["kind"] == "openclip-local-model"
+    assert downloads[0]["openclip_unresolved"] is True
+    assert downloads[0]["url"] is None
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    with pytest.raises(ParityError, match="unresolved OpenCLIP local model"):
+        _source_inventory(**arguments)
 
 
 def test_openclip_tokenizer_caller_revision_is_independent_of_config_revision(tmp_path):
@@ -21380,6 +21594,41 @@ def test_http_percent_normalization_matches_real_prepared_urls(tmp_path):
     assert str(httpx.Request("GET", raw_escape).url) == httpx_escape
     assert requests.Request("GET", raw_host).prepare().url == normalized_host
     assert str(httpx.Request("GET", raw_host).url) == normalized_host
+
+
+def test_http_complete_recomposed_url_requote_matches_requests_and_httpx():
+    import httpx
+    import requests
+
+    valid = "https://example.com/p?q=%7e%41%2f"
+    invalid = "https://example.com/p?q=%zz%7e%41%2f"
+    source = (
+        "import httpx, requests\n"
+        f"requests.get({valid!r})\n"
+        f"httpx.get({valid!r})\n"
+        f"requests.get({valid!r}, params={{'added': 'a b'}})\n"
+        f"requests.get({invalid!r})\n"
+        "session = requests.Session()\n"
+        "session.params = {'token': 's'}\n"
+        f"built = session.prepare_request(requests.Request('GET', {valid!r}, params=[('a', '1')]))\n"
+        "session.send(built)\n"
+        f"prepared = requests.Request('GET', {invalid!r}, params=[('a', '1')]).prepare()\n"
+        "session.send(prepared)\n"
+    )
+    _, downloads = _python_dynamic_inventory("escape.py", source)
+    session = requests.Session()
+    session.params = {"token": "s"}
+    expected = [
+        requests.Request("GET", valid).prepare().url,
+        str(httpx.Request("GET", valid).url),
+        requests.Request("GET", valid, params={"added": "a b"}).prepare().url,
+        requests.Request("GET", invalid).prepare().url,
+        session.prepare_request(requests.Request("GET", valid, params=[("a", "1")])).url,
+        requests.Request("GET", invalid, params=[("a", "1")]).prepare().url,
+    ]
+    assert downloads[0]["url"] == "https://example.com/p?q=~A%2F"
+    assert downloads[3]["url"] == "https://example.com/p?q=%25zz%257E%2541%252F"
+    assert [download["url"] for download in downloads] == expected
 
 
 def test_http_loopback_default_params_and_percent_normalization():
@@ -23889,3 +24138,148 @@ def test_stress_output_tamper_is_detected():
     path.write_bytes(content)
     with pytest.raises(ParityError, match="stress output stream digest mismatch"):
         validate_ledger(data, full_parity=True)
+
+
+def reid_ledger_fixture():
+    data = ledger()
+    mark_passing(data)
+    set_numerical_profile(data, "other", classes=["person0"])
+    item = data["components"][0]["behaviors"][0]
+    matching = copy.deepcopy(specialized_metric_cases()[2][2])
+    matching["shape"] = [1, 2]
+    for side in ("reference", "amd"):
+        matching[side][0]["embedding"] = [0.5, 1.0]
+    sample = {
+        "collection_id": "reid-ledger",
+        "evidence_path": "reid.json",
+        "dataset_digest": DIGEST,
+        "annotation_digest": DIGEST,
+        "binding_datatype": "FP32",
+        "reference_result_digest": CUDA_REFERENCE_RESULT_DIGEST,
+        "amd_result_digest": AMD_TEST_RESULT_DIGEST,
+        "records": [{"id": "sample0", **matching}],
+    }
+    data["numerical_samples"] = {}
+    _register_numerical_sample(data, sample)
+    rank = {
+        "units": "percentage-point",
+        "aggregation": "max-absolute-difference",
+        "comparator": "reid-rank1-v1",
+        "comparator_version": "1",
+        "binding_datatype": "FP32",
+        "threshold": {"max_error": 0},
+        "minimum_samples": 1,
+        "reviewers": ["reviewer-a", "reviewer-b"],
+        "distribution_digest": DIGEST,
+    }
+    specs = [
+        {"metric": "Rank-1", "scope": scope, **rank}
+        for scope in ("overall", "class:person0")
+    ]
+    specs.append({
+        "metric": "embedding-error",
+        "scope": "per-element",
+        "units": "normalized-error",
+        "aggregation": "max-normalized-element-error",
+        "comparator": "reid-embedding-v1",
+        "comparator_version": "1",
+        "binding_datatype": "FP32",
+        "threshold": {"atol": 1e-3, "rtol": 1e-3, "max_normalized_error": 1},
+        "minimum_samples": 2,
+        "reviewers": ["reviewer-a", "reviewer-b"],
+        "distribution_digest": DIGEST,
+    })
+    data["baseline_catalog"]["behaviors"][0]["specialized_oracles"] = specs
+    refresh_catalog(data)
+    oracles = [specialized_oracle(spec, "other", sample, item) for spec in specs]
+    for oracle in oracles:
+        if oracle["comparator"] == "reid-embedding-v1":
+            oracle["coverage"]["classes"] = []
+            oracle["coverage"].pop("manifest_digest")
+            oracle["coverage"]["manifest_digest"] = _digest(oracle["coverage"])
+    item["oracles"] = oracles
+    return data, sample
+
+
+def test_reid_requires_rank_and_per_element_embedding_evidence():
+    data, sample = reid_ledger_fixture()
+    rank = compute_metric("other", "Rank-1", "overall", sample, {"comparator": "reid-rank1-v1"})
+    embedding = compute_metric("other", "embedding-error", "per-element", sample, {
+        "comparator": "reid-embedding-v1", "binding_datatype": "FP32", "atol": 1e-3, "rtol": 1e-3,
+    })
+    assert rank["value"] == 0
+    assert embedding["scope_values"] == {"sample0[g0][0]": 0.0, "sample0[g0][1]": 0.0}
+    validate_ledger(data)
+
+    changed = copy.deepcopy(sample)
+    changed["records"][0]["amd"][0]["embedding"] = [0.5, 2.0]
+    changed_embedding = compute_metric("other", "embedding-error", "per-element", changed, {
+        "comparator": "reid-embedding-v1", "binding_datatype": "FP32", "atol": 1e-3, "rtol": 1e-3,
+    })
+    assert compute_metric("other", "Rank-1", "overall", changed, {"comparator": "reid-rank1-v1"})["value"] == 0
+    assert changed_embedding["value"] > 0
+
+    data["baseline_catalog"]["behaviors"][0]["specialized_oracles"] = [
+        spec for spec in data["baseline_catalog"]["behaviors"][0]["specialized_oracles"]
+        if spec["comparator"] == "reid-rank1-v1"
+    ]
+    refresh_catalog(data)
+    data["components"][0]["behaviors"][0]["oracles"] = [
+        oracle for oracle in data["components"][0]["behaviors"][0]["oracles"]
+        if oracle["comparator"] == "reid-rank1-v1"
+    ]
+    with pytest.raises(ParityError, match="ReID requires both Rank-1 and embedding comparators"):
+        validate_ledger(data)
+
+
+@pytest.mark.parametrize("scope", ["overall", "class:cat"])
+def test_detector_rejects_zero_ground_truth_classes(scope):
+    sample = raw_evidence("detector")
+    dog = {"class_id": "dog", "box": [0, 0, 1, 1], "score": 1.0}
+    sample["records"] = [{
+        "id": "frame0",
+        "annotation": [{"class_id": "dog", "box": [0, 0, 1, 1]}],
+        "reference": [dog, {"class_id": "cat", "box": [0, 0, 1, 1], "score": 1.0}],
+        "amd": [dog, {"class_id": "cat", "box": [100, 100, 101, 101], "score": 0.0}],
+    }]
+    with pytest.raises(ValueError, match="undefined zero-ground-truth detector"):
+        compute_metric("detector", "mAP", scope, sample, {"detector_iou_threshold": 0.5, "detector_confidence_threshold": 0.0})
+
+
+@pytest.mark.parametrize("scope", ["overall", "class:cat"])
+def test_instance_rejects_zero_ground_truth_classes(scope):
+    sample = raw_evidence("other")
+    sample["records"] = [{
+        "id": "frame0",
+        "shape": [2, 2],
+        "annotation": [{"instance_id": "dog", "class_id": "dog", "mask": [1, 0, 0, 0]}],
+        "reference": [
+            {"instance_id": "dog", "class_id": "dog", "mask": [1, 0, 0, 0], "score": 1.0},
+            {"instance_id": "cat-r", "class_id": "cat", "mask": [0, 1, 0, 0], "score": 1.0},
+        ],
+        "amd": [
+            {"instance_id": "dog", "class_id": "dog", "mask": [1, 0, 0, 0], "score": 1.0},
+            {"instance_id": "cat-a", "class_id": "cat", "mask": [0, 0, 0, 1], "score": 0.0},
+        ],
+    }]
+    with pytest.raises(ValueError, match="undefined zero-ground-truth instance"):
+        compute_metric("other", "AP", scope, sample, {"comparator": "instance-ap-v1", "instance_iou_threshold": 0.5, "instance_confidence_threshold": 0.0})
+
+
+def test_per_plane_per_pixel_requires_element_keys():
+    data = ledger()
+    set_numerical_profile(data, "image", image_operation="lossless", pixel_format="NV12", significant_bits=8)
+    item = data["components"][0]["behaviors"][0]
+    sample = raw_evidence("image")
+    oracle = metric_oracle("image", "pixel-max-abs-error", "per-plane-per-pixel", item, sample)
+    policy = numerical_policy("image", "pixel-max-abs-error", "UINT8", item)
+    computed = compute_metric("image", "pixel-max-abs-error", "per-plane-per-pixel", sample, {**item, **policy, "binding_datatype": "UINT8"})
+    expected = {
+        f"{record['id']}[{index}]"
+        for record in sample["records"]
+        for index in range(math.prod(record["shape"]))
+    }
+    assert set(computed["scope_values"]) == expected
+    plane_only = {**computed, "scope_values": {record["id"]: 0.0 for record in sample["records"]}}
+    with pytest.raises(ValueError, match="scope-value key-set mismatch"):
+        validate_coverage(sample, oracle["coverage"], "image", "pixel-max-abs-error", "per-plane-per-pixel", plane_only)

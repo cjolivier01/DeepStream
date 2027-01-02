@@ -2523,7 +2523,14 @@ def _nearest_rank(samples: list[float], percentile: float) -> float:
 def _required_oracles(behavior: dict[str, Any], catalog_record: dict[str, Any]) -> set[tuple[str, str]]:
     profile = behavior["numerical_profile"]
     if profile in {"codec", "audio", "other"}:
-        return {(record["metric"], record["scope"]) for record in catalog_record.get("specialized_oracles", [])}
+        specialized = catalog_record.get("specialized_oracles", [])
+        required = {(record["metric"], record["scope"]) for record in specialized}
+        comparators = {record["comparator"] for record in specialized}
+        if comparators.intersection({"reid-rank1-v1", "reid-embedding-v1"}):
+            _fail({"reid-rank1-v1", "reid-embedding-v1"}.issubset(comparators), "ReID requires both Rank-1 and embedding comparators")
+            _fail(("embedding-error", "per-element") in required, "ReID requires per-element embedding evidence")
+            required.add(("embedding-error", "per-element"))
+        return required
     if profile == "tensor":
         return {(metric, "per-element") for metric in catalog_record.get("tensor_metrics", ["elementwise-error"])}
     if profile == "image":
@@ -5033,8 +5040,14 @@ def _verify_physical_repository(
 
 def _inventory_generator_digest() -> str:
     digest = hashlib.sha256()
-    for path in (Path(__file__), Path(__file__).with_name("rocm_binary_evidence.py")):
-        digest.update(path.read_bytes())
+    root = Path(__file__).parent
+    paths = [Path(__file__), *sorted(root.glob("rocm_*.py"), key=lambda path: path.name)]
+    for path in paths:
+        digest.update(path.name.encode())
+        digest.update(b"\0")
+        content = path.read_bytes()
+        digest.update(len(content).to_bytes(8, "big"))
+        digest.update(content)
     return "sha256:" + digest.hexdigest()
 
 
@@ -5059,18 +5072,42 @@ def _clang_public_declarations(path: str, content: bytes, clang_path: str, clang
     except json.JSONDecodeError as error:
         raise ParityError(f"invalid Clang AST for {path}") from error
     declarations = []
+
+    def normalized_macro_definition(value):
+        value = re.sub(r"/\*.*?\*/|//[^\n]*", " ", value, flags=re.DOTALL)
+        return re.sub(r"\s+", " ", re.sub(r"\\\r?\n", " ", value)).strip()
+
+    source_macros = {}
+    for match in re.finditer(rb"(?m)^[\t ]*#[\t ]*define[\t ]+([A-Za-z_]\w*)", content):
+        offset = content.find(b"#", match.start(), match.end())
+        end = match.end()
+        while True:
+            newline = content.find(b"\n", end)
+            if newline < 0:
+                end = len(content)
+                break
+            end = newline + 1
+            preceding = content[:newline].rstrip(b"\r")
+            if not preceding.endswith(b"\\"):
+                end = newline + 1
+                break
+        definition = content[offset:end].decode(errors="replace")
+        source_macros.setdefault(match.group(1).decode(), []).append((offset, normalized_macro_definition(definition), definition))
+
     for match in re.finditer(rb"(?m)^#define\s+([A-Za-z_]\w*)([^\n]*)", preprocessor.stdout):
         name = match.group(1).decode()
         declaration = match.group(0).decode()
-        offset = content.find(declaration.encode())
-        if offset < 0:
+        candidates = source_macros.get(name, [])
+        normalized = normalized_macro_definition(declaration)
+        matching = [(offset, source_definition) for offset, candidate_definition, source_definition in candidates if candidate_definition == normalized]
+        if len(matching) != 1:
             continue
         declarations.append({
             "name": name,
             "qualified_name": name,
             "kind": "MacroDefinition",
-            "offset": max(0, offset),
-            "declaration": declaration,
+            "offset": matching[0][0],
+            "declaration": matching[0][1],
             "pure_virtual": False,
             "const": False,
         })
@@ -5194,7 +5231,7 @@ def _shell_logical_text(text: str) -> str:
     return re.sub(r"\\\r?\n", " ", text)
 
 
-def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str] | None = None, resolved_revisions: dict[str, str] | None = None) -> tuple[list[tuple[int, str]], list[dict[str, Any]]]:
+def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str] | None = None, resolved_revisions: dict[str, str] | None = None, openclip_config_reader: Any = None) -> tuple[list[tuple[int, str]], list[dict[str, Any]]]:
     try:
         tree = python_ast.parse(text, filename=path)
     except SyntaxError as error:
@@ -5213,6 +5250,62 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             for alias in candidate.names:
                 if alias.name == "Queue":
                     queue_class_names.add(alias.asname or "Queue")
+
+    openclip_registration_paths = []
+    has_openclip_registration = False
+    for candidate in python_ast.walk(tree):
+        if not (
+            isinstance(candidate, python_ast.Call) and isinstance(candidate.func, python_ast.Attribute)
+            and candidate.func.attr == "add_model_config" and candidate.args
+        ):
+            continue
+        has_openclip_registration = True
+        try:
+            registration = python_ast.literal_eval(candidate.args[0])
+        except (ValueError, TypeError, SyntaxError):
+            continue
+        if isinstance(registration, str) and registration:
+            openclip_registration_paths.append(registration)
+
+    openclip_model_configs = {}
+
+    def read_openclip_model_config(location):
+        try:
+            content = openclip_config_reader(location) if openclip_config_reader is not None else Path(location).read_bytes()
+            document = json.loads(content)
+        except (OSError, TypeError, UnicodeError, json.JSONDecodeError, subprocess.CalledProcessError):
+            return None
+        if not isinstance(document, dict) or not all(key in document for key in ("embed_dim", "vision_cfg", "text_cfg")):
+            return None
+        return document
+
+    def registered_openclip_config(model_name):
+        if model_name in openclip_model_configs:
+            return openclip_model_configs[model_name]
+        config = None
+        if has_openclip_registration:
+            locations = []
+            for registration in openclip_registration_paths:
+                location = registration if posixpath.isabs(registration) else posixpath.join(posixpath.dirname(path), registration)
+                location = posixpath.normpath(location)
+                if location.endswith(".json"):
+                    if posixpath.basename(location) == model_name + ".json":
+                        locations.append(location)
+                else:
+                    locations.append(posixpath.join(location, model_name + ".json"))
+            if not openclip_registration_paths or any(
+                not posixpath.isabs(registration) for registration in openclip_registration_paths
+            ):
+                locations.extend(
+                    posixpath.join(posixpath.dirname(path), directory, model_name + ".json")
+                    for directory in ("configs", "optimizer/configs")
+                )
+            for location in dict.fromkeys(locations):
+                config = read_openclip_model_config(location)
+                if config is not None:
+                    break
+        openclip_model_configs[model_name] = config
+        return config
 
     class_attribute_values = {}
     for class_name, definitions in class_definitions.items():
@@ -5266,6 +5359,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
     analysis_inputs_changed = False
     scope_order = []
     rebind_generations = {}
+    rebind_sites = {}
 
     class LexicalScope:
         def __init__(self, kind, parent=None):
@@ -5468,6 +5562,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
     url_first_http_namespace = "<url-first-fallback>"
     factory_http_namespace = "<factory-fallback>"
     unknown_star_binding = object()
+    widened_alias = object()
     postponed_annotations = any(
         isinstance(statement, python_ast.ImportFrom) and statement.module == "__future__"
         and any(alias.name == "annotations" for alias in statement.names)
@@ -5725,10 +5820,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             for scope, values in self.values.items():
                 merged = dict(scope.values)
                 for name, value in values.items():
-                    if isinstance(name, tuple) and len(name) == 2 and name[0] == "abstract-alias":
-                        merged[name] = value
-                    else:
-                        merged[name] = reaching_values(merged[name], value) if name in merged else value
+                    merged[name] = reaching_values(merged[name], value) if name in merged else value
+                widen_fixed_point_values({scope: scope.values}, {scope: merged})
                 if scope.values != merged:
                     scope.values = merged
                     scope.version += 1
@@ -5741,8 +5834,17 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
     def abstract_location(scope, name, path=()):
         return scope, name, path
 
-    def mark_rebind(location):
+    def mark_rebind(location, site=None, value=missing_location, constants=None):
+        previous_site = rebind_sites.get(location, missing_location)
+        if site is not None and previous_site is site and constants is not None:
+            scope = location[0]
+            key = location_value_key(location)
+            previous_value = constants.values.get(scope, {}).get(key, scope.values.get(key, missing_location))
+            if previous_value == value:
+                return
         rebind_generations[location] = rebind_generations.get(location, 0) + 1
+        if site is not None:
+            rebind_sites[location] = site
 
     def is_abstract_location(value):
         return isinstance(value, tuple) and len(value) == 3 and isinstance(value[0], LexicalScope) and isinstance(value[2], tuple)
@@ -5879,7 +5981,12 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         marker = constants.values.get(scope, {}).get(alias_value_key(root), missing_location)
         if marker is missing_location or marker is None:
             return {root}, False
-        locations = {candidate for candidate in value_possibilities(marker) if is_abstract_location(candidate)}
+        possibilities = value_possibilities(marker)
+        if any(candidate is widened_alias for candidate in possibilities):
+            return {root}, False
+        locations = {candidate for candidate in possibilities if is_abstract_location(candidate)}
+        if locations and any(candidate is None for candidate in possibilities):
+            locations.add(root)
         return (locations or {root}), bool(locations)
 
     def location_for(node, constants):
@@ -6018,7 +6125,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             for location in locations:
                 snapshot_aliases_for_rebind(location, constants)
                 if isinstance(target, python_ast.Attribute):
-                    mark_rebind(location)
+                    mark_rebind(location, target, value, constants)
                 invalidate_location_descendants(location, value, constants)
                 store_location(location, value, constants)
                 update_request_url(location, value, target, constants)
@@ -6132,23 +6239,46 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if scope.return_values is missing_location or updated != scope.return_values:
             scope.return_values = updated
 
-    def widen_recursive_value(value):
+    def widen_recursive_value(value, depth=0):
         if isinstance(value, ReachingValues):
-            return reaching_values(*(widen_recursive_value(candidate) for candidate in value.values))
+            return reaching_values(*(widen_recursive_value(candidate, depth) for candidate in value.values))
         if isinstance(value, SequenceValue):
+            if depth >= 8:
+                return None
             elements = []
             for element in value.elements:
-                widened = widen_recursive_value(element)
+                widened = widen_recursive_value(element, depth + 1)
                 if widened not in elements:
                     elements.append(widened)
-            return SequenceValue(elements, True, value.ordered)
+            return SequenceValue(elements, True, value.ordered and not value.open)
         if isinstance(value, MappingValue):
+            if depth >= 8:
+                return None
             entries = [
-                (key, widen_recursive_value(entry_value), expression)
+                (key, widen_recursive_value(entry_value, depth + 1), expression)
                 for key, entry_value, expression in value.ordered_entries
             ]
             return MappingValue(entries, True, {*value.open_keys, *(key for key, _, _ in entries)})
         return value
+
+    def widen_fixed_point_values(previous, values):
+        for scope, scope_values in values.items():
+            previous_values = previous.get(scope, {})
+            for key, value in scope_values.items():
+                previous_value = previous_values.get(key, missing_location)
+                if previous_value is missing_location or previous_value == value:
+                    continue
+                if isinstance(key, tuple) and len(key) == 2 and key[0] == "abstract-alias":
+                    old_locations = {candidate for candidate in value_possibilities(previous_value) if is_abstract_location(candidate)}
+                    new_locations = {candidate for candidate in value_possibilities(value) if is_abstract_location(candidate)}
+                    growing = any(
+                        new[:2] == old[:2] and len(new[2]) > len(old[2]) and new[2][:len(old[2])] == old[2]
+                        for old in old_locations for new in new_locations
+                    )
+                    if growing:
+                        scope_values[key] = widened_alias
+                else:
+                    scope_values[key] = widen_recursive_value(value)
 
     def local_call_value(node, constants):
         if not isinstance(node, python_ast.Call):
@@ -6695,8 +6825,9 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     path = path[index:]
         return output
 
-    def requests_requote(value):
-        value = uppercase_percent_escapes(value)
+    def requests_requote(value, uppercase=True):
+        if uppercase:
+            value = uppercase_percent_escapes(value)
         if re.search(r"%(?![0-9A-Fa-f]{2})", value):
             return quote(value, safe="!#$&'()*+,/:;=?@~")
         parts = value.split("%")
@@ -6749,10 +6880,10 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         url = url.replace("\t", "%09").replace("\r", "%0D").replace("\n", "%0A")
         parts = urlsplit(url)
         path = remove_dot_segments(parts.path) if parts.path else "/"
-        return urlunsplit((
+        return requests_requote(urlunsplit((
             parts.scheme, normalized_netloc(parts, "requests"), requests_requote(path),
-            quote(uppercase_percent_escapes(parts.query), safe="!#$&'()*+,/:;=?@~"), requests_requote(parts.fragment),
-        ))
+            requests_requote(parts.query), requests_requote(parts.fragment),
+        )), uppercase=False)
 
     def normalize_http_url(url, style):
         if style == "requests":
@@ -7348,6 +7479,17 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return {("hf-namespace", root, ""), ("hf-namespace", module, "")}
         return {("hf-namespace", module if fromlist else root, "")}
 
+    def environment_get_value(node: python_ast.AST, constants: ScopeState):
+        if not (
+            isinstance(node, python_ast.Call) and python_ast.unparse(node.func) in {"os.environ.get", "os.getenv"}
+            and 1 <= len(node.args) <= 2 and not node.keywords
+            and not any(isinstance(argument, python_ast.Starred) for argument in node.args)
+        ):
+            return False, None
+        if len(node.args) == 1:
+            return True, None
+        return True, reaching_values(None, http_value(node.args[1], constants))
+
     def partial_value(node: python_ast.AST, constants: ScopeState):
         if not isinstance(node, python_ast.Call) or not node.args:
             return False, None
@@ -7441,7 +7583,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return dictionary_value(node, constants)
         elif isinstance(node, (python_ast.List, python_ast.Tuple, python_ast.Set)):
             return sequence_value(node, constants)
-        for handler in (sequence_conversion_value, getattr_value, request_prepare_value, request_builder_value, httpx_url_value, import_value, import_module_value, partial_value):
+        for handler in (sequence_conversion_value, getattr_value, request_prepare_value, request_builder_value, httpx_url_value, import_value, import_module_value, environment_get_value, partial_value):
             handled, value = handler(node, constants)
             if handled:
                 return value
@@ -7985,18 +8127,49 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             endpoints = [(endpoint, expression) if expression else ("https://huggingface.co", expression) for endpoint, expression in endpoints]
             if any(endpoint is None and expression for endpoint, expression in endpoints):
                 endpoints.insert(0, ("https://huggingface.co", ""))
+            def emit_unresolved_openclip_model(expression, resolution_key):
+                download_results[(target, "openclip-unresolved", api, expression, resolution_key)] = {
+                    "url": None, "expression": expression, "offset": (target.lineno, target.col_offset),
+                    "resolution_key": resolution_key, "kind": "openclip-local-model", "api": api,
+                    "openclip_unresolved": True,
+                }
+
             if api == "get_tokenizer":
                 for repository, expression in repositories:
                     if repository and repository.startswith(("local-dir:", ".", "/")):
                         continue
-                    if repository and not repository.startswith("hf-hub:"):
-                        _fail(repository in {"ViT-B-32", "ViT-H-14"}, f"unsupported OpenCLIP tokenizer source for {path}:{expression}")
-                        continue
-                    repository_identity = repository.removeprefix("hf-hub:") if repository else None
                     resolution_key = f"{path}:{api}:{target.lineno}:{target.col_offset}:{expression}:"
                     tokenizer_key = resolution_key + ":tokenizer"
-                    config_revision = (resolved_revisions or {}).get(resolution_key)
                     caller_revision, caller_revision_expression = scalar_argument({"revision", "commit_hash", "commit"}, -1, "revision")
+                    if repository and not repository.startswith("hf-hub:"):
+                        local_config = registered_openclip_config(repository)
+                        if local_config is not None:
+                            resolution_key = resolution_key + "local:" + quote(repository, safe="") + ":"
+                            tokenizer_key = resolution_key + ":tokenizer"
+                            tokenizer_source = local_config.get("text_cfg", {}).get("hf_tokenizer_name")
+                            if tokenizer_source and not tokenizer_source.startswith((".", "/")):
+                                tokenizer_revision = caller_revision or (resolved_revisions or {}).get(tokenizer_key)
+                                tokenizer_url = None
+                                if tokenizer_revision:
+                                    tokenizer_url = f"https://huggingface.co/{tokenizer_source}/tree/{quote(tokenizer_revision, safe='')}"
+                                tokenizer_url = tokenizer_url or (resolved_urls or {}).get(tokenizer_key)
+                                download_results[(target, "huggingface", api, expression, "tokenizer", resolution_key, tokenizer_revision, tokenizer_url)] = {
+                                    "url": tokenizer_url, "expression": expression, "offset": (target.lineno, target.col_offset),
+                                    "revision": tokenizer_revision, "revision_expression": caller_revision_expression,
+                                    "resolution_key": tokenizer_key, "kind": "snapshot", "api": "AutoTokenizer.from_pretrained",
+                                    "repo_type": "model", "filename": None, "endpoint": "https://huggingface.co",
+                                    "repository_identity": tokenizer_source, "tokenizer": True,
+                                    "openclip_local_config": True, "config_resolution_key": resolution_key,
+                                }
+                            continue
+                        if repository in {"ViT-B-32", "ViT-H-14"}:
+                            continue
+                        if not has_openclip_registration:
+                            continue
+                        emit_unresolved_openclip_model(expression, resolution_key)
+                        continue
+                    repository_identity = repository.removeprefix("hf-hub:") if repository else None
+                    config_revision = (resolved_revisions or {}).get(resolution_key)
                     tokenizer_revision = caller_revision or (resolved_revisions or {}).get(tokenizer_key) or config_revision
                     config_url = None
                     if repository_identity and config_revision:
@@ -8013,25 +8186,35 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     if repository_identity and tokenizer_revision:
                         tokenizer_url = f"https://huggingface.co/{repository_identity}/tree/{quote(tokenizer_revision, safe='')}"
                     tokenizer_url = tokenizer_url or (resolved_urls or {}).get(tokenizer_key)
-                    download_results[(target, "huggingface", api, expression, "tokenizer", tokenizer_revision, tokenizer_url)] = {
+                    download_results[(target, "huggingface", api, expression, "tokenizer", resolution_key, tokenizer_revision, tokenizer_url)] = {
                         "url": tokenizer_url, "expression": expression, "offset": (target.lineno, target.col_offset),
                         "revision": tokenizer_revision, "revision_expression": caller_revision_expression, "resolution_key": tokenizer_key,
                         "kind": "snapshot", "api": api, "repo_type": "model", "filename": None,
                         "endpoint": "https://huggingface.co", "repository_identity": repository_identity,
                         "tokenizer": True, "config_resolution_key": resolution_key,
                     }
+                    if repository is None and not (config_url and tokenizer_url):
+                        emit_unresolved_openclip_model(expression, resolution_key)
                 continue
             if api in openclip_apis:
                 pretrained_sources = alternative_argument({"pretrained"}, 1)
+                pretrained_node = explicit_argument({"pretrained"}, 1)
+                local_pretrained_expression = isinstance(pretrained_node, python_ast.JoinedStr) and any(
+                    isinstance(value, python_ast.Constant) and isinstance(value.value, str) and value.value.startswith((".", "/"))
+                    for value in pretrained_node.values
+                )
                 for repository, expression in repositories:
                     if repository and repository.startswith(("local-dir:", ".", "/")):
                         continue
                     include_config = False
                     selected = False
+                    unresolved = False
                     repository_identity = repository
+                    local_config = registered_openclip_config(repository) if repository and not repository.startswith("hf-hub:") else None
                     if repository is None:
                         include_config = True
                         selected = True
+                        unresolved = True
                     elif repository.startswith("hf-hub:"):
                         repository_identity = repository.removeprefix("hf-hub:")
                         include_config = True
@@ -8040,7 +8223,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                         for pretrained, pretrained_expression in pretrained_sources:
                             if pretrained is None and pretrained_expression in {"", "None"}:
                                 continue
-                            if pretrained and pretrained.startswith((".", "/")):
+                            if local_pretrained_expression or pretrained and pretrained.startswith((".", "/")):
                                 continue
                             _fail(
                                 (repository, pretrained) == ("ViT-B-32", "openai"),
@@ -8048,13 +8231,13 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                             )
                             repository_identity = "timm/vit_base_patch32_clip_224.openai"
                             selected = True
-                        if not selected:
-                            continue
+                        if not selected and local_config is None and repository not in {"ViT-B-32", "ViT-H-14"}:
+                            unresolved = True
                     filenames = [
                         *(("open_clip_config.json",) if include_config else ()),
                         "open_clip_model.safetensors",
                         "open_clip_pytorch_model.bin",
-                    ]
+                    ] if selected else []
                     resolution_key = f"{path}:{api}:{target.lineno}:{target.col_offset}:{expression}:"
                     resolved_revision = (resolved_revisions or {}).get(resolution_key)
                     for filename in filenames:
@@ -8074,11 +8257,13 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                                 "openclip_config": filename == "open_clip_config.json",
                                 "config_resolution_key": resolution_key,
                             }
+                    if unresolved and not (filenames and all((resolved_urls or {}).get(f"{resolution_key}:{filename}") for filename in filenames)):
+                        emit_unresolved_openclip_model(expression, resolution_key)
                     for text_api, text_key, text_tower in (
                         ("AutoConfig.from_pretrained", resolution_key + ":text-config", "config"),
                         ("AutoModel.from_pretrained", resolution_key + ":text-model", "model"),
                     ):
-                        if text_key not in (resolved_urls or {}) and text_key not in (resolved_revisions or {}):
+                        if not selected or text_key not in (resolved_urls or {}) and text_key not in (resolved_revisions or {}):
                             continue
                         text_revision = (resolved_revisions or {}).get(text_key) or resolved_revision
                         text_url = None
@@ -8320,7 +8505,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             constants.set(target.id, value, named_expression)
             root = state_name_location(constants, target.id)
             snapshot_aliases_for_rebind(root, constants)
-            mark_rebind(root)
+            mark_rebind(root, target, value, constants)
             invalidate_location_descendants(root, value, constants)
             store_location(root, value, constants)
             aliases = set()
@@ -8383,6 +8568,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             process(node.body, body_scope)
             next_head = copy_scope(body_scope)
             merge([before, body_scope], next_head)
+            widen_fixed_point_values(before.values, next_head.values)
             if next_head.values == before.values:
                 head = next_head
                 break
@@ -9169,7 +9355,23 @@ def _source_inventory(
             if relative_path.endswith((".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".hip", ".cu", ".cuh")):
                 load_sites = _clang_dynamic_loads(path, content, clang_path, clang_arguments)
             elif relative_path.endswith(".py"):
-                load_sites, python_downloads = _python_dynamic_inventory(path, text, resolved_urls, resolved_revisions)
+                def openclip_config_reader(candidate):
+                    logical_path = posixpath.normpath(candidate)
+                    if prefix:
+                        if not logical_path.startswith(prefix):
+                            return None
+                        source_path = logical_path[len(prefix):]
+                    else:
+                        source_path = logical_path
+                    if source_path.startswith(("/", "../")) or source_path == "..":
+                        return None
+                    try:
+                        return _git(root, "show", f"{tree_commit}:{source_path}")
+                    except (ParityError, subprocess.CalledProcessError):
+                        return None
+                load_sites, python_downloads = _python_dynamic_inventory(
+                    path, text, resolved_urls, resolved_revisions, openclip_config_reader,
+                )
             else:
                 load_sites = []
             for offset, expression in load_sites:
@@ -9359,11 +9561,14 @@ def _source_inventory(
 
             openclip_tokenizer_sources = {}
             openclip_text_model_sources = {}
+            unresolved_openclip = next((download for download in python_downloads if download.get("openclip_unresolved")), None)
+            _fail(unresolved_openclip is None, f"unresolved OpenCLIP local model for {path}:{unresolved_openclip['expression'] if unresolved_openclip else ''}")
             for download in python_downloads:
                 expression = download["expression"]
                 legacy_key = f"{path}:{expression}"
                 huggingface = "revision" in download
                 _fail(not download.get("collection_open"), f"dynamic data_files collection requires per-element evidence for {path}:{expression}")
+                _fail(not download.get("openclip_unresolved"), f"unresolved OpenCLIP local model for {path}:{expression}")
                 if huggingface:
                     _fail(re.fullmatch(r"[0-9a-f]{40}", download.get("revision") or "") is not None, f"mutable or unresolved Hugging Face revision for {path}:{expression}")
                 resolved_url = (resolved_urls or {}).get(download.get("url_resolution_key", download["resolution_key"]))
