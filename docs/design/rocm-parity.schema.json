@@ -282,7 +282,7 @@
       },
       "additionalProperties": false
     },
-    "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]*$" },
+    "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]*(\\([0-9]+, [0-9]+\\)/[A-Za-z0-9][A-Za-z0-9._/-]*)?$" },
     "status": {
       "type": "string",
       "enum": ["not-started", "in-progress", "implemented", "blocked-external"]

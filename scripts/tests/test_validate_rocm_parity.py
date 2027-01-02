@@ -29,6 +29,7 @@ from urllib.parse import quote, urlsplit
 import packaging
 import pytest
 import zstandard
+from jsonschema import Draft202012Validator, ValidationError
 
 import scripts.rocm_execution as execution_module
 import scripts.rocm_oci_runtime as oci_runtime_module
@@ -8604,6 +8605,16 @@ def make_full_acceptance(data):
     node["validation_runs"] = runs
     refresh_acceptance(data)
     _new_repository(data)
+
+
+def test_inventory_id_schema_accepts_dynamic_source_offsets():
+    schema = json.loads((Path(__file__).resolve().parents[2] / "docs/design/rocm-parity.schema.json").read_text())
+    validator = Draft202012Validator(schema["$defs"]["id"])
+    validator.validate("container-image/build/image.sh/0/0")
+    validator.validate("dynamic/scripts/rocm_execution.py/(159, 11)/libc.so.6")
+    for invalid in ("dynamic/scripts/rocm_execution.py/(159,11)/libc.so.6", "invalid id"):
+        with pytest.raises(ValidationError):
+            validator.validate(invalid)
 
 
 def test_valid_full_parity_validator_fixture():
