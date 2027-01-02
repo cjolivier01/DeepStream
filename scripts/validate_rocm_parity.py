@@ -11926,7 +11926,10 @@ def validate_ledger(data: dict[str, Any], full_parity: bool = False, schema_path
             _fail(record["package_digest"] == package["package_digest"] == run["package_digest"], f"container package identity mismatch for {record['image_id']}")
             execution = _check_execution(run, data["acceptance_run"]["driver_execution"]["execution_id"], acceptance_run_id=run["acceptance_run_id"])
             invocation = execution["invocation"]
-            _fail(invocation["execution_backend"] == "oci" and invocation["image_manifest_digest"] == image["manifest_digest"] and invocation["image_config_digest"] == image["config_digest"], f"container execution identity mismatch for {record['image_id']}")
+            runtime = run.get("oci_runtime") or {}
+            execution_manifest = runtime.get("execution_image_manifest_digest") or image["manifest_digest"]
+            execution_config = runtime.get("execution_image_config_digest") or image["config_digest"]
+            _fail(invocation["execution_backend"] == "oci" and invocation["image_manifest_digest"] == execution_manifest and invocation["image_config_digest"] == execution_config, f"container execution identity mismatch for {record['image_id']}")
             _fail([*(image["entrypoint"] or []), *(image["cmd"] or [])] == invocation["container_argv"], f"container entrypoint/command mismatch for {record['image_id']}")
             _fail(image["environment"] == invocation["container_environment"], f"container execution environment mismatch for {record['image_id']}")
             _fail(not any(key.startswith("NVIDIA_") for key in invocation["container_environment"]), f"NVIDIA container tooling present for {record['image_id']}")
