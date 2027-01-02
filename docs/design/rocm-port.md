@@ -2739,7 +2739,11 @@ to the invocation interval and precede their observed exits. The only permitted
 slack is `PROCESS_START_TIME_TOLERANCE_NS = 20,000,000` (20 ms), covering
 `/proc/uptime`'s centisecond representation, scheduler-tick rounding, and the
 separate monotonic read; substantially early starts and start-after-exit
-evidence outside that boundary fail.
+evidence outside that boundary fail. Direct monotonic exit observations receive
+no such tolerance: traced-target, root-profiler, and wrapped-workload
+`exit_observed_monotonic_ns` must satisfy
+`invocation.started_monotonic_ns <= exit_observed_monotonic_ns <= terminal.ended_monotonic_ns`.
+The invocation-start boundary itself is valid.
 Script-origin `lib`, `share`, `llvm`, and shallow installation-alias snapshots
 plus bounded GPU/topology sysfs snapshots keep profiler path replay closed.
 This preserves `$0`,

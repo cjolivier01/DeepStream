@@ -4170,9 +4170,11 @@ def _validate_target_process_observation(invocation: dict[str, Any], terminal: d
         raise ValueError("missing, duplicate, or forged traced target exit record")
     started = _evidence_integer(observation.get("started_monotonic_ns"), "traced target start", 1)
     exited = _evidence_integer(observation.get("exit_observed_monotonic_ns"), "traced target exit observation", 1)
+    if not invocation["started_monotonic_ns"] <= exited <= terminal["ended_monotonic_ns"]:
+        raise ValueError("traced target exit observation is outside the invocation interval")
     if started < invocation["started_monotonic_ns"] - PROCESS_START_TIME_TOLERANCE_NS:
         raise ValueError("traced target start predates the invocation")
-    if started > exited + PROCESS_START_TIME_TOLERANCE_NS or exited > terminal["ended_monotonic_ns"]:
+    if started > exited + PROCESS_START_TIME_TOLERANCE_NS:
         raise ValueError("traced target start/exit ordering mismatch")
     activity_identity = terminal.get("activity_execution_identity")
     if activity_identity is not None and activity_identity.get("pid") != pid:
@@ -4227,12 +4229,12 @@ def _validate_execution_supervision_observation(invocation: dict[str, Any], term
             (root_started, root_exit_observed, "root profiler"),
             (workload_started, workload_exit_observed, "wrapped workload"),
         ):
+            if not invocation["started_monotonic_ns"] <= exited <= terminal["ended_monotonic_ns"]:
+                raise ValueError(f"{label} exit observation is outside the invocation interval")
             if started < invocation["started_monotonic_ns"] - PROCESS_START_TIME_TOLERANCE_NS:
                 raise ValueError(f"{label} start predates the invocation")
             if started > exited + PROCESS_START_TIME_TOLERANCE_NS:
                 raise ValueError(f"{label} start follows its observed exit")
-            if exited > terminal["ended_monotonic_ns"]:
-                raise ValueError(f"{label} exit observation is outside the execution interval")
     elif any(observation.get(field) is not None for field in (
         "root_profiler_pid", "root_profiler_process_start_ticks", "root_profiler_started_monotonic_ns",
         "root_profiler_exit_code", "root_profiler_exit_observed_monotonic_ns", "root_profiler_exec_observation",

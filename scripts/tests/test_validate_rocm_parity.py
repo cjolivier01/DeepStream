@@ -11581,6 +11581,29 @@ def test_traced_memory_uses_sealed_target_not_tracer(tmp_path, monkeypatch, styl
         finally:
             _restore_execution(record, originals)
 
+    for exit_observed, message in (
+        (invocation_started - 1, "traced target exit observation is outside the invocation interval"),
+        (invocation_started, None),
+    ):
+        originals = {
+            kind: (Path(record[f"{kind}_path"]).read_bytes(), record[f"{kind}_digest"])
+            for kind in ("invocation", "terminal")
+        }
+        try:
+            def exit_boundary(document):
+                target_observation = document["target_process_observation"]
+                target_observation["started_monotonic_ns"] = invocation_started
+                target_observation["exit_observed_monotonic_ns"] = exit_observed
+
+            _rewrite_execution_envelopes(record, terminal_mutator=exit_boundary)
+            if message is None:
+                validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+            else:
+                with pytest.raises(ValueError, match=message):
+                    validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+        finally:
+            _restore_execution(record, originals)
+
 
 def test_memory_profiler_requires_authenticated_workload_identity():
     data = ledger()
@@ -19820,6 +19843,23 @@ def test_wrapped_profiler_status_is_independent_of_target_status(tmp_path, targe
         ),
         "wrapped workload start follows its observed exit",
     )
+
+    for field, label in (
+        ("root_profiler_exit_observed_monotonic_ns", "root profiler"),
+        ("workload_exit_observed_monotonic_ns", "wrapped workload"),
+    ):
+        terminal_attack(
+            lambda document, field=field: document["execution_supervision_observation"].__setitem__(field, invocation["started_monotonic_ns"] - 1),
+            f"{label} exit observation is outside the invocation interval",
+        )
+
+    def near_start_exit_boundaries(document):
+        supervised = document["execution_supervision_observation"]
+        for prefix in ("root_profiler", "workload"):
+            supervised[f"{prefix}_started_monotonic_ns"] = invocation["started_monotonic_ns"]
+            supervised[f"{prefix}_exit_observed_monotonic_ns"] = invocation["started_monotonic_ns"]
+
+    terminal_attack(near_start_exit_boundaries)
 
     def near_tick_boundaries(document):
         supervised = document["execution_supervision_observation"]
