@@ -6890,7 +6890,7 @@ def test_initial_handoff_accepts_unfinished_open_records(tmp_path, syscall):
         '123 <... ' + syscall + ' resumed>) = 3 (DELAYED)\n'
     )
     supervisor = execution_module._ExecutionSupervision(None, [], None, None, None, str(trace))
-    supervisor.redirects = [{"pid": "123", "fd": 3, "source_path": str(script), "exec_path": str(script), "descriptor_path": "/proc/self/fd/7"}]
+    supervisor.redirects = [{"pid": "123", "fd": 3, "source_path": str(script), "exec_path": str(script), "matched_path": str(script), "descriptor_path": "/proc/self/fd/7"}]
     supervisor._await_initial_trace()
 
 

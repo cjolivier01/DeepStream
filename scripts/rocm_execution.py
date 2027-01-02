@@ -33,7 +33,7 @@ ACTIVITY_DEVICE_SEARCH_PATHS = (
     Path("/sys/class/kfd"), Path("/sys/class/drm"), Path("/sys/dev/char"),
     Path("/sys/devices/system/cpu"), Path("/sys/devices/system/memory"), Path("/sys/devices/system/node"),
 )
-EXECUTION_SUPERVISOR_DELAY_US = 1000000
+EXECUTION_SUPERVISOR_DELAY_US = 100000
 EXECUTION_SUPERVISOR_READLINK_DELAY_US = 100000
 EXECUTION_SUPERVISOR_EXEC_DELAY_US = 1000000
 EXECUTION_SUPERVISOR_TIMEOUT_NS = 120_000_000_000
