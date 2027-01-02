@@ -18363,9 +18363,9 @@ def test_execution_supervision_timeout_kills_process_tree(tmp_path, monkeypatch)
 
 def test_execution_supervision_timeout_after_handoff_kills_process_tree(tmp_path, monkeypatch):
     script = tmp_path / "timeout-after-handoff"
-    script.write_text("#!/bin/sh\nsleep 10\n")
+    script.write_text("#!/bin/sh\nsleep 60\n")
     script.chmod(0o755)
-    monkeypatch.setattr(execution_module, "EXECUTION_SUPERVISOR_TIMEOUT_NS", 1_000_000_000)
+    monkeypatch.setattr(execution_module, "EXECUTION_SUPERVISOR_TIMEOUT_NS", 20_000_000_000)
     with pytest.raises(RuntimeError, match="identity could not be established"):
         _run_sealed_execution(tmp_path, [str(script)], "script-timeout-after-handoff")
     terminal = json.loads((tmp_path / f"{hashlib.sha256(b'script-timeout-after-handoff').hexdigest()[:24]}.terminal.json").read_text())
