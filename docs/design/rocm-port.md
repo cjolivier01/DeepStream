@@ -2204,8 +2204,9 @@ counted through a stub.
   their identities and rejecting other unreferenced content. Legacy Docker
   `id`/`parent` links must resolve without cycles and form exactly one ancestry
   chain for the selected compatibility image, whose creation time and runtime
-  configuration must match the selected OCI config. Parentless non-scratch and
-  unrelated chains fail. Empty intermediate configs use
+  configuration must match the selected OCI config. A selected parentless
+  compatibility config is valid only for a single-layer image; unrelated
+  parentless configs and every unrelated chain fail. Empty intermediate configs use
   `legacy-docker-empty-config`; the parentless empty scratch config has no runtime
   `config` or `architecture`, is accepted only as a referenced parent of a
   validated legacy child, and is recorded as `legacy-docker-scratch-config`.
@@ -2466,7 +2467,8 @@ state; a later clone-based PID reuse resets executable, cwd, and descriptor stat
 and inherits it from the new parent. Pending process creation captures inheritance,
 with the candidate child bound to the exact PID returned by clone; an unrelated
 or exited PID cannot use another process's pending clone for ancestry, cwd, or
-descriptors. Unambiguous pending process creation captures inheritance, with immutable
+descriptors. A child that has already exited when its clone resumes remains retired;
+later activity requires new process-creation evidence. Unambiguous pending process creation captures inheritance, with immutable
 snapshots for non-sharing children that are rebased across directory renames.
 An interleaved mutation of a cwd or descriptor table that a pending non-sharing
 process creation may copy fails closed when the mutating process shares that
@@ -2485,7 +2487,17 @@ through their emitted `utimensat` entries and resolved through that table.
 `futimesat` follows the final symlink and records pathname timestamp mutations.
 `access`/`faccessat`/`faccessat2` record metadata dependencies on followed targets
 unless `AT_SYMLINK_NOFOLLOW` is present, while `readlink`/`readlinkat` preserve the
-final link and use their supplied dirfd. Empty-path `readlinkat` instead charges
+final link and use their supplied dirfd. `stat`/`statx` and descriptor `fstat`
+record directory metadata in `directory_metadata_inputs`, separate from content
+reads. Behavior-input reconciliation excludes implicit ancestor directories of
+actual activity and non-directory metadata, stdout/stderr evidence streams,
+runtime search paths, and directories whose descriptors perform
+`getdents`/`getdents64` enumeration. Standalone explicit directory
+`stat`/`statx`/`fstat` evidence remains a required behavior input.
+`install-assets` and `native-finalize` require declared behavior-relevant
+directory metadata and reject undeclared directory-derived mode changes;
+descriptor mutations clear any provisional enumeration classification.
+Empty-path `readlinkat` instead charges
 the returned target relative to the link's parent, including directory targets.
 `execveat` with an empty path executes the descriptor's file and rejects unknown
 or directory descriptors. Redundant procfs slash spellings are canonicalized.
@@ -2509,7 +2521,7 @@ handling. `dup`/`dup2`/`dup3`, descriptor duplication `fcntl`, `close`, and
 argument splitting respects quoted commas and nested structures. Content
 reads are distinct from metadata-only `stat` dependencies. Compiler dependency
 semantics are unchanged, while `install-assets` and `native-finalize` reconcile
-every observed metadata input, including inline `stat()` consumers and
+every behavior-relevant observed metadata input, including inline `stat()` consumers and
 `chmod --reference` or abbreviated `--ref` forms; declared metadata inputs pass
 and undeclared ones fail. Non-truncating `O_CREAT` opens retain preexisting
 content as a potential input; bare `O_EXCL` has no creation semantics, `creat()`
@@ -2672,14 +2684,21 @@ before either driver executes and during independent validation. `--link`,
 only value flags such as `--checksum`, `--chmod`, `--chown`, and `--exclude`
 consume values, so multiple-source ADDs cannot hide a remote second source.
 External `FROM`, `COPY --from`, and `RUN --mount from=` operands retain their
-original image references. Each reference is pinned to its proved config ID
-before the build and authenticated again afterward, with a JSON Docker tag-event
-history covering the entire interval. Exactly the initial pin is accepted;
-every later retag, including B-then-A restore, fails. OCI configs are searched
-recursively for inherited `ONBUILD` external `COPY` and `RUN --mount` operands
-before either build driver executes. Every discovered reference must have a
-physical layout and the same pin/event proof, with parent links and exact
-coverage recomputed during independent validation. Native image inheritance
+original image references. Mutable references are pinned to their proved config
+ID before the build and authenticated again afterward, with a JSON Docker
+tag-event history covering the entire interval. Exactly the initial pin is
+accepted; every later retag, including B-then-A restore, fails. Immutable
+`repository@sha256:<digest>` references instead require matching repository
+digest metadata and OCI index identity, never a `docker tag` execution. When a
+filtered amd64 layout is used for closure, the original registry index is bound
+separately as `source-index.json` and independently digest-checked. OCI configs
+are searched recursively for inherited `ONBUILD` external `COPY` and `RUN
+--mount` operands before either build driver executes. Every discovered
+reference must have a physical layout and the same pin/event proof, with parent
+links and exact coverage recomputed during independent validation. Synthetic
+stage names do not hide real external images, including
+`rocm_onbuild_parent`, and stage aliases are visible only after their
+declarations. Native image inheritance
 executes those triggers at the ordinary child-build point and inherits base
 `ENTRYPOINT`/`CMD` before trigger overrides. Main definitions and contexts are
 delivered separately as deterministic, write-sealed memfds over loopback URLs
@@ -2758,16 +2777,21 @@ environment, including relative `DOCKER_CONFIG` and `BUILDX_CONFIG` values.
 Captured `docker info` stdout must match the recorded daemon
 identity before remapping claims are trusted, and the runtime and detached
 inspection contain identical complete namespace snapshots.
-Directory mounts are recomputed with `_tree_identity` and applied with Docker
-directory-shadowing semantics before closure resolution. Every read-only file
-or directory mount is delivered in a flattened derived run image rather than a
-writable bind snapshot. Docker exports the selected rootfs, and the runner writes
-a deterministic replacement archive that removes mounted targets, preserves
-unaffected original hardlink groups, and appends sealed trees with canonical
-hardlink groups. Original and derived image/archive identities remain separate,
-with exact create/export/import/save/inspect executions. Independent validation
-recomputes that archive byte-for-byte from the export and construction-time
-mount metadata and verifies the derived OCI config and flattened diff ID. Host
+Directory mounts are recomputed with `_tree_identity` and shadow earlier entries
+at their targets in request order before closure resolution:
+`[inner-file, outer-directory]` exposes the outer provider, while the reversed
+order exposes the inner provider. Native closure is evaluated on that actual
+derived tree. Every read-only file or directory mount is delivered in a flattened
+derived run image rather than a writable bind snapshot. Docker exports the
+selected rootfs, and the runner writes a deterministic replacement archive that
+removes mounted targets, preserves unaffected original hardlink groups, and
+appends sealed trees with canonical hardlink groups. Original and derived
+image/archive identities remain separate, with exact
+create/export/import/save/inspect executions. Independent validation recomputes
+that archive byte-for-byte from the export and construction-time mount metadata
+and verifies the derived OCI config and flattened diff ID. Derived healthchecks
+preserve `StartPeriod`, `StartInterval`, and exact `CMD`/`CMD-SHELL` test forms;
+independent validation compares the complete `Healthcheck` object. Host
 writes to the original or sealed mount therefore cannot alter container reads,
 even when restored before exit and validation. Initial sealing requires the
 original file digest or directory tree identity to equal the sealed identity,
@@ -2855,8 +2879,9 @@ statically known values. Dynamic Hugging Face repositories use their
 callsite-specific `resolution_key` for URL resolution with static/resolver
 contradiction checks; a shared legacy `path:REPO` entry is valid only for one
 unresolved callsite and cannot bind independent repositories or filenames.
-Resolved URLs must also match every statically known revision, filename,
-repository type, and endpoint before their assets are accepted.
+Resolved URLs must also match every statically known repository identity,
+revision, filename, repository type, and endpoint before their assets are
+accepted, including model repositories without a URL prefix.
 `datasets.load_dataset` requires an immutable revision and dataset snapshot
 evidence for Hub repositories, while direct `data_files` URLs independently
 require file evidence and reject contradictory resolver entries. Lists, tuples,
@@ -2868,18 +2893,25 @@ file URIs produce immutable revision-bound file URLs; missing revisions require
 typed resolution and mutable revisions fail. OpenCLIP `create_model`,
 `create_model_and_transforms`, and `create_model_from_pretrained` share the same
 official `hf-hub:` config, safetensors, and default-weight file evidence;
-built-in `ViT-B-32`/`openai` resolution requires both weight alternatives. Its
-`revision` argument is absorbed into model kwargs and is not a Hub pin, so only
-an independently resolved immutable commit can seal those file URLs and their
-fallbacks. The `endpoint` argument likewise belongs to model kwargs and cannot
-invent mirror provenance; OpenCLIP evidence uses the official default Hub
-endpoint. File URLs follow `hf_hub_url` identity:
+built-in `ViT-B-32`/`openai` resolution requires both weight alternatives.
+OpenCLIP 3.2.0 downloads those weights before checking `load_weights`, so a
+false flag cannot suppress their evidence. Its `revision` argument is absorbed
+into model kwargs and is not a Hub pin, so only an independently resolved
+immutable commit can seal those file URLs and their fallbacks. The `endpoint`
+argument likewise belongs to model kwargs and cannot invent mirror provenance;
+OpenCLIP evidence uses the official default Hub endpoint. `get_tokenizer`
+additionally requires the Hub config and `AutoTokenizer.from_pretrained`
+snapshot evidence. Sealed `model_cfg.text_cfg.hf_tokenizer_name` selects the
+tokenizer repository, with independent immutable revisions for config and
+tokenizer assets. File URLs follow `hf_hub_url` identity:
 filename/subfolder paths and revisions are percent-encoded, explicit endpoint
 mirrors are preserved, and unencoded assets cannot satisfy encoded URLs.
 `functools.partial` retains the underlying API and evidence kind even when
 invoked with zero arguments; open positional/keyword partials preserve static
-repository, revision, and API identity, retain unknown overrides conservatively,
-and require recursive snapshot and immutable-revision evidence where applicable.
+repository, filename, revision, and API identity, while invocation keywords can
+override bound values. Bound and open alternatives retain independent evidence,
+including open `data_files` collections. Recursive snapshot and immutable-revision
+evidence remain mandatory where applicable.
 Importlib,
 `__import__`, supported star exports, and `huggingface_hub.file_download`
 imports preserve callable identity. The tree API URL strips model/dataset/Space
@@ -2954,25 +2986,34 @@ evidence or contradictory resolver entries cannot satisfy a parameterized URL.
 `httpx.Client(params=...)` and `requests.Session.params` defaults join the same
 identity calculation. Mapping parameters override matching default keys without
 changing their insertion position; Requests pair lists replace Session defaults,
-while HTTPX merges pair lists by key. Bound method aliases and partials retain
-their receiver's default parameter state. Repeated and list values survive, and
-`params[...]` writes and `params.update(...)`, including keyword-only updates,
-retain reaching order and values.
-Release member IDs include the complete authority and query so scheme,
-userinfo, port, host, or query differences cannot collide at one member path.
+while HTTPX merges pair lists by key. Bound method aliases and partials read
+their receiver's live parameter state at invocation time. Repeated and list
+values survive, and `params[...]` writes and `params.update(...)`, including
+keyword-only updates, retain reaching order and values. Mutable function
+defaults and partial-bound mappings/lists preserve reference semantics:
+subscript mutations update live values at each callsite, structured rebinding
+leaves the original object intact, and string rebinding remains value-based.
+Release member IDs include the complete authority and query, plus the empty-path
+versus `/` distinction, so scheme, userinfo, port, host, query, or empty-path
+differences cannot collide at one member path.
 Raw URLs are normalized like the corresponding client: Requests decodes
 unreserved path escapes, preserves reserved path escapes, and re-encodes existing
 query escapes with uppercase hex, while HTTPX preserves valid and invalid escape
-triplets and removes default HTTP/HTTPS ports. Both use IDNA for Unicode hosts
-and percent-encode raw Unicode, userinfo, and spaces, with raw query spaces using
-`%20` and encoded `params` using form encoding. Requests encodes square brackets;
-HTTPX leaves valid reserved characters and existing escapes undisturbed.
+triplets and removes default HTTP/HTTPS ports. Both remove dot segments without
+collapsing duplicate slashes and use IDNA for Unicode hosts. They percent-encode
+raw Unicode, userinfo, tabs, `|`, `^`, and control characters according to their
+own rules: Requests adds `/` for an empty path and encodes backslashes and square
+brackets; HTTPX leaves backslashes, `|`, `^`, valid reserved characters, and
+existing escapes undisturbed, rejects non-printable ASCII, and keeps an empty
+path empty. Raw query spaces use `%20`; encoded `params` use form encoding.
 Assigning `full_url` on urllib requests or `url` on Requests/HTTPX requests,
-including through `httpx.URL` or `setattr`, replaces the request marker's base
-without discarding constructor params. Replacing `request.params` rebuilds the
-URL from that base with the new parameter state. Aliases in either direction and
-branch unions retain every current URL, dynamic assignments require full-URL
-resolution, and constructor URLs cannot leave stale evidence behind.
+including through `httpx.URL` or `setattr`, replaces the request marker's base.
+Unprepared Requests preserve and reapply constructor params, and replacing their
+`params` rebuilds the URL. A prepared `requests.PreparedRequest` instead uses the
+assigned URL directly and does not rebuild when its `params` attribute changes.
+Aliases in either direction and branch unions retain every current URL, dynamic
+assignments require full-URL resolution, and constructor URLs cannot leave stale
+evidence behind.
 Mixed bound/unbound `request`/`get`/`stream` calls use receiver compatibility rather
 than arity, preserving optional arguments. Method-first handling applies to
 `request` and proven HTTPX `stream` receivers, while URL-first wrappers retain

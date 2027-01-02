@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 EXECUTION_SCHEMA_VERSION = 2
-ACTIVITY_TRACE_SYSCALLS = "%file,process,unshare,fchdir,fchmod,fchown,ftruncate,utimensat,futimesat,access,faccessat,faccessat2,readlink,readlinkat,close,close_range,dup,dup2,dup3,fcntl,fsetxattr,fremovexattr"
+ACTIVITY_TRACE_SYSCALLS = "%file,process,unshare,fchdir,fchmod,fchown,ftruncate,fstat,getdents,getdents64,utimensat,futimesat,access,faccessat,faccessat2,readlink,readlinkat,close,close_range,dup,dup2,dup3,fcntl,fsetxattr,fremovexattr"
 
 
 def canonical_digest(value: Any) -> str:
@@ -407,13 +407,7 @@ def execute(
                 for directory in environment.get("PATH", os.defpath).split(os.pathsep)
             )
         snapshot_paths.extend(Path(argument) for argument in arguments[1:] if Path(argument).is_absolute() and os.path.lexists(argument))
-        def rooted_search_path(value: str) -> Path:
-            candidate = Path(value)
-            return candidate if candidate.is_absolute() else cwd / candidate
-
-        search_paths = [rooted_search_path(environment[name]) for name in ("ROCM_PATH", "CUDA_PATH", "DEPS_ROOT") if environment.get(name)]
-        for name in ("PATH", "LD_LIBRARY_PATH", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "PKG_CONFIG_PATH"):
-            search_paths.extend(rooted_search_path(value) for value in environment.get(name, "").split(os.pathsep) if value)
+        search_paths = activity_search_paths(cwd, environment)
         symlinks, symlink_inodes, non_symlinks, sealed_directories = _activity_symlink_snapshot(cwd, snapshot_paths, search_paths)
         trace = {
             "schema": "deepstream-rocm-activity-trace-v1",
@@ -607,6 +601,39 @@ def _trace_arguments(arguments: str) -> list[str]:
     return fields
 
 
+def activity_search_paths(cwd: Path, environment: dict[str, str]) -> list[Path]:
+    def rooted(value: str) -> Path:
+        candidate = Path(value)
+        return candidate if candidate.is_absolute() else cwd / candidate
+
+    paths = [rooted(environment[name]) for name in ("ROCM_PATH", "CUDA_PATH", "DEPS_ROOT") if environment.get(name)]
+    for name in ("PATH", "LD_LIBRARY_PATH", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "PKG_CONFIG_PATH"):
+        paths.extend(rooted(value) for value in environment.get(name, "").split(os.pathsep) if value)
+    return paths
+
+
+def activity_behavior_metadata_inputs(closure: dict[str, list[str]], evidence_paths: Iterable[Path] = (), search_paths: Iterable[Path] = ()) -> set[str]:
+    excluded_paths = {
+        *closure["inputs"], *closure["outputs"], *closure["mutations"], *closure["executions"],
+        *(str(path) for path in evidence_paths),
+        *(str(path) for path in search_paths),
+        *closure["implicit_directories"],
+    }
+    implicit_paths = {
+        *excluded_paths,
+        *(value for value in closure["metadata_inputs"] if value not in closure["directory_metadata_inputs"]),
+    }
+
+    def implicit(directory: str) -> bool:
+        path = Path(directory)
+        return any(path == target or path in target.parents for target in (Path(value) for value in implicit_paths))
+
+    return {
+        value for value in closure["metadata_inputs"]
+        if value not in excluded_paths and (value not in closure["directory_metadata_inputs"] or not implicit(value))
+    }
+
+
 def read_activity_trace(
     path: Path,
     cwd: Path,
@@ -633,6 +660,8 @@ def read_activity_trace(
     closed_pending_opens = {}
     reads: dict[str, int] = {}
     metadata_inputs: dict[str, int] = {}
+    directory_metadata_inputs: set[str] = set()
+    implicit_directories: set[str] = set()
     writes: dict[str, int] = {}
     mutations: dict[str, int] = {}
     owned_temporary: set[str] = set()
@@ -887,6 +916,7 @@ def read_activity_trace(
         entry = descriptor_tables[pid].get(int(descriptor))
         if entry is None or entry["path"] is None:
             raise ValueError(f"unresolved descriptor mutation for PID {pid}: {descriptor}")
+        implicit_directories.discard(entry["path"])
         mutate(pid, entry["path"])
 
     def update_location_state(source: str, destination: str, exchange: bool = False) -> None:
@@ -989,11 +1019,11 @@ def read_activity_trace(
         "futimens", "futimes", "fsetxattr", "fremovexattr", "chmod", "chown", "lchown", "truncate", "fchmodat", "fchownat",
         "utimensat", "futimesat", "utimes", "utime", "setxattr", "lsetxattr", "removexattr", "lremovexattr",
         "access", "faccessat", "faccessat2", "readlink", "readlinkat", "getcwd",
-        "stat", "lstat", "newfstatat", "fstatat64", "statx", "fchmodat2", "unshare", *process_syscalls,
+        "stat", "lstat", "fstat", "getdents", "getdents64", "newfstatat", "fstatat64", "statx", "fchmodat2", "unshare", *process_syscalls,
     }
     path_mutations = {"chdir", "fchdir", "unshare", "rename", "renameat", "renameat2", "link", "linkat", "symlink", "symlinkat", "unlink", "unlinkat", "rmdir", "mkdir", "mkdirat", "mknod", "mknodat", "utime", "fchmodat2", "futimesat"}
-    path_resolution = {"open", "openat", "openat2", "creat", "execve", "execveat", "access", "faccessat", "faccessat2", "readlink", "readlinkat", "futimesat", "stat", "lstat", "newfstatat", "fstatat64", "statx", "chdir", "fchdir", "truncate", "chmod", "chown", "lchown", "fchmodat", "fchmodat2", "fchownat", "utimensat", "utimes", "utime", "setxattr", "lsetxattr", "removexattr", "lremovexattr"}
-    descriptor_mutations = {"open", "openat", "openat2", "creat", "close", "close_range", "dup", "dup2", "dup3", "fcntl", "fchmod", "fchown", "ftruncate", "futimens", "futimes", "fsetxattr", "fremovexattr", "utimensat", "execve", "execveat", "unshare"}
+    path_resolution = {"open", "openat", "openat2", "creat", "execve", "execveat", "access", "faccessat", "faccessat2", "readlink", "readlinkat", "futimesat", "stat", "lstat", "fstat", "newfstatat", "fstatat64", "statx", "chdir", "fchdir", "truncate", "chmod", "chown", "lchown", "fchmodat", "fchmodat2", "fchownat", "utimensat", "utimes", "utime", "setxattr", "lsetxattr", "removexattr", "lremovexattr"}
+    descriptor_mutations = {"open", "openat", "openat2", "creat", "close", "close_range", "dup", "dup2", "dup3", "fcntl", "fchmod", "fchown", "ftruncate", "futimens", "futimes", "fsetxattr", "fremovexattr", "utimensat", "execve", "execveat", "unshare", "getdents", "getdents64"}
     descriptor_opens = {"open", "openat", "openat2", "creat"}
 
     def copies_descriptors(syscall: str, arguments: str) -> bool:
@@ -1114,7 +1144,14 @@ def read_activity_trace(
             continue
         closed_during_open = closed_pending_opens.pop((pid, syscall), set()) if syscall in descriptor_opens else set()
         close_generation = pending_close_generations.pop((pid, syscall), None) if syscall == "close" else None
+        strings = re.findall(r'"((?:\\.|[^"\\])*)"', arguments)
         if result.startswith("-") or not result[:1].isdigit():
+            if syscall in path_resolution and strings:
+                dirfd = _trace_arguments(arguments)[0].strip() if syscall in {"openat", "openat2", "newfstatat", "fstatat64", "statx", "execveat", "faccessat", "faccessat2", "readlinkat", "futimesat"} else "AT_FDCWD"
+                try:
+                    implicit_directories.add(str(Path(resolve(pid, _trace_string(strings[0]), dirfd)).parent))
+                except (OSError, ValueError):
+                    pass
             satisfied_closes.discard((pid, syscall))
             if syscall in process_syscalls:
                 pending_child_candidates.pop(pid, None)
@@ -1125,7 +1162,6 @@ def read_activity_trace(
                 if not unshared_previous.pop(pid, False):
                     exec_unshared.discard(pid)
             continue
-        strings = re.findall(r'"((?:\\.|[^"\\])*)"', arguments)
         if syscall == "unshare":
             if "CLONE_FS" in arguments or "CLONE_NEWNS" in arguments or "CLONE_NEWUSER" in arguments:
                 if pid not in working_directories:
@@ -1145,6 +1181,10 @@ def read_activity_trace(
             candidate = pending_child_candidates.pop(pid, None)
             if candidate is not None and candidate != child:
                 raise ValueError(f"process child identity mismatch in activity trace: expected {candidate}, got {child}")
+            if child in exited_pids and candidate is not None:
+                pending_inheritance.pop(pid, None)
+                proc_exec_inheritance.pop(pid, None)
+                continue
             if child in exited_pids:
                 reset_reused_pid(child)
             inherited_target = proc_exec_inheritance.pop(pid, proc_exec_state.get(pid))
@@ -1279,14 +1319,43 @@ def read_activity_trace(
                 metadata_inputs[filename] = ordinal
                 ordinal += 1
             continue
+        if syscall in {"getdents", "getdents64"}:
+            fields = _trace_arguments(arguments)
+            if not fields or not fields[0].isdigit():
+                raise ValueError(f"unresolved directory enumeration descriptor for PID {pid}: {arguments}")
+            entry = descriptor_tables[pid].get(int(fields[0]))
+            if entry is None or entry["path"] is None:
+                raise ValueError(f"unresolved directory enumeration descriptor for PID {pid}: {arguments}")
+            entry["enumerated"] = True
+            directories.add(entry["path"])
+            implicit_directories.add(entry["path"])
+            continue
+        if syscall == "fstat":
+            fields = _trace_arguments(arguments)
+            if not fields or not fields[0].isdigit():
+                raise ValueError(f"unresolved fstat descriptor for PID {pid}: {arguments}")
+            entry = descriptor_tables[pid].get(int(fields[0]))
+            if entry is None or entry["path"] is None:
+                raise ValueError(f"unresolved fstat descriptor for PID {pid}: {arguments}")
+            filename = entry["path"]
+            if not entry.get("enumerated", False):
+                implicit_directories.discard(filename)
+            if filename not in reads:
+                metadata_inputs[filename] = ordinal
+                ordinal += 1
+                if Path(filename).is_dir():
+                    directory_metadata_inputs.add(filename)
+            continue
         if syscall in {"access", "faccessat", "faccessat2", "readlink", "readlinkat", "stat", "lstat", "newfstatat", "fstatat64", "statx"} and strings:
             dirfd = _trace_arguments(arguments)[0].strip() if syscall in {"faccessat", "faccessat2", "readlinkat", "newfstatat", "fstatat64", "statx"} else "AT_FDCWD"
             flags = arguments[arguments.rfind('"') + 1:]
             preserve_final = syscall in {"lstat", "readlink", "readlinkat"} or "AT_SYMLINK_NOFOLLOW" in flags
             filename = resolve(pid, _trace_string(strings[0]), dirfd, preserve_final=preserve_final)
-            if filename not in reads and filename not in directories and not Path(filename).is_dir():
+            if filename not in reads and (syscall in {"stat", "lstat", "newfstatat", "fstatat64", "statx"} or not Path(filename).is_dir()):
                 metadata_inputs[filename] = ordinal
                 ordinal += 1
+                if Path(filename).is_dir():
+                    directory_metadata_inputs.add(filename)
             continue
         if syscall in {"dup", "dup2", "dup3"}:
             fields = _trace_arguments(arguments)
@@ -1302,6 +1371,7 @@ def read_activity_trace(
                 "path": entry["path"],
                 "cloexec": syscall == "dup3" and len(fields) > 2 and "O_CLOEXEC" in fields[2],
                 "directory": entry.get("directory", False),
+                "enumerated": entry.get("enumerated", False),
             }
             continue
         if syscall == "fcntl":
@@ -1320,7 +1390,7 @@ def read_activity_trace(
                 result_number = returned_descriptor(result)
                 advance_descriptor_generation(descriptor_tables[pid], result_number)
                 descriptor_tables[pid][result_number] = {
-                    "path": entry["path"], "cloexec": command == "F_DUPFD_CLOEXEC", "directory": entry.get("directory", False),
+                    "path": entry["path"], "cloexec": command == "F_DUPFD_CLOEXEC", "directory": entry.get("directory", False), "enumerated": entry.get("enumerated", False),
                 }
             elif command == "F_SETFD":
                 descriptor_tables[pid][number] = {**entry, "cloexec": "FD_CLOEXEC" in arguments}
@@ -1407,6 +1477,7 @@ def read_activity_trace(
             }
         if "O_DIRECTORY" in flags:
             directories.add(filename)
+            implicit_directories.add(filename)
         writing = any(flag in flags for flag in ("O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC"))
         reading = "O_WRONLY" not in flags and filename not in directories
         exclusive_creation = "O_CREAT" in flags and "O_EXCL" in flags
@@ -1429,6 +1500,8 @@ def read_activity_trace(
     return {
         "inputs": inputs,
         "metadata_inputs": sorted(path for path in metadata_inputs if path not in first_write),
+        "directory_metadata_inputs": sorted(directory_metadata_inputs),
+        "implicit_directories": sorted(implicit_directories),
         "owned_temporary": sorted(owned_temporary),
         "mutations": sorted(mutations, key=mutations.get),
         "outputs": sorted(writes),

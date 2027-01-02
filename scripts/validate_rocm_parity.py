@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from email.parser import Parser
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 from urllib.parse import quote, unquote, urlencode, urlsplit, urlunsplit
 
 if __package__ in {None, ""}:
@@ -40,11 +40,11 @@ import packaging
 
 from scripts.rocm_binary_evidence import debian_ar_members, inspect_archive, inspect_elf_bytes, inspect_wheel, snapshot_tree
 from scripts.rocm_config import canonicalize_configuration, canonicalize_pair, canonicalizer_digest
-from scripts.rocm_execution import auxiliary_shell_commands, compiler_argument_inputs, read_activity_trace, validate_activity_executions, validate_execution_record
+from scripts.rocm_execution import activity_behavior_metadata_inputs, activity_search_paths, auxiliary_shell_commands, compiler_argument_inputs, read_activity_trace, validate_activity_executions, validate_execution_record
 from scripts.rocm_numerical import compute_metric, normalized_elementwise_error, validate_tensor_datatype
 from scripts.rocm_loader import DEFAULT_LIBRARY_PATHS, loader_dependencies, resolve_library
 from scripts.rocm_oci_evidence import _canonical_container_working_dir, inspect_oci_layout
-from scripts.rocm_oci_runtime import _denial_observed, _docker_container_not_found, _docker_entry_build_reference, _docker_import_changes, _docker_onbuild_external_references, _docker_userns_remapping, _materialize_oci_rootfs, _prepare_oci_archive_layout, _probe_events, _tree_identity, _validate_docker_oci_equivalence, _verify_userns_confinement, _write_mount_image_archive, docker_external_image_references, docker_logical_instructions, docker_pin_build_definition, docker_stages, docker_syntax_references, docker_target_stage
+from scripts.rocm_oci_runtime import _denial_observed, _docker_base_inspection_matches, _docker_container_not_found, _docker_digest_reference, _docker_entry_build_reference, _docker_import_changes, _docker_onbuild_external_references, _docker_userns_remapping, _materialize_oci_rootfs, _prepare_oci_archive_layout, _probe_events, _tree_identity, _validate_docker_oci_equivalence, _verify_userns_confinement, _write_mount_image_archive, docker_external_image_references, docker_logical_instructions, docker_pin_build_definition, docker_stages, docker_syntax_references, docker_target_stage
 from scripts.rocm_results import validate_class_scopes, validate_coverage, validate_result_manifest
 
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "docs/design/rocm-parity.schema.json"
@@ -1742,7 +1742,7 @@ def _check_oci_mount_identities(runtime: dict[str, Any]) -> None:
         _fail(original_identity == mount["original_source_digest"], f"OCI original mount identity mismatch for {original_path}")
 
 
-def _check_mount_delivery(runtime: dict[str, Any], acceptance_run_id: str) -> None:
+def _check_mount_delivery(runtime: dict[str, Any], acceptance_run_id: str, backend: str = "amd") -> None:
     sealed = [mount for mount in runtime.get("requested_mounts", []) if mount.get("sealed") is True and mount["read_only"] is True]
     delivery = runtime.get("mount_delivery")
     if not sealed:
@@ -1784,6 +1784,9 @@ def _check_mount_delivery(runtime: dict[str, Any], acceptance_run_id: str) -> No
     _fail(_file_digest(inspect_stdout) == delivery["image_inspection_stdout_digest"], "mount delivery inspection output identity mismatch")
     _fail(json.loads(inspect_stdout.read_text()) == delivery["image_inspection"], "mount delivery inspection content mismatch")
     _fail(delivery["image_inspection"].get("Id") == delivery["image_config_digest"] == runtime["execution_image_config_digest"], "mount delivery config identity mismatch")
+    original_config = runtime["image_inspection"].get("Config") or {}
+    derived_config = delivery["image_inspection"].get("Config") or {}
+    _fail(derived_config.get("Healthcheck") == original_config.get("Healthcheck"), "mount delivery healthcheck mismatch")
     _fail(delivery["image_inspection"].get("RootFS", {}).get("Layers") == delivery["diff_ids"] == [delivery["derived_rootfs_digest"]], "mount delivery flattened rootfs mismatch")
     _fail(delivery["image_manifest_digest"] == runtime["execution_image_manifest_digest"] and delivery["layer_digests"] == runtime["execution_layer_digests"] and delivery["diff_ids"] == runtime["execution_diff_ids"], "mount delivery execution layer identity mismatch")
     archive = delivery["archive_inspection"]
@@ -1795,6 +1798,7 @@ def _check_mount_delivery(runtime: dict[str, Any], acceptance_run_id: str) -> No
         execution_context={"execution": cache["execution"]} if cache else None,
     )
     _fail(inspection == archive["inspection"] and inspection["config_digest"] == delivery["image_config_digest"] and inspection["diff_ids"] == delivery["diff_ids"], "mount delivery saved OCI inspection mismatch")
+    _check_oci_native_closure(inspection, (), backend)
 
 
 def _authenticated_docker_info(runtime: dict[str, Any], acceptance_run_id: str) -> dict[str, Any]:
@@ -1940,7 +1944,7 @@ def _check_oci_runtime_evidence(runtime: dict[str, Any], acceptance_run_id: str,
         _fail(requested is not None and requested["source"] == mount.get("Source") and requested["read_only"] != mount.get("RW"), "OCI inspected mount mismatch")
     _fail(len(requested_mounts) == len(inspection.get("Mounts") or []), "OCI unexpected mount entries")
     _check_oci_mount_identities(runtime)
-    _check_mount_delivery(runtime, acceptance_run_id)
+    _check_mount_delivery(runtime, acceptance_run_id, backend)
     actual_devices = host.get("Devices") or []
     _fail(runtime.get("actual_devices") == actual_devices, "OCI device evidence mismatch")
     requested_devices = {device["source"]: device["target"] for device in runtime.get("devices", [])}
@@ -5225,6 +5229,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
     local_calls = {}
     analysis_inputs_changed = False
     scope_order = []
+    rebind_generations = {}
 
     class LexicalScope:
         def __init__(self, kind, parent=None):
@@ -5305,25 +5310,27 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             return f"ClientValue({tuple(self)!r}, params={self.params!r})"
 
     class BoundMethodValue(tuple):
-        def __new__(cls, kind, module, attribute, defaults):
+        def __new__(cls, kind, module, attribute, defaults, receiver_locations=()):
             value = super().__new__(cls, (kind, module, attribute))
             value.defaults = defaults
+            value.receiver_locations = frozenset(receiver_locations)
             return value
 
         def __eq__(self, other):
-            return isinstance(other, BoundMethodValue) and tuple(self) == tuple(other) and self.defaults == other.defaults
+            return isinstance(other, BoundMethodValue) and tuple(self) == tuple(other) and self.defaults == other.defaults and self.receiver_locations == other.receiver_locations
 
         def __hash__(self):
-            return hash((tuple(self), repr(self.defaults)))
+            return hash((tuple(self), repr(self.defaults), self.receiver_locations))
 
         def __repr__(self):
             return f"BoundMethodValue({tuple(self)!r}, defaults={self.defaults!r})"
 
     class RequestURL(str):
-        def __new__(cls, url, base_url, params=None):
+        def __new__(cls, url, base_url, params=None, prepared=False):
             value = super().__new__(cls, url)
             value.base_url = base_url
             value.params = params
+            value.prepared = prepared
             return value
 
     class MappingValue:
@@ -5356,6 +5363,21 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
 
         def __repr__(self):
             return f"SequenceValue({self.elements!r}, open={self.open!r}, ordered={self.ordered!r})"
+
+    class ReferenceValue:
+        def __init__(self, locations, fallback):
+            self.locations = frozenset(locations)
+            self.fallback = fallback
+            self.generations = {location: rebind_generations.get(location, 0) for location in self.locations}
+
+        def __eq__(self, other):
+            return isinstance(other, ReferenceValue) and self.locations == other.locations and self.fallback == other.fallback and self.generations == other.generations
+
+        def __hash__(self):
+            return hash((self.locations, self.fallback, tuple(sorted(self.generations.items(), key=repr))))
+
+        def __repr__(self):
+            return f"ReferenceValue({self.locations!r}, fallback={self.fallback!r})"
 
     class EvaluatedExpression(python_ast.expr):
         _fields = ()
@@ -5683,6 +5705,9 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
     def abstract_location(scope, name, path=()):
         return scope, name, path
 
+    def mark_rebind(location):
+        rebind_generations[location] = rebind_generations.get(location, 0) + 1
+
     def is_abstract_location(value):
         return isinstance(value, tuple) and len(value) == 3 and isinstance(value[0], LexicalScope) and isinstance(value[2], tuple)
 
@@ -5721,6 +5746,20 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 values.append(value)
                 found = True
         return found, reaching_values(*values) if values else None
+
+    def live_value(value, constants):
+        if isinstance(value, ReferenceValue):
+            values = []
+            for location in value.locations:
+                if rebind_generations.get(location, 0) != value.generations[location]:
+                    values.append(value.fallback)
+                    continue
+                found, stored = read_location_values({location}, constants)
+                values.append(stored if found else value.fallback)
+            return reaching_values(*values)
+        if isinstance(value, ReachingValues):
+            return reaching_values(*(live_value(candidate, constants) for candidate in value.values))
+        return value
 
     def copy_location_subtree(source, target, constants):
         source_scope, source_name, source_path = source
@@ -5909,13 +5948,17 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     continue
                 style = "requests" if constructor == "requests.Request" else "httpx"
                 current_url = candidate[2]
+                prepared = isinstance(current_url, RequestURL) and current_url.prepared
                 if target.attr == "params":
+                    if prepared:
+                        updated.append(("http-request", constructor, current_url))
+                        continue
                     base = current_url.base_url if isinstance(current_url, RequestURL) else current_url
                     for params in params_alternatives(value):
                         resolved = urls_with_params([(base, "")], True, [params], [style])[0][0] if isinstance(base, str) else None
                         updated.append((
                             "http-request", constructor,
-                            RequestURL(resolved, base, (True, (params,))) if isinstance(resolved, str) else resolved,
+                            RequestURL(resolved, base, (True, (params,)), prepared) if isinstance(resolved, str) else resolved,
                         ))
                     continue
                 existing_params = current_url.params if isinstance(current_url, RequestURL) else None
@@ -5923,14 +5966,14 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     if not isinstance(url, str):
                         updated.append(("http-request", constructor, None))
                         continue
-                    if existing_params:
+                    if existing_params and not prepared:
                         present, alternatives = existing_params
                         resolved_arguments = urls_with_params([(url, "")], present, list(alternatives), [style])
                         for resolved, _ in resolved_arguments:
-                            updated.append(("http-request", constructor, RequestURL(resolved, url, existing_params) if isinstance(resolved, str) else resolved))
+                            updated.append(("http-request", constructor, RequestURL(resolved, url, existing_params, prepared) if isinstance(resolved, str) else resolved))
                     else:
                         normalized = normalize_http_url(url, style) if known_http_url(url) else url
-                        updated.append(("http-request", constructor, RequestURL(normalized, normalized)))
+                        updated.append(("http-request", constructor, RequestURL(normalized, normalized, prepared=prepared)))
             store_location(parent, reaching_values(*updated), constants)
 
     def assign_location(target, value, constants):
@@ -5938,6 +5981,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if locations:
             for location in locations:
                 snapshot_aliases_for_rebind(location, constants)
+                if isinstance(target, python_ast.Attribute):
+                    mark_rebind(location)
                 invalidate_location_descendants(location, value, constants)
                 store_location(location, value, constants)
                 update_request_url(location, value, target, constants)
@@ -5983,18 +6028,26 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
     def function_parameters(node):
         return [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
 
+    def tracked_value(node, constants):
+        value = http_value(node, constants)
+        if isinstance(value, (MappingValue, SequenceValue)):
+            locations = location_for(node, constants)
+            if locations:
+                return ReferenceValue(locations, value)
+        return value
+
     def function_default_values(node, constants):
         parameters = function_parameters(node)
         positional = [*node.args.posonlyargs, *node.args.args]
         defaults = {}
         for parameter, default in zip(positional[len(positional) - len(node.args.defaults):], node.args.defaults):
-            defaults[parameter.arg] = http_value(default, constants)
+            defaults[parameter.arg] = tracked_value(default, constants)
         for parameter, default in zip(node.args.kwonlyargs, node.args.kw_defaults):
             if default is not None:
-                defaults[parameter.arg] = http_value(default, constants)
+                defaults[parameter.arg] = tracked_value(default, constants)
         return {parameter.arg: defaults[parameter.arg] for parameter in parameters if parameter.arg in defaults}
 
-    def refresh_local_call_bindings():
+    def refresh_local_call_bindings(constants):
         nonlocal analysis_inputs_changed
         for function_node, task in deferred.items():
             if not isinstance(function_node, (python_ast.FunctionDef, python_ast.AsyncFunctionDef, python_ast.Lambda)):
@@ -6017,7 +6070,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                         alternatives.extend(record["keywords"][name])
                         explicit = True
                     elif name in scope.parameter_defaults:
-                        alternatives.append(scope.parameter_defaults[name])
+                        alternatives.append(live_value(scope.parameter_defaults[name], constants))
                     else:
                         alternatives.append(None)
                     if record["open_positional"] or record["open_keywords"] and not explicit:
@@ -6041,7 +6094,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             scope.parameter_defaults = defaults
             scope.version += 1
             analysis_inputs_changed = True
-        refresh_local_call_bindings()
+        refresh_local_call_bindings(constants)
 
     def record_return(scope, value):
         nonlocal analysis_inputs_changed
@@ -6065,7 +6118,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         }
         if not targets:
             if previous is not None:
-                refresh_local_call_bindings()
+                refresh_local_call_bindings(constants)
             return False, None
         positional = []
         open_positional = False
@@ -6073,13 +6126,13 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             if isinstance(argument, python_ast.Starred):
                 open_positional = True
             else:
-                positional.append(http_value(argument, constants))
+                positional.append(live_value(http_value(argument, constants), constants))
         keywords = {}
         explicit_keywords = set()
         open_keywords = False
         for keyword in node.keywords:
             if keyword.arg is not None:
-                keywords[keyword.arg] = [http_value(keyword.value, constants)]
+                keywords[keyword.arg] = [live_value(http_value(keyword.value, constants), constants)]
                 explicit_keywords.add(keyword.arg)
                 continue
             expanded = http_value(keyword.value, constants)
@@ -6089,7 +6142,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     continue
                 for key, value, _ in candidate.entries:
                     if isinstance(key, str) and key not in explicit_keywords:
-                        keywords.setdefault(key, []).append(value)
+                        keywords.setdefault(key, []).append(live_value(value, constants))
                 open_keywords = open_keywords or candidate.open or bool(candidate.open_keys)
         local_calls[node] = {
             "targets": targets,
@@ -6098,7 +6151,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             "open_positional": open_positional,
             "open_keywords": open_keywords,
         }
-        refresh_local_call_bindings()
+        refresh_local_call_bindings(constants)
         unknown = len(targets) != len(values) or any(not python_value_marker(candidate, "python-callable") for candidate in values)
         returns = []
         for target in targets:
@@ -6113,14 +6166,14 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         kinds = {"http-alias", "http-constructor", "http-request-constructor", "http-unbound-method", "non-http-alias", "non-http-constructor"}
         return {candidate for candidate in candidates if isinstance(candidate, tuple) and len(candidate) == 3 and candidate[0] in kinds}
 
-    openclip_apis = {"create_model", "create_model_and_transforms", "create_model_from_pretrained"}
+    openclip_apis = {"create_model", "create_model_and_transforms", "create_model_from_pretrained", "get_tokenizer"}
     huggingface_apis = {"hf_hub_download", "snapshot_download", "from_pretrained", "load_dataset", *openclip_apis}
     huggingface_namespaces = {"huggingface_hub", "huggingface_hub.file_download", "datasets", "open_clip"}
     huggingface_star_exports = {
         "huggingface_hub": {"hf_hub_download", "snapshot_download"},
         "huggingface_hub.file_download": {"hf_hub_download", "snapshot_download"},
         "datasets": {"load_dataset"},
-        "open_clip": {"create_model", "create_model_and_transforms", "create_model_from_pretrained"},
+        "open_clip": {"create_model", "create_model_and_transforms", "create_model_from_pretrained", "get_tokenizer"},
     }
 
     def huggingface_value_markers(value):
@@ -6487,14 +6540,14 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         for keyword in node.keywords:
             if keyword.arg == "params":
                 present = explicit = True
-                alternatives.extend(params_alternatives(http_value(keyword.value, constants)))
+                alternatives.extend(params_alternatives(live_value(http_value(keyword.value, constants), constants)))
                 break
         if explicit and not getattr(node, "partial_invocation", False):
             return True, alternatives
         for keyword in node.keywords:
             if keyword.arg is not None:
                 continue
-            expansion = http_value(keyword.value, constants)
+            expansion = live_value(http_value(keyword.value, constants), constants)
             for candidate in value_possibilities(expansion):
                 if not isinstance(candidate, MappingValue):
                     present = True
@@ -6537,6 +6590,35 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
     def uppercase_percent_escapes(value):
         return re.sub(r"%[0-9A-Fa-f]{2}", lambda match: match.group(0).upper(), value)
 
+    def remove_dot_segments(path):
+        output = ""
+        while path:
+            if path.startswith("../"):
+                path = path[3:]
+            elif path.startswith("./"):
+                path = path[2:]
+            elif path.startswith("/./"):
+                path = "/" + path[3:]
+            elif path == "/.":
+                path = "/"
+            elif path.startswith("/../"):
+                path = "/" + path[4:]
+                output = output[:output.rfind("/")] if "/" in output else ""
+            elif path == "/..":
+                path = "/"
+                output = output[:output.rfind("/")] if "/" in output else ""
+            elif path in {".", ".."}:
+                path = ""
+            else:
+                index = path.find("/", 1) if path.startswith("/") else path.find("/")
+                if index < 0:
+                    output += path
+                    path = ""
+                else:
+                    output += path[:index]
+                    path = path[index:]
+        return output
+
     def requests_requote(value):
         value = uppercase_percent_escapes(value)
         if re.search(r"%(?![0-9A-Fa-f]{2})", value):
@@ -6571,9 +6653,11 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         return f"{userinfo}{hostname}" if style == "httpx" and default_port or parts.port is None else f"{userinfo}{hostname}:{parts.port}"
 
     def requests_normalize_url(url):
+        url = url.replace("\t", "%09").replace("\r", "%0D").replace("\n", "%0A")
         parts = urlsplit(url)
+        path = remove_dot_segments(parts.path) if parts.path else "/"
         return urlunsplit((
-            parts.scheme, normalized_netloc(parts, "requests"), requests_requote(parts.path),
+            parts.scheme, normalized_netloc(parts, "requests"), requests_requote(path),
             quote(uppercase_percent_escapes(parts.query), safe="!#$&'()*+,/:;=?@~"), requests_requote(parts.fragment),
         ))
 
@@ -6581,10 +6665,12 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if style == "requests":
             return requests_normalize_url(url)
         if style == "httpx":
+            if any(ord(character) < 0x20 or ord(character) == 0x7F for character in url):
+                raise ParityError("invalid HTTPX URL: non-printable ASCII character")
             parts = urlsplit(url)
-            safe = "!#$%&'()*+,/:;=?@[]~"
+            safe = "!#$%&'()*+,/:;=?@[]~\\|^"
             return urlunsplit((
-                parts.scheme, normalized_netloc(parts, "httpx"), quote(parts.path, safe=safe),
+                parts.scheme, normalized_netloc(parts, "httpx"), quote(remove_dot_segments(parts.path), safe=safe),
                 quote(parts.query, safe=safe), quote(parts.fragment, safe=safe),
             ))
         return url
@@ -6662,7 +6748,10 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         for value, expression in arguments:
             resolved_arguments = urls_with_params([(value, expression)], present, alternatives, list(styles)) if styles else [(value, expression)]
             for resolved, resolved_expression in resolved_arguments:
-                request_url = RequestURL(resolved, value, (present, tuple(alternatives)) if present else None) if isinstance(resolved, str) else resolved
+                request_url = RequestURL(
+                    resolved, value, (present, tuple(alternatives)) if present else None,
+                    constructor == "httpx.Request",
+                ) if isinstance(resolved, str) else resolved
                 requests.add(("http-request", constructor, request_url))
         return requests
 
@@ -6742,7 +6831,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                         args=[], keywords=[],
                     )
                     defaults = http_receiver_parameter_defaults(synthetic, 0, constants)
-                    markers.add(BoundMethodValue(kind, module, method_attribute, defaults))
+                    markers.add(BoundMethodValue(kind, module, method_attribute, defaults, location_for(node.value, constants)))
                 else:
                     markers.add((kind, module, method_attribute))
             return markers
@@ -7010,12 +7099,21 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         ):
             return False, None
         values = possible_expression_values(node.func.value, constants)
-        prepared = [marker for marker in http_request_markers(values) if marker[1] == "requests.Request"]
+        prepared = []
+        for marker in http_request_markers(values):
+            if marker[1] != "requests.Request":
+                continue
+            url = marker[2]
+            if isinstance(url, RequestURL):
+                url = RequestURL(url, url.base_url, url.params, True)
+            elif isinstance(url, str):
+                url = RequestURL(url, url, prepared=True)
+            prepared.append(("http-request", marker[1], url))
         if not prepared:
             return False, None
         unknown = [
             None for candidate in values
-            if candidate not in prepared and not known_non_http_value(candidate) and not python_value_marker(candidate, "http-request")
+            if candidate not in http_request_markers(values) and not known_non_http_value(candidate)
         ]
         return True, reaching_values(*prepared, *unknown)
 
@@ -7055,7 +7153,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                             [(base, expression)], call_present, list(call_alternatives), ["requests"], {"requests": defaults},
                         )
                         for resolved, resolved_expression in resolved_arguments:
-                            prepared_arguments.append((RequestURL(resolved, resolved) if isinstance(resolved, str) else resolved, resolved_expression))
+                            prepared_arguments.append((RequestURL(resolved, resolved, prepared=True) if isinstance(resolved, str) else resolved, resolved_expression))
                     arguments = prepared_arguments
             elif constructor == "httpx.Request":
                 present, alternatives = parameter_argument(node, constants)
@@ -7172,10 +7270,10 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             if isinstance(argument, python_ast.Starred):
                 open_expression = python_ast.unparse(argument)
                 continue
-            arguments.append((http_value(argument, constants), python_ast.unparse(argument), argument))
+            arguments.append((tracked_value(argument, constants), python_ast.unparse(argument), argument))
         for keyword in node.keywords:
             if keyword.arg is not None:
-                keywords.append((keyword.arg, http_value(keyword.value, constants), python_ast.unparse(keyword.value), keyword.value))
+                keywords.append((keyword.arg, tracked_value(keyword.value, constants), python_ast.unparse(keyword.value), keyword.value))
                 continue
             expansion = http_value(keyword.value, constants)
             for candidate in value_possibilities(expansion):
@@ -7221,7 +7319,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 raw_markers = reaching_http_markers(value)
                 remaining = [candidate for candidate in value_possibilities(value) if candidate not in raw_markers]
                 return reaching_values(*markers, *remaining)
-            if isinstance(value, ReachingValues) or has_non_http_marker(value) or has_structured_marker(value) or has_python_marker(value) or huggingface_value_markers(value) or http_request_markers(value) or partial_value_markers(value):
+            if isinstance(value, (ReachingValues, ReferenceValue)) or has_non_http_marker(value) or has_structured_marker(value) or has_python_marker(value) or huggingface_value_markers(value) or http_request_markers(value) or partial_value_markers(value):
                 return value
         elif isinstance(node, python_ast.Attribute):
             found, stored = read_location_values(location_for(node, constants), constants)
@@ -7272,7 +7370,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
 
     def possible_expression_values(node: python_ast.AST, constants: ScopeState) -> set[Any]:
         if isinstance(node, EvaluatedExpression):
-            return value_possibilities(node.value)
+            return value_possibilities(live_value(node.value, constants))
         if isinstance(node, python_ast.Constant):
             return value_possibilities(http_value(node, constants))
         if isinstance(node, python_ast.NamedExpr):
@@ -7281,13 +7379,13 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             alternatives = (node.body, node.orelse) if isinstance(node, python_ast.IfExp) else node.values
             return set().union(*(possible_expression_values(alternative, constants) for alternative in alternatives))
         if isinstance(node, python_ast.Name):
-            return value_possibilities(name_value(node, constants))
+            return value_possibilities(live_value(name_value(node, constants), constants))
         if isinstance(node, python_ast.Attribute):
             found, stored = read_location_values(location_for(node, constants), constants)
             if found:
-                return value_possibilities(stored)
+                return value_possibilities(live_value(stored, constants))
         if isinstance(node, (python_ast.Call, python_ast.Dict, python_ast.List, python_ast.Tuple, python_ast.Set, python_ast.Subscript)):
-            return value_possibilities(http_value(node, constants))
+            return value_possibilities(live_value(http_value(node, constants), constants))
         value, _ = _python_expression(node, constants)
         return {value}
 
@@ -7388,6 +7486,12 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 for style, (present, alternatives) in candidate.defaults.items():
                     previous_present, previous_alternatives = states.get(style, (False, []))
                     states[style] = (previous_present or present, [*previous_alternatives, *alternatives])
+                for location in candidate.receiver_locations:
+                    scope, name, path = location
+                    params_location = abstract_location(scope, name, (*path, ("attribute", "params")))
+                    found, stored = read_location_values({params_location}, constants)
+                    if found:
+                        states["requests"] = (True, params_alternatives(stored))
             return states
         states = {}
         for candidate in possible_expression_values(receiver, constants):
@@ -7589,6 +7693,9 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             explicit = explicit_argument(names, index)
             if explicit is not None:
                 arguments = expression_arguments(explicit, constants)
+                if getattr(node, "partial_invocation", False):
+                    expanded, unknown = expanded_keyword_arguments(node, constants, names)
+                    arguments = list(dict.fromkeys([*arguments, *expanded, *unknown]))
             else:
                 arguments, unknown = expanded_keyword_arguments(node, constants, names)
                 if arguments:
@@ -7638,7 +7745,13 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         def structured_argument(names, index):
             explicit = explicit_argument(names, index)
             if explicit is not None:
-                return [(http_value(explicit, constants), expression_text(explicit))]
+                values = [(http_value(explicit, constants), expression_text(explicit))]
+                if getattr(node, "partial_invocation", False):
+                    values.extend(
+                        (None, "**" + expression_text(keyword.value))
+                        for keyword in node.keywords if keyword.arg is None
+                    )
+                return values
             values = []
             for keyword in node.keywords:
                 if keyword.arg is not None:
@@ -7687,6 +7800,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     record.update({
                         "revision": revision, "revision_expression": "", "repo_type": repo_type,
                         "filename": filename, "endpoint": "https://huggingface.co",
+                        "repository_identity": f"{namespace}/{repository}",
                     })
                 download_results[(target, "huggingface-data-file", expression, element_path, url, revision)] = record
 
@@ -7735,16 +7849,42 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             endpoints = [(endpoint, expression) if expression else ("https://huggingface.co", expression) for endpoint, expression in endpoints]
             if any(endpoint is None and expression for endpoint, expression in endpoints):
                 endpoints.insert(0, ("https://huggingface.co", ""))
+            if api == "get_tokenizer":
+                for repository, expression in repositories:
+                    if repository and repository.startswith(("local-dir:", ".", "/")):
+                        continue
+                    if repository and not repository.startswith("hf-hub:"):
+                        _fail(repository in {"ViT-B-32", "ViT-H-14"}, f"unsupported OpenCLIP tokenizer source for {path}:{expression}")
+                        continue
+                    repository_identity = repository.removeprefix("hf-hub:") if repository else None
+                    resolution_key = f"{path}:{api}:{target.lineno}:{target.col_offset}:{expression}:"
+                    tokenizer_key = resolution_key + ":tokenizer"
+                    config_revision = (resolved_revisions or {}).get(resolution_key)
+                    tokenizer_revision = (resolved_revisions or {}).get(tokenizer_key) or config_revision
+                    config_url = None
+                    if repository_identity and config_revision:
+                        config_url = f"https://huggingface.co/{repository_identity}/resolve/{quote(config_revision, safe='')}/open_clip_config.json"
+                    config_url = config_url or (resolved_urls or {}).get(resolution_key)
+                    download_results[(target, "huggingface", api, expression, "open_clip_config.json", config_revision, config_url)] = {
+                        "url": config_url, "expression": expression, "offset": (target.lineno, target.col_offset),
+                        "revision": config_revision, "revision_expression": "", "resolution_key": resolution_key,
+                        "kind": "file", "api": api, "repo_type": "model", "filename": "open_clip_config.json",
+                        "endpoint": "https://huggingface.co", "repository_identity": repository_identity,
+                        "openclip_config": True, "config_resolution_key": resolution_key,
+                    }
+                    tokenizer_url = None
+                    if repository_identity and tokenizer_revision:
+                        tokenizer_url = f"https://huggingface.co/{repository_identity}/tree/{quote(tokenizer_revision, safe='')}"
+                    tokenizer_url = tokenizer_url or (resolved_urls or {}).get(tokenizer_key)
+                    download_results[(target, "huggingface", api, expression, "tokenizer", tokenizer_revision, tokenizer_url)] = {
+                        "url": tokenizer_url, "expression": expression, "offset": (target.lineno, target.col_offset),
+                        "revision": tokenizer_revision, "revision_expression": "", "resolution_key": tokenizer_key,
+                        "kind": "snapshot", "api": api, "repo_type": "model", "filename": None,
+                        "endpoint": "https://huggingface.co", "repository_identity": repository_identity,
+                        "tokenizer": True, "config_resolution_key": resolution_key,
+                    }
+                continue
             if api in openclip_apis:
-                load_weights = True
-                load_weights_node = explicit_argument({"load_weights"}, 2)
-                if api != "create_model_from_pretrained" and load_weights_node is not None:
-                    try:
-                        candidate = python_ast.literal_eval(load_weights_node)
-                        if isinstance(candidate, bool):
-                            load_weights = candidate
-                    except (ValueError, TypeError, SyntaxError):
-                        pass
                 pretrained_sources = alternative_argument({"pretrained"}, 1)
                 for repository, expression in repositories:
                     if repository and repository.startswith(("local-dir:", ".", "/")):
@@ -7772,7 +7912,8 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                             continue
                     filenames = [
                         *(("open_clip_config.json",) if include_config else ()),
-                        *(("open_clip_model.safetensors", "open_clip_pytorch_model.bin") if load_weights else ()),
+                        "open_clip_model.safetensors",
+                        "open_clip_pytorch_model.bin",
                     ]
                     resolution_key = f"{path}:{api}:{target.lineno}:{target.col_offset}:{expression}:"
                     resolved_revision = (resolved_revisions or {}).get(resolution_key)
@@ -7786,43 +7927,67 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                                 "revision": resolved_revision, "revision_expression": "",
                                 "resolution_key": resolution_key, "kind": "file", "api": api,
                                 "repo_type": "model", "filename": filename, "endpoint": "https://huggingface.co",
+                                "repository_identity": repository_identity,
                             }
                 continue
             revision, revision_expression = scalar_argument({"revision", "commit_hash", "commit"}, -1, "revision")
+            revision_alternatives = [(revision, revision_expression)]
+            if revision is not None and getattr(node, "partial_invocation", False):
+                revision_alternatives.extend(
+                    (None, "**" + expression_text(keyword.value))
+                    for keyword in node.keywords if keyword.arg is None
+                )
             repo_type, repo_type_expression = scalar_argument({"repo_type"}, len(node.args), "repository type")
-            _fail(repo_type is not None or not repo_type_expression, f"unresolved Hugging Face repository type for {path}:{repo_type_expression}")
+            open_repo_type_override = bool(getattr(node, "partial_invocation", False) and repo_type_expression.startswith("**"))
+            _fail(repo_type is not None or not repo_type_expression or open_repo_type_override, f"unresolved Hugging Face repository type for {path}:{repo_type_expression}")
             repo_type = repo_type or ("dataset" if api == "load_dataset" else "model")
             prefixes = {"model": "", "dataset": "datasets/", "space": "spaces/"}
             _fail(repo_type in prefixes, f"unsupported Hugging Face repository type for {path}:{repo_type}")
-            for repository, expression in repositories:
-                if repository and repository.startswith((".", "/")):
-                    continue
-                repository_identity = repository
-                if api == "create_model_from_pretrained" and repository:
-                    if not repository.startswith("hf-hub:"):
+            open_invocation_keywords = bool(getattr(node, "partial_invocation", False) and any(keyword.arg is None for keyword in node.keywords))
+            for revision, revision_expression in revision_alternatives:
+                for repository, expression in repositories:
+                    if repository and repository.startswith((".", "/")):
                         continue
-                    repository_identity = repository.removeprefix("hf-hub:")
-                resolution_key = f"{path}:{api}:{target.lineno}:{target.col_offset}:{expression}:{revision_expression}"
-                resolved_revision = revision or (resolved_revisions or {}).get(resolution_key)
-                for filename, filename_expression in filenames:
-                    for subfolder, subfolder_expression in subfolders:
-                        for endpoint, endpoint_expression in endpoints:
-                            url = None
-                            relative_path = (f"{subfolder}/{filename}" if subfolder else filename) if api == "hf_hub_download" and filename and subfolder is not None else None
-                            if repository_identity and resolved_revision and endpoint is not None:
-                                encoded_revision = quote(resolved_revision, safe="")
-                                if api == "hf_hub_download":
-                                    if relative_path:
-                                        url = f"{endpoint}/{prefixes[repo_type]}{repository_identity}/resolve/{encoded_revision}/{quote(relative_path)}"
-                                else:
-                                    url = f"{endpoint}/{prefixes[repo_type]}{repository_identity}/tree/{encoded_revision}"
-                            url = url or (resolved_urls or {}).get(resolution_key)
-                            download_results[(target, "huggingface", api, expression, filename_expression, subfolder_expression, endpoint_expression, resolved_revision, url)] = {
-                                "url": url, "expression": expression, "offset": (target.lineno, target.col_offset),
-                                "revision": resolved_revision, "revision_expression": revision_expression,
-                                "resolution_key": resolution_key, "kind": "file" if api == "hf_hub_download" else "snapshot",
-                                "api": api, "repo_type": repo_type, "filename": relative_path, "endpoint": endpoint,
-                            }
+                    repository_identity = repository
+                    if api == "create_model_from_pretrained" and repository:
+                        if not repository.startswith("hf-hub:"):
+                            continue
+                        repository_identity = repository.removeprefix("hf-hub:")
+                    resolution_key = f"{path}:{api}:{target.lineno}:{target.col_offset}:{expression}:{revision_expression}"
+                    resolved_revision = revision or (resolved_revisions or {}).get(resolution_key)
+                    for filename, filename_expression in filenames:
+                        for subfolder, subfolder_expression in subfolders:
+                            for endpoint, endpoint_expression in endpoints:
+                                if open_invocation_keywords:
+                                    if revision is not None and (repository is None or api == "hf_hub_download" and filename is None):
+                                        continue
+                                    if revision is None and repository is None and (endpoint is not None or api == "hf_hub_download" and subfolder is not None):
+                                        continue
+                                    if revision is None and repository is not None and (api == "hf_hub_download" and filename is None or subfolder is None or endpoint is None):
+                                        continue
+                                    if revision is not None and repository is not None and (subfolder is None or endpoint is None):
+                                        continue
+                                url = None
+                                relative_path = (f"{subfolder}/{filename}" if subfolder else filename) if api == "hf_hub_download" and filename and subfolder is not None else None
+                                if repository_identity and resolved_revision and endpoint is not None:
+                                    encoded_revision = quote(resolved_revision, safe="")
+                                    if api == "hf_hub_download":
+                                        if relative_path:
+                                            url = f"{endpoint}/{prefixes[repo_type]}{repository_identity}/resolve/{encoded_revision}/{quote(relative_path)}"
+                                    else:
+                                        url = f"{endpoint}/{prefixes[repo_type]}{repository_identity}/tree/{encoded_revision}"
+                                url = url or (resolved_urls or {}).get(resolution_key)
+                                open_override = bool(getattr(node, "partial_invocation", False) and any(
+                                    component is None for component in (repository, revision, filename, subfolder, endpoint)
+                                ))
+                                download_results[(target, "huggingface", api, expression, filename_expression, subfolder_expression, endpoint_expression, resolved_revision, url)] = {
+                                    "url": url, "expression": expression, "offset": (target.lineno, target.col_offset),
+                                    "revision": resolved_revision, "revision_expression": revision_expression,
+                                    "resolution_key": resolution_key, "kind": "file" if api == "hf_hub_download" else "snapshot",
+                                    "api": api, "repo_type": None if open_override else repo_type,
+                                    "filename": relative_path, "endpoint": endpoint,
+                                    "repository_identity": repository_identity,
+                                }
 
     def update_session_params(node, constants):
         if not (
@@ -7993,6 +8158,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             constants.set(target.id, value, named_expression)
             root = state_name_location(constants, target.id)
             snapshot_aliases_for_rebind(root, constants)
+            mark_rebind(root)
             invalidate_location_descendants(root, value, constants)
             store_location(root, value, constants)
             aliases = set()
@@ -8315,7 +8481,11 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                 if any(candidate["versions"].get(parent, -1) != parent.version for parent in (candidate_scope, *candidate_scope.ancestors())):
                     pending[candidate_node] = None
     loads = sorted(load_results.values(), key=lambda item: item[0])
-    downloads = sorted(download_results.values(), key=lambda item: (item["offset"], item["expression"]))
+    unique_downloads = {}
+    for key, download in download_results.items():
+        unique_key = repr(sorted(download.items())) if key[1] in {"huggingface", "huggingface-data-file"} else key
+        unique_downloads[unique_key] = download
+    downloads = sorted(unique_downloads.values(), key=lambda item: (item["offset"], item["expression"]))
     return loads, downloads
 
 
@@ -8394,6 +8564,8 @@ def _release_inventory(url: str, asset: dict[str, Any]) -> list[dict[str, Any]]:
             parsed_url = urlsplit(url)
             authority_identity = f"{parsed_url.scheme}://{parsed_url.netloc}"
             resource_identity = authority_identity + ("&" if parsed_url.query else "") + parsed_url.query
+            if parsed_url.path in {"", "/"}:
+                resource_identity += f":{parsed_url.path}"
             record_id = f"{id_prefix}/{member_path}{'?' + resource_identity if resource_identity else ''}"
             origin = f"{origin_prefix}:{url}:{member_path}"
             records.append({"id": record_id, "category": "release", "origin": origin, "digest": digest})
@@ -9002,11 +9174,17 @@ def _source_inventory(
                 parts = urlsplit(url)
                 _fail(url.startswith(endpoint + "/") and not parts.query and not parts.fragment, f"Hugging Face endpoint/resolution contradiction for {download['resolution_key']}")
                 repo_type = download.get("repo_type")
+                endpoint_path = urlsplit(endpoint).path.rstrip("/")
+                prefix = ""
                 if repo_type is not None:
                     prefix = {"model": "", "dataset": "datasets/", "space": "spaces/", "kernel": "kernels/"}.get(repo_type)
                     _fail(prefix is not None, f"unsupported Hugging Face repository type for {download['resolution_key']}")
-                    endpoint_path = urlsplit(endpoint).path.rstrip("/")
                     _fail(parts.path.startswith(endpoint_path + "/" + prefix), f"Hugging Face repository-type/resolution contradiction for {download['resolution_key']}")
+                repository = download.get("repository_identity")
+                if repository:
+                    relative_path = parts.path[len(endpoint_path):]
+                    expected_repository = f"/{prefix}{repository}/"
+                    _fail(relative_path.startswith(expected_repository), f"Hugging Face repository/resolution contradiction for {download['resolution_key']}")
                 revision = download.get("revision")
                 if revision:
                     encoded_revision = quote(revision, safe="")
@@ -9018,6 +9196,7 @@ def _source_inventory(
                 if filename:
                     _fail(parts.path.endswith("/" + quote(filename)), f"Hugging Face filename/resolution contradiction for {download['resolution_key']}")
 
+            openclip_tokenizer_sources = {}
             for download in python_downloads:
                 expression = download["expression"]
                 legacy_key = f"{path}:{expression}"
@@ -9039,6 +9218,13 @@ def _source_inventory(
                     else:
                         _fail(len(legacy_http_callsites[legacy_key]) == 1, f"legacy Python download URL resolver is ambiguous for {legacy_key}; use callsite-specific resolution keys")
                     url = (resolved_urls or {})[legacy_key]
+                if download.get("tokenizer"):
+                    tokenizer_source = openclip_tokenizer_sources.get(download["config_resolution_key"], download["repository_identity"])
+                    if tokenizer_source:
+                        expected_url = f"https://huggingface.co/{tokenizer_source}/tree/{quote(download['revision'], safe='')}"
+                        _fail(resolved_url is None or resolved_url == expected_url, f"Hugging Face tokenizer repository/resolution contradiction for {download['resolution_key']}")
+                        url = expected_url
+                        download = {**download, "url": expected_url, "repository_identity": tokenizer_source}
                 if url:
                     validate_huggingface_url(download, url)
                 _fail(bool(url), f"unresolved Python download URL for {path}:{expression}")
@@ -9050,6 +9236,14 @@ def _source_inventory(
                 records.append({"id": f"release/{path}/python-{download_identity}", "category": "release", "origin": f"release:{path}:{url}", "digest": _digest(url)})
                 asset = (offline_assets or {}).get(url)
                 _fail(asset is not None, f"missing offline input asset for {url}")
+                if download.get("openclip_config"):
+                    try:
+                        document = json.loads(_offline_member_bytes(asset, posixpath.basename(urlsplit(url).path)).decode())
+                    except (UnicodeError, json.JSONDecodeError) as error:
+                        raise ParityError(f"invalid OpenCLIP config for {url}") from error
+                    model_config = document.get("model_cfg", document)
+                    text_config = model_config.get("text_cfg", {}) if isinstance(model_config, dict) else {}
+                    openclip_tokenizer_sources[download["config_resolution_key"]] = text_config.get("hf_tokenizer_name") or download["repository_identity"]
                 if "kind" in download:
                     expected_kind = download["kind"]
                     _fail(asset.get("kind", "archive") == expected_kind, f"download requires {expected_kind} evidence for {url}")
@@ -9519,7 +9713,7 @@ def _check_independent_source_input(source_path: str, digest: str, data: dict[st
     _fail(False, f"production source input is outside tracked/sealed sources for {source_path}")
 
 
-def _production_activity_inputs(trace_path: Path, cwd: Path, argv: list[str], preexisting_paths: set[str] | None = None, initial_symlinks: dict[str, str] | None = None, initial_symlink_inodes: dict[str, list[int]] | None = None, initial_non_symlinks: list[str] | None = None, initial_descriptors: dict[str, dict[str, Any]] | None = None, initial_sealed_directories: list[str] | None = None) -> tuple[dict[str, list[str]], set[str], set[str]]:
+def _production_activity_inputs(trace_path: Path, cwd: Path, argv: list[str], preexisting_paths: set[str] | None = None, initial_symlinks: dict[str, str] | None = None, initial_symlink_inodes: dict[str, list[int]] | None = None, initial_non_symlinks: list[str] | None = None, initial_descriptors: dict[str, dict[str, Any]] | None = None, initial_sealed_directories: list[str] | None = None, evidence_paths: Iterable[Path] = (), search_paths: Iterable[Path] = ()) -> tuple[dict[str, list[str]], set[str], set[str]]:
     try:
         closure = read_activity_trace(trace_path, cwd, preexisting_paths, initial_symlinks, initial_symlink_inodes, initial_non_symlinks, initial_descriptors, initial_sealed_directories)
     except (OSError, ValueError) as error:
@@ -9529,8 +9723,9 @@ def _production_activity_inputs(trace_path: Path, cwd: Path, argv: list[str], pr
         value for value in closure["inputs"]
         if not any(Path(value).is_relative_to(root) for root in trusted_roots)
     }
+    metadata_inputs = activity_behavior_metadata_inputs(closure, evidence_paths, search_paths)
     metadata_inputs = {
-        value for value in closure["metadata_inputs"]
+        value for value in metadata_inputs
         if not any(Path(value).is_relative_to(root) for root in trusted_roots)
     }
     for argument in argv[1:]:
@@ -9557,7 +9752,12 @@ def _check_production_source_closure(record: dict[str, Any], method: dict[str, A
     invocation = evidence["invocation"]
     preexisting_paths = {str(Path(record["root"]) / entry["path"]) for entry in record["before_entries"]}
     activity = invocation["activity_trace"]
-    closure, activity_inputs, activity_metadata_inputs = _production_activity_inputs(Path(activity["path"]), Path(invocation["cwd"]), invocation["argv"], preexisting_paths, activity["symlinks"], activity["symlink_inodes"], activity["non_symlinks"], activity["inherited_descriptors"], activity.get("sealed_directories"))
+    closure, activity_inputs, activity_metadata_inputs = _production_activity_inputs(
+        Path(activity["path"]), Path(invocation["cwd"]), invocation["argv"], preexisting_paths,
+        activity["symlinks"], activity["symlink_inodes"], activity["non_symlinks"], activity["inherited_descriptors"], activity.get("sealed_directories"),
+        (Path(evidence["terminal"]["stdout_path"]), Path(evidence["terminal"]["stderr_path"])),
+        activity_search_paths(Path(invocation["cwd"]), invocation["environment"]),
+    )
     root = Path(os.path.normpath(record["root"]))
     declared_dependency_file = record.get("dependency_file")
     dependency_file_lexical = None if declared_dependency_file is None else Path(os.path.normpath(declared_dependency_file))
@@ -9615,7 +9815,28 @@ def _check_production_source_closure(record: dict[str, Any], method: dict[str, A
     _fail(invocation["started_wall_ns"] <= dependency_file.stat().st_mtime_ns <= evidence["terminal"]["ended_wall_ns"], f"compiler dependency file is stale for {method_id}")
 
 
+def _check_digest_base_evidence(build: dict[str, Any], build_execution: dict[str, Any], entry: dict[str, Any], index: int) -> None:
+    reference = entry["reference"]
+    _fail(entry.get("frontend_pin_execution") is None and entry.get("frontend_events") is None, f"digest-qualified base used a mutable pin/event channel: {reference}")
+    _fail(build["runtime_executions"].get(f"base_frontend_pin_{index}") is None and build["runtime_executions"].get(f"base_frontend_events_{index}") is None, f"digest-qualified base has unexpected pin/event executions: {reference}")
+    inspection = entry.get("frontend_inspection")
+    _fail(isinstance(inspection, dict), f"missing digest-qualified post-build identity proof for {reference}")
+    post = inspection.get("execution")
+    _fail(isinstance(post, dict) and build["runtime_executions"].get(f"base_frontend_inspect_{index}") == post, f"digest-qualified post-build inspection census mismatch for {reference}")
+    post_evidence = _check_execution({"execution": post}, build["execution"]["execution_id"], acceptance_run_id=build["acceptance_run_id"], check_command=False)
+    _fail(post_evidence["invocation"]["argv"][1:] == ["image", "inspect", "--format", "{{json .}}", reference], f"digest-qualified post-build inspection argv mismatch for {reference}")
+    _fail(build_execution["terminal"]["ended_monotonic_ns"] <= post_evidence["invocation"]["started_monotonic_ns"], f"digest-qualified post-build inspection predates build completion for {reference}")
+    output = Path(inspection["stdout_path"])
+    _fail(output == Path(post_evidence["terminal"]["stdout_path"]) and _file_digest(output) == inspection["stdout_digest"] == post_evidence["terminal"]["stdout_digest"], f"digest-qualified post-build inspection output mismatch for {reference}")
+    local = json.loads(output.read_text())
+    _fail(local == inspection["local_inspection"], f"digest-qualified post-build inspection content mismatch for {reference}")
+    _fail(_docker_base_inspection_matches(reference, local, entry), f"digest-qualified post-build identity mismatch for {reference}")
+
+
 def _check_native_base_alias_evidence(build: dict[str, Any], build_execution: dict[str, Any], entry: dict[str, Any], index: int, inspection_execution: dict[str, Any]) -> None:
+    if _docker_digest_reference(entry["reference"]) is not None:
+        _check_digest_base_evidence(build, build_execution, entry, index)
+        return
     reference = entry["reference"]
     expected_alias = entry["build_reference"]
     identity = build["runtime_identity"]
@@ -9669,6 +9890,7 @@ def _check_container_base_inputs(build: dict[str, Any], build_execution: dict[st
     build_args = build.get("build_args", {})
     syntax_references = [build_args["BUILDKIT_SYNTAX"]] if "BUILDKIT_SYNTAX" in build_args else docker_syntax_references(text)
     direct_references = docker_external_image_references(text, build_args, include_syntax=False)
+    stages = docker_stages(text, build_args, require_resolved=True)
     direct_set = set(direct_references)
     syntax_set = set(syntax_references)
     expected = list(dict.fromkeys([*syntax_references, *direct_references]))
@@ -9688,16 +9910,18 @@ def _check_container_base_inputs(build: dict[str, Any], build_execution: dict[st
         processed.add(reference)
         if reference not in direct_set and reference not in recursive:
             continue
-        for child in _docker_onbuild_external_references(text, build_args, entry["config"]):
-            onbuild_parents.setdefault(child, set()).add(reference)
-            if child not in expected:
-                expected.append(child)
-            newly_recursive = child not in recursive
-            recursive.add(child)
-            if newly_recursive and child not in direct_set:
-                processed.discard(child)
-            queue.append(child)
-            by_reference[child] = next((candidate for candidate in entries if candidate["reference"] == child), None)
+        parent_offsets = [stage["offset"] for stage in stages if stage["base"] is None and stage["image"] == reference]
+        for parent_offset in parent_offsets or [None]:
+            for child in _docker_onbuild_external_references(text, build_args, entry["config"], parent_offset):
+                onbuild_parents.setdefault(child, set()).add(reference)
+                if child not in expected:
+                    expected.append(child)
+                newly_recursive = child not in recursive
+                recursive.add(child)
+                if newly_recursive and child not in direct_set:
+                    processed.discard(child)
+                queue.append(child)
+                by_reference[child] = next((candidate for candidate in entries if candidate["reference"] == child), None)
     _fail([entry["reference"] for entry in entries] == expected, f"container recursive ONBUILD proof coverage mismatch for {build['image_reference']}")
     for entry in entries:
         reference = entry["reference"]
@@ -9744,13 +9968,15 @@ def _check_container_base_inputs(build: dict[str, Any], build_execution: dict[st
         output_path = Path(entry["inspection_stdout_path"])
         _fail(output_path == Path(execution["terminal"]["stdout_path"]) and _file_digest(output_path) == entry["inspection_stdout_digest"] == execution["terminal"]["stdout_digest"], f"local base inspection output binding mismatch for {entry['reference']}")
         local = json.loads(output_path.read_text())
-        _fail(local == entry["local_inspection"] and local.get("Id") == entry["image_config_digest"] and local.get("RootFS", {}).get("Layers") == entry["diff_ids"], f"local base daemon identity mismatch for {entry['reference']}")
+        _fail(local == entry["local_inspection"] and _docker_base_inspection_matches(entry["reference"], local, entry), f"local base daemon identity mismatch for {entry['reference']}")
+        if entry.get("source_index_path") is not None:
+            _fail(_file_digest(Path(entry["source_index_path"])) == entry["source_index_digest"], f"local base source index digest mismatch for {entry['reference']}")
         expected_build_reference = _docker_entry_build_reference(entries, index, build["execution_id"])
         _fail(entry.get("build_reference") == expected_build_reference, f"local base build reference mismatch for {entry['reference']}")
         needs_context = entry["reference"] in direct_set or entry["reference"] in recursive
         expected_build_context = None
         _fail(entry.get("build_context") == expected_build_context, f"local base native image context mismatch for {entry['reference']}")
-        if entry.get("frontend") and not needs_context:
+        if entry.get("frontend") and not needs_context and _docker_digest_reference(entry["reference"]) is None:
             _fail(entry.get("build_context") is None, f"frontend must use its execution-scoped alias rather than a local rootfs context for {entry['reference']}")
             _fail(all(entry.get(key) is None for key in ("build_rootfs_path", "build_rootfs_digest", "build_rootfs_entries")), f"frontend unexpectedly records an unused materialized rootfs for {entry['reference']}")
             frontend_pin = entry.get("frontend_pin_execution")
@@ -9809,21 +10035,24 @@ def _check_container_base_inputs(build: dict[str, Any], build_execution: dict[st
             _fail(matching_events == frontend_events["events"] and len(matching_events) == 1 and matching_events[0].get("Action") == "tag" and (matching_events[0].get("Actor") or {}).get("ID") == entry["image_config_digest"], f"generated frontend alias was retagged during the build: {expected_build_reference}")
         else:
             _check_native_base_alias_evidence(build, build_execution, entry, index, execution)
-            build_rootfs = Path(entry["build_rootfs_path"])
-            build_rootfs_identity, build_rootfs_entries = _tree_identity(build_rootfs, image_root=True)
-            _fail(build_rootfs_identity == entry["build_rootfs_digest"] and build_rootfs_entries == entry["build_rootfs_entries"], f"local base sealed rootfs identity mismatch for {entry['reference']}")
-            try:
-                with tempfile.TemporaryDirectory(prefix="rocm-base-materialization-") as temporary:
-                    recomputed_rootfs = Path(temporary) / "rootfs"
-                    _materialize_oci_rootfs(layout, inspection, recomputed_rootfs)
-                    _, recomputed_entries = _tree_identity(recomputed_rootfs, image_root=True)
-            except (OSError, ValueError) as error:
-                raise ParityError(f"cannot independently materialize local base {entry['reference']}: {error}") from error
+            if _docker_digest_reference(entry["reference"]) is not None:
+                _fail(all(entry.get(key) is None for key in ("build_rootfs_path", "build_rootfs_digest", "build_rootfs_entries")), f"digest-qualified base unexpectedly records a rootfs for {entry['reference']}")
+            if needs_context and _docker_digest_reference(entry["reference"]) is None:
+                build_rootfs = Path(entry["build_rootfs_path"])
+                build_rootfs_identity, build_rootfs_entries = _tree_identity(build_rootfs, image_root=True)
+                _fail(build_rootfs_identity == entry["build_rootfs_digest"] and build_rootfs_entries == entry["build_rootfs_entries"], f"local base sealed rootfs identity mismatch for {entry['reference']}")
+                try:
+                    with tempfile.TemporaryDirectory(prefix="rocm-base-materialization-") as temporary:
+                        recomputed_rootfs = Path(temporary) / "rootfs"
+                        _materialize_oci_rootfs(layout, inspection, recomputed_rootfs)
+                        _, recomputed_entries = _tree_identity(recomputed_rootfs, image_root=True)
+                except (OSError, ValueError) as error:
+                    raise ParityError(f"cannot independently materialize local base {entry['reference']}: {error}") from error
 
-            def stable_identity(entries):
-                return [{key: value for key, value in item.items() if key != "mtime_ns"} for item in entries]
+                def stable_identity(entries):
+                    return [{key: value for key, value in item.items() if key != "mtime_ns"} for item in entries]
 
-            _fail(stable_identity(build_rootfs_entries) == stable_identity(entry["build_rootfs_entries"]) == stable_identity(recomputed_entries), f"local base materialized rootfs identity mismatch for {entry['reference']}")
+                _fail(stable_identity(build_rootfs_entries) == stable_identity(entry["build_rootfs_entries"]) == stable_identity(recomputed_entries), f"local base materialized rootfs identity mismatch for {entry['reference']}")
         if cache_execution is not None:
             invocation = cache_execution["invocation"]
             terminal = cache_execution["terminal"]
