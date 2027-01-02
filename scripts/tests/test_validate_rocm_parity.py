@@ -14520,6 +14520,47 @@ def test_cached_file_alias_is_rejected_at_seal_normalize_and_independent_checks(
         _check_oci_mount_identities({"requested_mounts": [mount]})
 
 
+@pytest.mark.parametrize("missing", ["original_source", "original_source_digest"])
+def test_sealed_mount_provenance_is_required(tmp_path, missing):
+    source = tmp_path / "source"
+    source.write_bytes(b"payload\n")
+    sealed_mount = oci_runtime_module._seal_directory_mounts([{"source": str(source), "target": "/payload", "read_only": True}], tmp_path)[0]
+    mount = oci_runtime_module._normalize_mounts([sealed_mount])[0]
+    del sealed_mount[missing]
+    del mount[missing]
+    with pytest.raises(ValueError, match=missing):
+        oci_runtime_module._normalize_mounts([sealed_mount])
+    with pytest.raises(ValueError, match=missing):
+        oci_runtime_module._assert_mounts_unchanged([mount])
+    with pytest.raises(ParityError, match=missing):
+        _check_oci_mount_identities({"requested_mounts": [mount]})
+
+
+def test_canonical_json_handles_all_unpaired_surrogates_without_collisions(tmp_path):
+    values = ["\ud800", "\udc7f", "\udc80", "\udcff", "\udd00", "\U0001f600", "\\ud800"]
+    digests = set()
+    for value in values:
+        first = canonical_digest(value)
+        assert first == oci_runtime_module._tree_canonical_digest(value) == _digest(value)
+        assert first not in digests
+        digests.add(first)
+        encoded = execution_module.record_json_dumps({"host": value})
+        encoded.encode("utf-8")
+        loaded = json.loads(encoded)["host"]
+        assert loaded == value
+        assert canonical_digest(loaded) == first
+        for writer in (execution_module._write_json, oci_runtime_module._write_record):
+            path = tmp_path / f"record-{len(digests)}-{writer.__module__.replace('.', '-')}.json"
+            writer(path, {"host": value})
+            document = json.loads(path.read_text())
+            assert document["host"] == value
+            assert document["record_digest"] == _digest({"host": value})
+    assert execution_module.record_json_dumps("\ud800") != execution_module.record_json_dumps("\\ud800")
+    for ordinary in ("ascii", "\u00ff", "\U0001f600", "\udc80", "\udcff"):
+        payload = json.dumps(ordinary, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "surrogateescape")
+        assert canonical_digest(ordinary) == "sha256:" + hashlib.sha256(payload).hexdigest()
+
+
 def test_non_utf8_mount_sources_seal_reuse_separate_and_deliver(tmp_path):
     for ordinary in ({"path": "ordinary"}, {"path": "\u00ff"}):
         assert oci_runtime_module._tree_canonical_digest(ordinary) == canonical_digest(ordinary)

@@ -34,6 +34,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from scripts.rocm_binary_evidence import snapshot_tree
 from scripts.rocm_execution import (
     canonical_digest,
+    record_json_dumps,
     execute,
     file_digest,
     resolve_executable,
@@ -72,7 +73,7 @@ def _write_record(path: Path, value: dict[str, Any]) -> dict[str, Any]:
     payload = dict(value)
     payload.pop("record_digest", None)
     payload["record_digest"] = canonical_digest(payload)
-    path.write_text(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n")
+    path.write_text(record_json_dumps(payload) + "\n")
     return payload
 
 
@@ -238,8 +239,7 @@ def _runtime_identity(
 
 
 def _tree_canonical_digest(value: Any) -> str:
-    payload = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "surrogateescape")
-    return "sha256:" + hashlib.sha256(payload).hexdigest()
+    return canonical_digest(value)
 
 
 def _tree_identity(root: Path, *, image_root: bool = False) -> tuple[str, list[dict[str, Any]]]:
@@ -2172,6 +2172,14 @@ def _seal_directory_mounts(mounts: Iterable[Mapping[str, Any]], evidence_root: P
     return result
 
 
+def _validate_sealed_mount_provenance(mount: Mapping[str, Any]) -> None:
+    if mount.get("sealed") is not True:
+        return
+    for field in ("original_source", "original_source_digest"):
+        if not isinstance(mount.get(field), str) or not mount[field]:
+            raise ValueError(f"sealed mount requires nonempty {field}")
+
+
 def _normalize_mounts(
     mounts: Iterable[Mapping[str, Any]] | None,
     *,
@@ -2183,6 +2191,7 @@ def _normalize_mounts(
         unknown = set(mount) - {"source", "target", "read_only", "original_source", "original_source_digest", "sealed"}
         if unknown:
             raise ValueError(f"unknown bind mount fields: {sorted(unknown)}")
+        _validate_sealed_mount_provenance(mount)
         candidate = Path(str(mount["source"]))
         if mount.get("sealed") is True and "original_source" in mount and candidate.is_file():
             _validate_file_snapshot_independence(candidate, Path(str(mount["original_source"])))
@@ -2234,6 +2243,7 @@ def _assert_mounts_unchanged(mounts: Iterable[Mapping[str, Any]]) -> None:
     for mount in mounts:
         if not mount["read_only"]:
             continue
+        _validate_sealed_mount_provenance(mount)
         source = Path(str(mount["source"]))
         source_entries = None
         if mount["source_type"] == "file" and mount.get("sealed") is True and "original_source" in mount:

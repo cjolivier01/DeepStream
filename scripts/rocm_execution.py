@@ -63,9 +63,24 @@ _F_SEAL_SHRINK = 0x0008
 _REQUIRED_SEALS = _F_SEAL_SEAL | _F_SEAL_WRITE | _F_SEAL_GROW | _F_SEAL_SHRINK
 
 
+def canonical_json_bytes(value: Any) -> bytes:
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    escaped = []
+    for character in text:
+        codepoint = ord(character)
+        if 0xD800 <= codepoint <= 0xDFFF and not 0xDC80 <= codepoint <= 0xDCFF:
+            escaped.append(f"\\u{codepoint:04x}")
+        else:
+            escaped.append(character)
+    return "".join(escaped).encode("utf-8", "surrogateescape")
+
+
+def record_json_dumps(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
 def canonical_digest(value: Any) -> str:
-    payload = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "surrogateescape")
-    return "sha256:" + hashlib.sha256(payload).hexdigest()
+    return "sha256:" + hashlib.sha256(canonical_json_bytes(value)).hexdigest()
 
 
 def file_digest(path: Path) -> str:
@@ -82,7 +97,7 @@ def _write_json(path: Path, value: dict[str, Any]) -> str:
     payload = dict(value)
     payload.pop("record_digest", None)
     payload["record_digest"] = canonical_digest(payload)
-    path.write_text(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n")
+    path.write_text(record_json_dumps(payload) + "\n")
     return file_digest(path)
 
 
