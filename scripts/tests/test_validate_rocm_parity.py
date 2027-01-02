@@ -35,6 +35,7 @@ from jsonschema import Draft202012Validator, ValidationError
 
 import scripts.rocm_execution as execution_module
 import scripts.rocm_oci_runtime as oci_runtime_module
+import scripts.validate_rocm_parity as parity_module
 from scripts.rocm_binary_evidence import inspect_archive, inspect_elf_bytes, inspect_wheel, snapshot_tree, source_input_digest
 from scripts.rocm_config import canonicalize_configuration, canonicalize_pair, canonicalizer_digest
 from scripts.rocm_execution import _activity_symlink_snapshot, activity_behavior_metadata_inputs, canonical_digest, compiler_argument_inputs, execute, read_activity_trace, validate_activity_executions, validate_execution_record
@@ -44,7 +45,7 @@ from scripts.rocm_oci_evidence import _apply_layer, _final_regular_content, insp
 from scripts.rocm_numerical import _hota_assignments, _match_frame, _structured_field_datatypes, _tracker_backend, _tracker_records, _validate_structured_values, compute_metric
 from scripts.rocm_loader import loader_dependencies, resolve_library
 from scripts.rocm_results import build_result_artifact, build_result_manifest, validate_class_scopes, validate_coverage, validate_result_manifest
-from scripts.rocm_profiler import MEMORY_PROFILER_FORMAT, MEMORY_PROFILER_PROTOCOL, execute_memory_profiler, execute_post_profile_capture, execute_profiler_version, execute_workload_profiler, file_digest as profiler_file_digest, workload_profiler_argv
+from scripts.rocm_profiler import MEMORY_PROFILER_FORMAT, MEMORY_PROFILER_PROTOCOL, execute_memory_profiler, execute_post_profile_capture, execute_profiler_version, execute_workload_profiler, file_digest as profiler_file_digest, memory_profiler_argv, workload_profiler_argv
 from scripts.validate_rocm_parity import (
     CATALOG_RELPATH,
     SOURCE4_COMMAND,
@@ -292,6 +293,7 @@ def memory_evidence():
         "production": {
             "execution_id": "pending",
             "process_id": "process0",
+            "process_start_ticks": 1,
             "device_id": "device0",
             "producer_execution_id": "pending-producer",
             "version_execution_id": "pending-version",
@@ -1449,6 +1451,7 @@ def _bind_memory_profiler(data, run, process):
     production = {
         "execution_id": execution_id,
         "process_id": str(workload_pid),
+        "process_start_ticks": execution_module._proc_start_ticks(workload_pid),
         "device_id": platform["device"]["uuid"],
         "version_execution_id": identity["version_execution"]["execution_id"],
         "output_path": str(output_path),
@@ -1475,6 +1478,7 @@ def _bind_memory_profiler(data, run, process):
     for record in [*performance.get("memory_records", []), *performance.get("expected_memory_consumers", [])]:
         record["process_id"] = production["process_id"]
         record["device_id"] = production["device_id"]
+    (Path(run["evidence_root"]) / f"{execution_id}.memory-complete").write_text("complete\n")
 
 
 def _bind_performance_execution(data, run, _workload_pid):
@@ -2294,7 +2298,7 @@ def _refresh_execution_evidence(data):
         path.write_text(
             '#!/bin/sh\n'
             'printf "%s\\n" "$*"\n'
-            'if [ "$1" = "performance" ] || [ "$1" = "baseline" ] || [ "$1" = "cuda-reference" ]; then sleep 0.2; fi\n'
+            'if [ "$1" = "performance" ] || [ "$1" = "baseline" ] || [ "$1" = "cuda-reference" ]; then while [ ! -f "$FIXTURE_EVIDENCE_ROOT/$FIXTURE_EXECUTION_ID.memory-complete" ]; do sleep 0.01; done; fi\n'
             'for argument in "$@"; do\n'
             '  if [ "$argument" = "--fail" ] || [ "$argument" = "--reject" ]; then exit 1; fi\n'
             'done\n'
@@ -2452,13 +2456,14 @@ def _refresh_execution_evidence(data):
             produce_reference(process)
             _bind_performance_execution(data, reference, process.pid)
 
+        (root / f"baseline-{reference['run_id']}.memory-complete").unlink(missing_ok=True)
         reference["execution"] = execute(
             shlex.split(reference["command"]),
             cwd=cwd,
             evidence_root=root,
             execution_id=f"baseline-{reference['run_id']}",
             acceptance_run_id="baseline-registry",
-            environment=environment,
+            environment={**environment, "FIXTURE_EVIDENCE_ROOT": str(root), "FIXTURE_EXECUTION_ID": f"baseline-{reference['run_id']}"},
             **_source_identity(data),
             on_spawn=start_reference,
             on_complete=complete_reference,
@@ -2498,6 +2503,7 @@ def _refresh_execution_evidence(data):
             run_manifest = next(item for item in data["install_manifests"] if item["id"] == run["install_manifest_id"])
             run_cwd = Path(run_manifest["root"]) if run["command"] == SOURCE4_COMMAND and Path(run_manifest["root"]).is_dir() else cwd
             run_environment = dict(environment)
+            run_environment.update(FIXTURE_EVIDENCE_ROOT=str(root), FIXTURE_EXECUTION_ID=f"run-{run['run_id']}")
             if run["command"] == SOURCE4_COMMAND and Path(run_manifest["root"]).is_dir():
                 run_environment["PATH"] = f"{run_manifest['root']}/usr/local/bin:/usr/bin:/bin"
             if run["kind"] == "stress":
@@ -2541,6 +2547,7 @@ def _refresh_execution_evidence(data):
                     if run["command"] == SOURCE4_COMMAND:
                         _refresh_source4_stage_evidence(data, target_run=run, force=True)
 
+                (root / f"run-{run['run_id']}.memory-complete").unlink(missing_ok=True)
                 run["execution"] = execute(
                     shlex.split(run["command"]),
                     cwd=run_cwd,
@@ -3620,6 +3627,7 @@ def _refresh_profiler_platforms(data):
                     "production={\n"
                     "    'execution_id':value('--workload-execution-id'),\n"
                     "    'process_id':value('--pid'),\n"
+                    "    'process_start_ticks':int(value('--process-start-ticks')),\n"
                     "    'device_id':value('--device'),\n"
                     "    'producer_execution_id':value('--producer-execution-id'),\n"
                     "    'version_execution_id':value('--version-execution-id'),\n"
@@ -11353,6 +11361,149 @@ def test_latency_percentiles_are_recomputed():
         validate_ledger(data)
 
 
+def _memory_lifetime_fixture(tmp_path, style):
+    identity = {
+        "name": "fixture-memory", "version": "1", "format": MEMORY_PROFILER_FORMAT,
+        "path": "/usr/bin/python3", "digest": profiler_file_digest("/usr/bin/python3"),
+        "producer_kind": "validator-fixture", "approved_by": ["test", "reviewer-b"],
+    }
+    output_path = tmp_path / f"{style}-memory.json"
+    production = {
+        "execution_id": "run", "process_id": "20", "process_start_ticks": 222,
+        "device_id": "GPU-test", "producer_execution_id": "memory-producer",
+        "version_execution_id": "memory-version", "capture_execution_id": "memory-capture",
+        "output_path": str(output_path), "sampling_interval_ns": 1_000_000_000,
+    }
+    producer = {
+        "invocation": {
+            "execution_id": "memory-producer", "started_monotonic_ns": 150,
+            "executable_path": identity["path"], "executable_digest": identity["digest"],
+            "argv": memory_profiler_argv(identity, production),
+        },
+        "terminal": {"ended_monotonic_ns": 900},
+    }
+    producer_record = {"execution_id": "memory-producer", "validated": producer}
+    capture_record = {"execution_id": "memory-capture", "validated": {}}
+    binding = {
+        "producer_execution": producer_record, "output_capture": capture_record,
+        "output_path": str(output_path), "output_digest": DIGEST,
+    }
+    terminal = {
+        "ended_monotonic_ns": 1000, "process_exit_monotonic_ns": 800 if style == "direct" else 950,
+        "process_id": 20 if style == "direct" else 10,
+        "process_start_ticks": 222 if style == "direct" else 111,
+        "process_started_monotonic_ns": 100 if style == "direct" else 90,
+        "execution_supervision_observation": None,
+    }
+    if style == "wrapped":
+        terminal["execution_supervision_observation"] = {
+            "workload_pid": 20, "workload_process_start_ticks": 222,
+            "workload_started_monotonic_ns": 100, "workload_exit_observed_monotonic_ns": 800,
+        }
+    execution = {
+        "invocation": {"execution_backend": "oci" if style == "oci" else "host", "started_monotonic_ns": 0},
+        "terminal": terminal,
+    }
+    run = {
+        "run_id": f"{style}-run", "acceptance_run_id": "acceptance", "evidence_root": str(tmp_path),
+        "execution": {"execution_id": "run", "acceptance_run_id": "acceptance"},
+        "performance": {"memory_profiler": binding, "profiler_digest": DIGEST},
+    }
+    if style in {"attach", "oci"}:
+        run["workload_gpu_activity"] = {
+            "process_id": 20, "device": {"uuid": "GPU-test"},
+            "workload_process": {
+                "process_start_ticks": 222, "started_monotonic_ns": 100,
+                "exit_observed_monotonic_ns": 800,
+            },
+        }
+    profiler = {
+        "evidence_path": output_path.name, "tool": identity["name"], "version": identity["version"],
+        "format": identity["format"], "protocol": copy.deepcopy(MEMORY_PROFILER_PROTOCOL),
+        "production": production,
+        "activities": [{"process_id": "20", "device_id": "GPU-test", "kind": "compute"}],
+        "observations": [
+            {
+                "timestamp_ns": timestamp, "process_id": "20", "device_id": "GPU-test",
+                "peak_host_bytes": 100, "peak_device_bytes": 100,
+                "retained_host_bytes": 100, "retained_device_bytes": 100,
+            }
+            for timestamp in (200, 300)
+        ],
+    }
+    platform = {
+        "device": {"uuid": "GPU-test"},
+        "memory_profiler": {
+            **identity,
+            "version_execution": {
+                "execution_id": "memory-version", "parent_execution_id": "driver",
+                "acceptance_run_id": "acceptance",
+            },
+        },
+    }
+    return run, execution, platform, profiler, producer
+
+
+def _check_memory_lifetime_fixture(context):
+    run, execution, platform, profiler, _ = context
+    _check_memory_production(profiler, _profiler_consumers(profiler, run["run_id"]), run, execution, platform)
+
+
+@pytest.mark.parametrize("style", ["direct", "wrapped", "attach", "oci"])
+def test_memory_evidence_binds_target_generation_and_observed_exit(tmp_path, monkeypatch, style):
+    monkeypatch.setattr(parity_module, "_check_execution", lambda record, *args, **kwargs: record["execution"]["validated"])
+    monkeypatch.setattr(parity_module, "_check_profiler_output_capture", lambda *args: None)
+    monkeypatch.setattr(parity_module, "_check_profiler_version", lambda *args: None)
+    context = _memory_lifetime_fixture(tmp_path, style)
+    _check_memory_lifetime_fixture(context)
+
+
+@pytest.mark.parametrize("style", ["direct", "wrapped", "attach", "oci"])
+@pytest.mark.parametrize("attack,message", [
+    ("pid-reuse", "memory profiler production identity mismatch"),
+    ("stale-argv-generation", "memory profiler argv mismatch"),
+    ("late-producer", "memory profiler producer outside target lifetime"),
+    ("sample-after-target-exit", "memory profiler observation outside target lifetime"),
+])
+def test_memory_evidence_rejects_pid_reuse_and_wrapper_lifetime_samples(tmp_path, monkeypatch, style, attack, message):
+    monkeypatch.setattr(parity_module, "_check_execution", lambda record, *args, **kwargs: record["execution"]["validated"])
+    monkeypatch.setattr(parity_module, "_check_profiler_output_capture", lambda *args: None)
+    monkeypatch.setattr(parity_module, "_check_profiler_version", lambda *args: None)
+    context = _memory_lifetime_fixture(tmp_path, style)
+    run, _, _, profiler, producer = context
+    if attack == "pid-reuse":
+        profiler["production"]["process_start_ticks"] += 1
+    elif attack == "stale-argv-generation":
+        argv = producer["invocation"]["argv"]
+        index = argv.index("--process-start-ticks") + 1
+        argv[index] = str(int(argv[index]) + 1)
+    elif attack == "late-producer":
+        producer["invocation"]["started_monotonic_ns"] = 850
+        for observation, timestamp in zip(profiler["observations"], (860, 870)):
+            observation["timestamp_ns"] = timestamp
+    else:
+        profiler["observations"][-1]["timestamp_ns"] = 850
+    with pytest.raises(ParityError, match=message):
+        _check_memory_lifetime_fixture(context)
+
+
+@pytest.mark.parametrize("style", ["direct", "wrapped", "attach", "oci"])
+def test_memory_evidence_requires_target_exit_observation(tmp_path, monkeypatch, style):
+    monkeypatch.setattr(parity_module, "_check_execution", lambda record, *args, **kwargs: record["execution"]["validated"])
+    monkeypatch.setattr(parity_module, "_check_profiler_output_capture", lambda *args: None)
+    monkeypatch.setattr(parity_module, "_check_profiler_version", lambda *args: None)
+    context = _memory_lifetime_fixture(tmp_path, style)
+    run, execution, _, _, _ = context
+    if style == "direct":
+        execution["terminal"]["process_exit_monotonic_ns"] = None
+    elif style == "wrapped":
+        execution["terminal"]["execution_supervision_observation"]["workload_exit_observed_monotonic_ns"] = None
+    else:
+        run["workload_gpu_activity"]["workload_process"]["exit_observed_monotonic_ns"] = None
+    with pytest.raises(ParityError, match="memory profiler target exit observation missing"):
+        _check_memory_lifetime_fixture(context)
+
+
 def test_memory_profiler_requires_authenticated_workload_identity():
     data = ledger()
     set_performance_required(data)
@@ -16797,7 +16948,7 @@ def test_execution_source_identity_mismatch_is_rejected():
         validate_ledger(data, full_parity=True)
 
 
-def _nvidia_activity_fixture(root):
+def _nvidia_activity_fixture(root, live_observation=True):
     device = {
         "uuid": "GPU-01234567-89ab-cdef-0123-456789abcdef",
         "pci_bdf": "0000:01:00.0",
@@ -16816,8 +16967,8 @@ def _nvidia_activity_fixture(root):
         "    raise SystemExit(0)\n"
         "output=arguments[arguments.index('--output-file')+1]\n"
         "target=arguments[arguments.index('--')+1:]\n"
+        "process=subprocess.Popen(target,close_fds=False)\n"
         "started=time.monotonic_ns()\n"
-        "process=subprocess.Popen(target)\n"
         "operation_start=time.monotonic_ns()\n"
         "result=process.wait()\n"
         "operation_end=time.monotonic_ns()\n"
@@ -16829,17 +16980,40 @@ def _nvidia_activity_fixture(root):
     )
     runner.chmod(0o755)
     output = root / "nvidia-activity.json"
-    target = ["/bin/sh", "-c", "printf nvidia-workload"]
+    target = ["/bin/sh", "-c", "sleep 0.2; printf nvidia-workload"]
     result_digest = _digest({"test": DIGEST})
     process_observation_path = root / "nvidia-workload-process.json"
+    observation = {}
+
+    def start_observation(process):
+        terminal_path = root / f"{hashlib.sha256(b'nvidia-workload').hexdigest()[:24]}.terminal.json"
+        invocation_path = root / f"{hashlib.sha256(b'nvidia-workload').hexdigest()[:24]}.invocation.json"
+        invocation = json.loads(invocation_path.read_text())
+        actual_argv = invocation["workload_execution_image"]["actual_argv"]
+        code = _direct_workload_process_observation_code(
+            "nvidia-workload", target, actual_argv, invocation["workload_exec_observation_path"],
+            str(output), result_digest, str(terminal_path), "cupti-activity-json-v1",
+        )
+
+        def monitor():
+            observation["record"] = execute(
+                ["/usr/bin/python3", "-I", "-S", "-B", "-c", code], cwd=root, evidence_root=root,
+                execution_id="nvidia-workload-process-observation", acceptance_run_id="production-test",
+                parent_execution_id="nvidia-workload", environment=_runtime_probe_environment(),
+            )
+
+        observation["thread"] = threading.Thread(target=monitor)
+        observation["thread"].start()
 
     def observe_workload(process):
         document = json.loads(output.read_text())
+        invocation_path = root / f"{hashlib.sha256(b'nvidia-workload').hexdigest()[:24]}.invocation.json"
+        actual_argv = json.loads(invocation_path.read_text())["workload_execution_image"]["actual_argv"]
         observation = {
             "execution_id": "nvidia-workload",
             "process_id": document["metadata"]["pid"],
             "parent_process_id": process.pid,
-            "argv": target,
+            "argv": actual_argv,
             "host": document["metadata"]["hostname"],
             "host_id": document["metadata"]["machine_id"],
             "observation_kind": "direct-profiler-child",
@@ -16872,8 +17046,15 @@ def _nvidia_activity_fixture(root):
         acceptance_run_id="production-test",
         parent_execution_id="driver",
         environment={"PATH": "/usr/bin:/bin"},
-        on_complete=observe_workload,
+        on_spawn=start_observation if live_observation else None,
+        on_complete=None if live_observation else observe_workload,
     )
+    if live_observation:
+        observation["thread"].join()
+        observation_terminal = json.loads(Path(observation["record"]["terminal_path"]).read_text())
+        if observation["record"]["exit_code"] != 0:
+            raise RuntimeError(Path(observation_terminal["stderr_path"]).read_text())
+        process_observation_path = Path(observation_terminal["stdout_path"])
     document = json.loads(output.read_text())
     host = document["metadata"]["hostname"]
     host_id = document["metadata"]["machine_id"]
@@ -16894,6 +17075,8 @@ def _nvidia_activity_fixture(root):
         "workload_process_observation": _host_observation_reference(process_observation_path),
         "records": records,
     }
+    if live_observation:
+        activity["workload_process_observation_execution"] = observation["record"]
     run = {
         "run_id": "nvidia-production-run",
         "backend": "nvidia",
@@ -16906,6 +17089,77 @@ def _nvidia_activity_fixture(root):
     }
     platform = {"id": "nvidia-test", "backend": "nvidia", "device": device, "host": host, "host_id": host_id, "workload_profiler": {**identity, "version_execution": version_execution}}
     return run, platform
+
+
+def test_direct_cupti_requires_runner_authenticated_live_process_observation(tmp_path):
+    run, platform = _nvidia_activity_fixture(tmp_path)
+    data = {"evaluation_platforms": [platform], "components": [{"node_type": "leaf", "children": [], "validation_runs": [run]}]}
+    _check_workload_gpu_activity(data)
+    activity = run["workload_gpu_activity"]
+    observation_record = activity["workload_process_observation_execution"]
+    observation_path = Path(activity["workload_process_observation"]["path"])
+    terminal_path = Path(observation_record["terminal_path"])
+    original_process_bytes = observation_path.read_bytes()
+    original_process_times = observation_path.stat().st_atime_ns, observation_path.stat().st_mtime_ns
+    original_terminal_bytes = terminal_path.read_bytes()
+    original_terminal_digest = observation_record["terminal_digest"]
+    original_process = copy.deepcopy(activity["workload_process"])
+    original_reference = copy.deepcopy(activity["workload_process_observation"])
+
+    missing = copy.deepcopy(data)
+    missing["components"][0]["validation_runs"][0]["workload_gpu_activity"].pop("workload_process_observation_execution")
+    with pytest.raises(ParityError, match="missing workload process observation execution"):
+        _check_workload_gpu_activity(missing)
+
+    def assert_rejected(mutator, message):
+        process = copy.deepcopy(original_process)
+        mutator(process)
+        observation_path.write_bytes(json.dumps(process, sort_keys=True, separators=(",", ":")).encode())
+        os.utime(observation_path, ns=original_process_times)
+        terminal = json.loads(original_terminal_bytes)
+        terminal["stdout_digest"] = profiler_file_digest(observation_path)
+        terminal["record_digest"] = canonical_digest({key: value for key, value in terminal.items() if key != "record_digest"})
+        terminal_path.write_text(json.dumps(terminal, sort_keys=True, separators=(",", ":")) + "\n")
+        observation_record["terminal_digest"] = profiler_file_digest(terminal_path)
+        activity["workload_process"] = process
+        activity["workload_process_observation"] = _host_observation_reference(observation_path)
+        try:
+            with pytest.raises(ParityError, match=message):
+                _check_workload_gpu_activity(data)
+        finally:
+            observation_path.write_bytes(original_process_bytes)
+            os.utime(observation_path, ns=original_process_times)
+            terminal_path.write_bytes(original_terminal_bytes)
+            observation_record["terminal_digest"] = original_terminal_digest
+            activity["workload_process"] = copy.deepcopy(original_process)
+            activity["workload_process_observation"] = copy.deepcopy(original_reference)
+
+    assert_rejected(lambda process: process.pop("process_start_ticks"), "direct workload process start-tick evidence mismatch")
+    assert_rejected(lambda process: process.__setitem__("process_start_ticks", process["process_start_ticks"] + 1), "workload sealed-exec start-tick mismatch")
+
+    def wrong_ancestry(process):
+        root_pid = json.loads(Path(run["execution"]["terminal_path"]).read_text())["execution_supervision_observation"]["root_profiler_pid"]
+        process["parent_process_id"] = root_pid + 1
+        process["ancestor_process_ids"] = [root_pid + 1]
+
+    assert_rejected(wrong_ancestry, "workload direct-child ancestry mismatch")
+    assert_rejected(
+        lambda process: process.__setitem__("observed_monotonic_ns", process["exit_observed_monotonic_ns"] + 1),
+        "direct workload process observed live lifetime mismatch",
+    )
+    schema = json.loads((Path(__file__).resolve().parents[2] / "docs/design/rocm-parity.schema.json").read_text())
+    activity_schema = schema["$defs"]["validation_run"]["properties"]["workload_gpu_activity"]
+    assert "workload_process_observation_execution" in activity_schema["required"]
+    assert "process_start_ticks" in activity_schema["properties"]["workload_process"]["required"]
+
+
+def test_direct_cupti_on_complete_only_observation_is_rejected(tmp_path):
+    run, platform = _nvidia_activity_fixture(tmp_path, live_observation=False)
+    data = {"evaluation_platforms": [platform], "components": [{"node_type": "leaf", "children": [], "validation_runs": [run]}]}
+    assert "workload_process_observation_execution" not in run["workload_gpu_activity"]
+    assert "process_start_ticks" not in run["workload_gpu_activity"]["workload_process"]
+    with pytest.raises(ParityError, match="missing workload process observation execution"):
+        _check_workload_gpu_activity(data)
 
 
 def test_cupti_d2d_requires_both_selected_device_endpoints():
@@ -18283,6 +18537,31 @@ def _simulate_mounted_execution(record, target):
     return _rewrite_execution_envelopes(record, common_mutator=mutate)
 
 
+def _simulate_bare_mounted_execution(record, name, resolved_logical_path, exec_path, logical_cwd=None):
+    _simulate_mounted_execution(record, resolved_logical_path)
+
+    def mutate(document):
+        document["argv"][0] = name
+        document["command"] = shlex.join(document["argv"])
+        document["container_argv"] = list(document["argv"])
+        document["container_command"] = document["command"]
+        document["launch_argv"][0] = name
+        if logical_cwd is not None:
+            document["cwd"] = logical_cwd
+        image = document["execution_image"]
+        image["logical_argv"][0] = name
+        image["logical_argv0"] = name
+        image["actual_argv"][0] = name
+        image["actual_argv0"] = name
+        image["images"][0]["source"]["exec_path"] = exec_path
+        image["final_process_image"]["exec_path"] = exec_path
+        observation = document.get("process_image_observation")
+        if observation is not None:
+            observation["expected"]["exec_path"] = exec_path
+
+    return _rewrite_execution_envelopes(record, common_mutator=mutate)
+
+
 def test_oci_host_tool_does_not_resolve_through_container_mounts(tmp_path):
     empty = tmp_path / "empty-mount"
     empty.mkdir()
@@ -18349,6 +18628,133 @@ def test_oci_sealed_directory_mount_resolves_physical_source_identity(tmp_path):
     evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
     source = evidence["invocation"]["execution_image"]["images"][0]["source"]
     assert source["device"] == (sealed / "sh").stat().st_dev and source["inode"] == (sealed / "sh").stat().st_ino
+
+
+def test_oci_bare_path_executable_uses_mounted_source_not_host_decoy(tmp_path):
+    mounted = tmp_path / "mounted-bin"
+    mounted.mkdir()
+    shutil.copy2("/bin/sh", mounted / "sh")
+    mount = _directory_mount(mounted, "/bin")
+    record = execute(
+        [str(mounted / "sh"), "-c", "printf bare-mounted-ok"], cwd=tmp_path, evidence_root=tmp_path,
+        execution_id="bare-mounted-shell", acceptance_run_id="acceptance", parent_execution_id="driver",
+        environment={"PATH": "/bin:/usr/bin"}, execution_backend="oci",
+        image_manifest_digest="sha256:" + "1" * 64, image_config_digest="sha256:" + "2" * 64,
+        mounts=[mount],
+    )
+    record = _simulate_bare_mounted_execution(record, "sh", "/bin/sh", "/bin/sh")
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    source = evidence["invocation"]["execution_image"]["images"][0]["source"]
+    assert source["inode"] == (mounted / "sh").stat().st_ino != Path("/bin/sh").stat().st_ino
+    assert source["exec_path"] == "/bin/sh"
+    originals = {
+        kind: (Path(record[f"{kind}_path"]).read_bytes(), record[f"{kind}_digest"])
+        for kind in ("invocation", "terminal")
+    }
+    host = Path("/bin/sh").stat()
+
+    def substitute_host(document):
+        image_source = document["execution_image"]["images"][0]["source"]
+        image_source["device"] = host.st_dev
+        image_source["inode"] = host.st_ino
+        image_source["mode"] = stat.S_IMODE(host.st_mode)
+
+    _rewrite_execution_envelopes(record, common_mutator=substitute_host)
+    with pytest.raises(ValueError, match="sealed execution image 0 source filesystem identity mismatch"):
+        validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    _restore_execution(record, originals)
+    _rewrite_execution_envelopes(record, common_mutator=lambda document: document["mounts"][0].__setitem__("source_digest", DIGEST))
+    with pytest.raises(ValueError, match="sealed mount source identity mismatch"):
+        validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    _restore_execution(record, originals)
+    validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+
+
+@pytest.mark.parametrize("path_entry,relative_executable,expected_exec_path", [
+    ("", "sh", "./sh"),
+    ("bin", "bin/sh", "bin/sh"),
+], ids=["empty-path-entry", "relative-path-entry"])
+def test_oci_bare_path_entries_resolve_from_container_working_directory(tmp_path, path_entry, relative_executable, expected_exec_path):
+    mounted = tmp_path / "mounted-work"
+    (mounted / "bin").mkdir(parents=True)
+    shutil.copy2("/bin/sh", mounted / "sh")
+    shutil.copy2("/bin/sh", mounted / "bin" / "sh")
+    sibling = tmp_path / "sibling"
+    sibling.mkdir()
+    shutil.copy2("/usr/bin/false", sibling / "sh")
+    mounts = [_directory_mount(mounted, "/work"), _directory_mount(sibling, "/work/b")]
+    evidence_root = tmp_path / "evidence"
+    record = execute(
+        [str(mounted / relative_executable), "-c", "printf cwd-mounted-ok"], cwd=mounted, evidence_root=evidence_root,
+        execution_id=f"cwd-mounted-{expected_exec_path.replace('/', '-')}", acceptance_run_id="acceptance", parent_execution_id="driver",
+        environment={"PATH": f"{path_entry}:/usr/bin"}, execution_backend="oci",
+        image_manifest_digest="sha256:" + "1" * 64, image_config_digest="sha256:" + "2" * 64,
+        mounts=mounts,
+    )
+    resolved_logical = "/work/" + relative_executable
+    record = _simulate_bare_mounted_execution(record, "sh", resolved_logical, expected_exec_path, logical_cwd="/work")
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    invocation = evidence["invocation"]
+    source = invocation["execution_image"]["images"][0]["source"]
+    assert source["path"] == resolved_logical and source["exec_path"] == expected_exec_path
+    assert source["inode"] == (mounted / relative_executable).stat().st_ino
+    assert source["digest"] != profiler_file_digest(sibling / "sh")
+
+
+def test_oci_mounted_libseccomp_uses_invocation_aware_physical_identity(tmp_path):
+    policy = execution_module._prepare_seccomp_policy()
+    try:
+        expected_library = copy.deepcopy(policy.evidence["library"])
+    finally:
+        policy.release()
+    host_library = Path(expected_library["path"])
+    mounted = tmp_path / "libseccomp-copy.so"
+    shutil.copy2(host_library, mounted)
+    assert mounted.stat().st_ino != host_library.stat().st_ino
+    mount = _file_mount(mounted, str(host_library), host_library)
+    record = execute(
+        ["/bin/true"], cwd=tmp_path, evidence_root=tmp_path, execution_id="mounted-libseccomp",
+        acceptance_run_id="acceptance", parent_execution_id="driver", environment={"PATH": "/usr/bin:/bin"},
+        execution_backend="oci", image_manifest_digest="sha256:" + "1" * 64,
+        image_config_digest="sha256:" + "2" * 64, mounts=[mount], container_command=["/bin/true"],
+    )
+    evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    assert evidence["invocation"]["syscall_policy"]["library"]["digest"] == expected_library["digest"]
+    originals = {
+        kind: (Path(record[f"{kind}_path"]).read_bytes(), record[f"{kind}_digest"])
+        for kind in ("invocation", "terminal")
+    }
+    wrong_bytes = tmp_path / "libseccomp-wrong.so"
+    shutil.copy2(host_library, wrong_bytes)
+    with wrong_bytes.open("r+b") as stream:
+        stream.seek(-1, os.SEEK_END)
+        final = stream.read(1)
+        stream.seek(-1, os.SEEK_END)
+        stream.write(bytes([final[0] ^ 1]))
+
+    def substitute_wrong_bytes(document):
+        document["mounts"][0]["source"] = str(wrong_bytes)
+        document["mounts"][0]["source_digest"] = profiler_file_digest(wrong_bytes)
+
+    _rewrite_execution_envelopes(record, common_mutator=substitute_wrong_bytes)
+    with pytest.raises(ValueError, match="libseccomp path/digest mismatch"):
+        validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    _restore_execution(record, originals)
+    other_mount = tmp_path / "other-libseccomp.so"
+    shutil.copy2(host_library, other_mount)
+    wrong_logical = "/wrong/libseccomp.so.2"
+
+    def retarget_policy(document):
+        document["mounts"].append(_file_mount(other_mount, wrong_logical, host_library))
+        policy_evidence = document["syscall_policy"]
+        policy_evidence["library"]["path"] = wrong_logical
+        policy_evidence["policy_digest"] = canonical_digest({key: value for key, value in policy_evidence.items() if key != "policy_digest"})
+
+    _rewrite_execution_envelopes(record, common_mutator=retarget_policy)
+    with pytest.raises(ValueError, match="libseccomp loaded path mismatch"):
+        validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
+    _restore_execution(record, originals)
+    validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
 
 
 def test_oci_mount_resolution_uses_longest_canonical_target(tmp_path):
@@ -18913,6 +19319,69 @@ def test_workload_exit_status_accepts_bare_bracketed_and_core_suffix(tmp_path, l
     trace = tmp_path / "exit.strace"
     trace.write_text("[pid 999] +++ exited with 0 +++\n" + line + "\n")
     assert execution_module._workload_exit_status(str(trace), 321) == expected
+
+
+@pytest.mark.parametrize("target_status,profiler_status", [(0, 1), (7, 0)], ids=["profiler-fails", "target-fails"])
+def test_wrapped_profiler_status_is_independent_of_target_status(tmp_path, target_status, profiler_status):
+    root = tmp_path / f"target-{target_status}-profiler-{profiler_status}"
+    root.mkdir()
+    profiler = root / "fixture-profiler"
+    profiler.write_text(
+        "#!/usr/bin/python3\n"
+        "import json,os,subprocess,sys\n"
+        "from pathlib import Path\n"
+        "arguments=sys.argv[1:]\n"
+        "output=arguments[arguments.index('--output-file')+1]\n"
+        "target=arguments[arguments.index('--')+1:]\n"
+        "process=subprocess.Popen(target,close_fds=False)\n"
+        "process.wait()\n"
+        "Path(output).write_text(json.dumps({'profiler':'complete'}))\n"
+        "raise SystemExit(int(os.environ['FIXTURE_PROFILER_STATUS']))\n"
+    )
+    profiler.chmod(0o755)
+    target = root / "fixture-target"
+    target.write_text(f"#!/bin/sh\nsleep 0.2\nexit {target_status}\n")
+    target.chmod(0o755)
+    execution_id = f"wrapped-status-{target_status}-{profiler_status}"
+    capture_id = execution_id + "-capture"
+    output = root / "activity.json"
+    common = {
+        "cwd": root, "evidence_root": root, "execution_id": execution_id,
+        "capture_execution_id": capture_id, "acceptance_run_id": "acceptance",
+        "parent_execution_id": "driver", "environment": {"PATH": "/usr/bin:/bin", "FIXTURE_PROFILER_STATUS": str(profiler_status)},
+    }
+    if profiler_status:
+        with pytest.raises(RuntimeError, match=f"workload profiler {execution_id} exited {profiler_status}"):
+            execute_workload_profiler([str(profiler), "--output-file", str(output), "--", str(target)], output, **common)
+        terminal_path = root / f"{hashlib.sha256(execution_id.encode()).hexdigest()[:24]}.terminal.json"
+        terminal = json.loads(terminal_path.read_text())
+        assert terminal["exit_code"] == profiler_status
+        assert not (root / f"{hashlib.sha256(capture_id.encode()).hexdigest()[:24]}.terminal.json").exists()
+        return
+    profile, capture = execute_workload_profiler([str(profiler), "--output-file", str(output), "--", str(target)], output, **common)
+    assert profile["exit_code"] == 0 and capture["exit_code"] == 0
+    supervision = json.loads(Path(profile["terminal_path"]).read_text())["execution_supervision_observation"]
+    assert supervision["root_profiler_exit_code"] == 0
+    assert supervision["workload_exit_code"] == target_status
+    assert supervision["root_profiler_pid"] != supervision["workload_pid"]
+    assert supervision["root_profiler_process_start_ticks"] > 0 and supervision["workload_process_start_ticks"] > 0
+    evidence = validate_execution_record(profile, acceptance_run_id="acceptance", parent_execution_id="driver")
+    trace_path = Path(evidence["invocation"]["execution_supervisor"]["path"])
+    original_trace = trace_path.read_text()
+    root_pid = supervision["root_profiler_pid"]
+    root_exit = re.compile(rf"^(?:\[pid {root_pid}\]|{root_pid}) .*\+\+\+ (?:exited|killed) .*\+\+\+$")
+    assert any(root_exit.match(line) for line in original_trace.splitlines())
+    try:
+        trace_path.write_text("\n".join(line for line in original_trace.splitlines() if not root_exit.match(line)) + "\n")
+        with pytest.raises(ValueError, match="missing or forged root profiler exit record"):
+            validate_execution_record(profile, acceptance_run_id="acceptance", parent_execution_id="driver")
+        forged = re.sub(rf"(\[pid {root_pid}\] \+\+\+ exited with |^{root_pid} \+\+\+ exited with )0( \+\+\+)$", rf"\g<1>{target_status}\2", original_trace, flags=re.MULTILINE)
+        assert forged != original_trace
+        trace_path.write_text(forged)
+        with pytest.raises(ValueError, match="missing or forged root profiler exit record"):
+            validate_execution_record(profile, acceptance_run_id="acceptance", parent_execution_id="driver")
+    finally:
+        trace_path.write_text(original_trace)
 
 
 def test_execution_supervision_retains_delayed_abort_evidence(tmp_path):
@@ -27038,6 +27507,10 @@ def test_oci_workload_observation_rejects_missing_posthoc_stale_and_invalid_evid
             document[field] = value
             if field == "environment":
                 document["environment_digest"] = canonical_digest(value)
+                document["execution_image"]["actual_environment"] = copy.deepcopy(value)
+                document["execution_image"]["actual_environment_digest"] = canonical_digest(value)
+                document["launch_environment"] = copy.deepcopy(value)
+                document["launch_environment_digest"] = canonical_digest(value)
             document["record_digest"] = _digest({key: item for key, item in document.items() if key != "record_digest"})
             path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
             observation_record[f"{kind}_digest"] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()

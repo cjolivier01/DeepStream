@@ -489,9 +489,27 @@ def _check_memory_production(
     expected_process = str(activity["process_id"]) if activity is not None else str(workload_process)
     expected_device = (activity or {}).get("device", {}).get("uuid") or platform.get("device", {}).get("uuid")
     _fail(expected_device is not None, f"memory profiler target device missing for {run_id}")
+    if activity is not None:
+        target = activity.get("workload_process") or {}
+        expected_start_ticks = target.get("process_start_ticks")
+        target_started = target.get("started_monotonic_ns")
+        target_exit = target.get("exit_observed_monotonic_ns")
+    elif supervision.get("workload_pid") is not None:
+        expected_start_ticks = supervision.get("workload_process_start_ticks")
+        target_started = supervision.get("workload_started_monotonic_ns")
+        target_exit = supervision.get("workload_exit_observed_monotonic_ns")
+    else:
+        _fail(expected_process == str(execution["terminal"]["process_id"]), f"memory profiler direct process identity mismatch for {run_id}")
+        expected_start_ticks = execution["terminal"].get("process_start_ticks")
+        target_started = execution["terminal"].get("process_started_monotonic_ns")
+        target_exit = execution["terminal"].get("process_exit_monotonic_ns")
+    _fail(isinstance(expected_start_ticks, int) and not isinstance(expected_start_ticks, bool) and expected_start_ticks > 0, f"memory profiler target process generation missing for {run_id}")
+    _fail(isinstance(target_started, int) and not isinstance(target_started, bool), f"memory profiler target start missing for {run_id}")
+    _fail(isinstance(target_exit, int) and not isinstance(target_exit, bool) and target_started <= target_exit, f"memory profiler target exit observation missing for {run_id}")
     _fail(
         production.get("execution_id") == run["execution"]["execution_id"]
         and production.get("process_id") == expected_process
+        and production.get("process_start_ticks") == expected_start_ticks
         and production.get("device_id") == expected_device,
         f"memory profiler production identity mismatch for {run_id}",
     )
@@ -510,14 +528,12 @@ def _check_memory_production(
     _fail(Path(producer["invocation"]["executable_path"]).resolve() == Path(identity["path"]).resolve() and producer["invocation"]["executable_digest"] == identity["digest"], f"memory profiler executable mismatch for {run_id}")
     _fail(producer["invocation"]["argv"] == memory_profiler_argv(identity, production), f"memory profiler argv mismatch for {run_id}")
     _fail(execution["invocation"]["started_monotonic_ns"] <= producer["invocation"]["started_monotonic_ns"] and producer["terminal"]["ended_monotonic_ns"] <= execution["terminal"]["ended_monotonic_ns"], f"memory profiler execution outside workload interval for {run_id}")
-    if execution["invocation"]["execution_backend"] == "host":
-        _fail(producer["invocation"]["started_monotonic_ns"] <= execution["terminal"]["process_exit_monotonic_ns"], f"memory profiler started after workload exit for {run_id}")
+    _fail(target_started <= producer["invocation"]["started_monotonic_ns"] <= target_exit, f"memory profiler producer outside target lifetime for {run_id}")
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for observation in profiler["observations"]:
         timestamp = observation["timestamp_ns"]
         _fail(producer["invocation"]["started_monotonic_ns"] <= timestamp <= producer["terminal"]["ended_monotonic_ns"], f"memory profiler observation outside producer interval for {run_id}")
-        if execution["invocation"]["execution_backend"] == "host":
-            _fail(timestamp <= execution["terminal"]["process_exit_monotonic_ns"], f"memory profiler observation after workload exit for {run_id}")
+        _fail(target_started <= timestamp <= target_exit, f"memory profiler observation outside target lifetime for {run_id}: timestamp={timestamp} started={target_started} exit={target_exit}")
         grouped.setdefault((observation["process_id"], observation["device_id"]), []).append(observation)
     for observations in grouped.values():
         observations.sort(key=lambda observation: observation["timestamp_ns"])
@@ -1254,6 +1270,7 @@ def _workload_process_observation_code(execution_id: str, process_id: int, runne
         "stat=Path(f'/proc/{target_pid}/stat').read_text()\n"
         "fields=stat[stat.rfind(') ')+2:].split()\n"
         "start_ticks=int(fields[19])\n"
+        "observed=time.monotonic_ns()\n"
         "uptime=float(Path('/proc/uptime').read_text().split()[0])\n"
         "started=time.monotonic_ns()-round(uptime*1_000_000_000)+round(start_ticks*1_000_000_000/os.sysconf('SC_CLK_TCK'))\n"
         "argv=[os.fsdecode(value) for value in Path(f'/proc/{target_pid}/cmdline').read_bytes().split(b'\\0') if value]\n"
@@ -1272,9 +1289,13 @@ def _workload_process_observation_code(execution_id: str, process_id: int, runne
         "    try:\n"
         "        stat=Path(f'/proc/{target_pid}/stat').read_text()\n"
         "        fields=stat[stat.rfind(') ')+2:].split()\n"
+        "        if int(fields[19])!=start_ticks:\n"
+        "            raise RuntimeError('stale workload PID')\n"
         "        if fields[0]=='Z':\n"
+        "            exit_observed=time.monotonic_ns()\n"
         "            break\n"
-        "    except FileNotFoundError:\n"
+        "    except (FileNotFoundError,ProcessLookupError):\n"
+        "        exit_observed=time.monotonic_ns()\n"
         "        break\n"
         "    time.sleep(0.01)\n"
         "else:\n"
@@ -1283,18 +1304,24 @@ def _workload_process_observation_code(execution_id: str, process_id: int, runne
         "    try:\n"
         "        terminal=json.loads(Path(terminal_path).read_text())\n"
         "        break\n"
-        "    except FileNotFoundError:\n"
+        "    except (FileNotFoundError,ProcessLookupError):\n"
         "        time.sleep(0.01)\n"
         "else:\n"
         "    raise RuntimeError('missing worker terminal evidence')\n"
         "ended=terminal['process_exit_monotonic_ns']\n"
         "started=max(started,terminal['started_monotonic_ns'])\n"
-        "process={'execution_id':execution_id,'process_id':target_pid,'parent_process_id':parent_process_id,'ancestor_process_ids':ancestors,'argv':argv,'host':socket.gethostname(),'host_id':Path('/etc/machine-id').read_text().strip(),'observation_kind':'runner-descendant','started_monotonic_ns':started,'ended_monotonic_ns':ended,'result_digest':result_digest}\n"
+        "process={'execution_id':execution_id,'process_id':target_pid,'parent_process_id':parent_process_id,'ancestor_process_ids':ancestors,'argv':argv,'host':socket.gethostname(),'host_id':Path('/etc/machine-id').read_text().strip(),'observation_kind':'runner-descendant','process_start_ticks':start_ticks,'observed_monotonic_ns':observed,'exit_observed_monotonic_ns':exit_observed,'started_monotonic_ns':started,'ended_monotonic_ns':ended,'result_digest':result_digest}\n"
         "print(json.dumps(process,sort_keys=True,separators=(',',':')))\n"
     )
 
 
-def _direct_workload_process_observation_code(execution_id: str, workload_argv: list[str], actual_workload_argv: list[str], workload_exec_observation_path: str, trace_path: str, result_digest: str, terminal_path: str) -> str:
+def _direct_workload_process_observation_code(execution_id: str, workload_argv: list[str], actual_workload_argv: list[str], workload_exec_observation_path: str, trace_path: str, result_digest: str, terminal_path: str, profiler_format: str = "rocprofiler-sdk-json-v1") -> str:
+    if profiler_format == "rocprofiler-sdk-json-v1":
+        metadata_code = "metadata=document['rocprofiler-sdk-tool'][0]['metadata']"
+    elif profiler_format == "cupti-activity-json-v1":
+        metadata_code = "metadata=document['metadata']"
+    else:
+        raise ValueError(f"unsupported direct profiler format: {profiler_format}")
     return (
         "import json,os,socket,time\n"
         "from pathlib import Path\n"
@@ -1338,22 +1365,8 @@ def _direct_workload_process_observation_code(execution_id: str, workload_argv: 
         "    time.sleep(0.01)\n"
         "else:\n"
         "    raise RuntimeError('workload process observation timed out')\n"
-        "for _ in range(360000):\n"
-        "    try:\n"
-        "        document=json.loads(Path(trace_path).read_text())\n"
-        "        metadata=document['rocprofiler-sdk-tool'][0]['metadata']\n"
-        "        break\n"
-        "    except (FileNotFoundError,KeyError,ValueError,json.JSONDecodeError):\n"
-        "        time.sleep(0.01)\n"
-        "else:\n"
-        "    raise RuntimeError('missing profiler output for process observation')\n"
-        "if int(metadata['pid']) != target_pid:\n"
-        "    raise RuntimeError('live workload and profiler PID mismatch')\n"
         "parent_process_id=int(next(line.split()[1] for line in status.splitlines() if line.startswith('PPid:')))\n"
-        "fields=stat[stat.rfind(') ')+2:].split()\n"
-        "start_ticks=int(fields[19])\n"
         "observed=time.monotonic_ns()\n"
-        "argv=[os.fsdecode(value) for value in Path(f'/proc/{target_pid}/cmdline').read_bytes().split(b'\\0') if value]\n"
         "ancestors=[]\n"
         "seen={target_pid}\n"
         "current=parent_process_id\n"
@@ -1369,7 +1382,33 @@ def _direct_workload_process_observation_code(execution_id: str, workload_argv: 
         "    raise RuntimeError('live workload ancestry is too deep')\n"
         "uptime=float(Path('/proc/uptime').read_text().split()[0])\n"
         "started=time.monotonic_ns()-round(uptime*1_000_000_000)+round(start_ticks*1_000_000_000/os.sysconf('SC_CLK_TCK'))\n"
-        "process={'execution_id':execution_id,'process_id':target_pid,'parent_process_id':parent_process_id,'ancestor_process_ids':ancestors,'process_start_ticks':start_ticks,'observed_monotonic_ns':observed,'argv':argv,'host':socket.gethostname(),'host_id':Path('/etc/machine-id').read_text().strip(),'observation_kind':'direct-profiler-child','started_monotonic_ns':started,'ended_monotonic_ns':metadata['fini_time'],'result_digest':result_digest}\n"
+        "for _ in range(360000):\n"
+        "    try:\n"
+        "        current=Path(f'/proc/{target_pid}/stat').read_text()\n"
+        "        current_fields=current[current.rfind(') ')+2:].split()\n"
+        "        if int(current_fields[19])!=start_ticks:\n"
+        "            raise RuntimeError('stale live workload PID')\n"
+        "        if current_fields[0]=='Z':\n"
+        "            exit_observed=time.monotonic_ns()\n"
+        "            break\n"
+        "    except (FileNotFoundError,ProcessLookupError):\n"
+        "        exit_observed=time.monotonic_ns()\n"
+        "        break\n"
+        "    time.sleep(0.005)\n"
+        "else:\n"
+        "    raise RuntimeError('workload process did not exit')\n"
+        "for _ in range(360000):\n"
+        "    try:\n"
+        "        document=json.loads(Path(trace_path).read_text())\n"
+        f"        {metadata_code}\n"
+        "        break\n"
+        "    except (FileNotFoundError,KeyError,ValueError,json.JSONDecodeError):\n"
+        "        time.sleep(0.01)\n"
+        "else:\n"
+        "    raise RuntimeError('missing profiler output for process observation')\n"
+        "if int(metadata['pid']) != target_pid:\n"
+        "    raise RuntimeError('live workload and profiler PID mismatch')\n"
+        "process={'execution_id':execution_id,'process_id':target_pid,'parent_process_id':parent_process_id,'ancestor_process_ids':ancestors,'process_start_ticks':start_ticks,'observed_monotonic_ns':observed,'argv':argv,'host':socket.gethostname(),'host_id':Path('/etc/machine-id').read_text().strip(),'observation_kind':'direct-profiler-child','started_monotonic_ns':started,'exit_observed_monotonic_ns':exit_observed,'ended_monotonic_ns':metadata['fini_time'],'result_digest':result_digest}\n"
         "print(json.dumps(process,sort_keys=True,separators=(',',':')))\n"
     )
 
@@ -1442,7 +1481,7 @@ def _oci_workload_process_observation_code(execution_id: str, inspection_path: s
         "        if current_fields[0]=='Z':\n"
         "            exit_observed=time.monotonic_ns()\n"
         "            break\n"
-        "    except FileNotFoundError:\n"
+        "    except (FileNotFoundError,ProcessLookupError):\n"
         "        exit_observed=time.monotonic_ns()\n"
         "        break\n"
         "    time.sleep(0.005)\n"
@@ -1483,6 +1522,11 @@ def _check_workload_process_observation(run: dict[str, Any], activity: dict[str,
     _fail(Path(terminal["stdout_path"]) == Path(observation["path"]) and terminal["stdout_digest"] == observation["digest"], f"workload process observation output binding mismatch for {run_id}")
     _fail(invocation["started_wall_ns"] <= Path(observation["path"]).stat().st_mtime_ns <= terminal["ended_wall_ns"], f"workload process observation output freshness mismatch for {run_id}")
     _fail(execution["invocation"]["started_monotonic_ns"] <= invocation["started_monotonic_ns"] <= execution["terminal"]["process_exit_monotonic_ns"], f"workload process observation execution interval mismatch for {run_id}")
+    observed = process.get("observed_monotonic_ns")
+    exit_observed = process.get("exit_observed_monotonic_ns")
+    _fail(isinstance(process.get("process_start_ticks"), int) and not isinstance(process["process_start_ticks"], bool) and process["process_start_ticks"] > 0, f"workload process start-tick evidence mismatch for {run_id}")
+    _fail(isinstance(observed, int) and not isinstance(observed, bool) and invocation["started_monotonic_ns"] <= observed, f"workload process observation predates its execution for {run_id}")
+    _fail(isinstance(exit_observed, int) and not isinstance(exit_observed, bool) and observed < exit_observed <= terminal["ended_monotonic_ns"], f"workload process observed live lifetime mismatch for {run_id}")
 
 
 def _check_direct_workload_process_observation(run: dict[str, Any], activity: dict[str, Any], execution: dict[str, Any], process: dict[str, Any]) -> None:
@@ -1497,6 +1541,7 @@ def _check_direct_workload_process_observation(run: dict[str, Any], activity: di
     expected_code = _direct_workload_process_observation_code(
         run["execution"]["execution_id"], activity["workload_argv"], workload_image["actual_argv"],
         execution["invocation"]["workload_exec_observation_path"], activity["path"], activity["result_digest"], run["execution"]["terminal_path"],
+        activity["profiler"]["format"],
     )
     invocation = observation_execution["invocation"]
     terminal = observation_execution["terminal"]
@@ -1508,7 +1553,10 @@ def _check_direct_workload_process_observation(run: dict[str, Any], activity: di
     _fail(invocation["started_wall_ns"] <= Path(observation["path"]).stat().st_mtime_ns <= terminal["ended_wall_ns"], f"direct workload process observation output freshness mismatch for {run_id}")
     _fail(execution["invocation"]["started_monotonic_ns"] <= invocation["started_monotonic_ns"] <= execution["terminal"]["process_exit_monotonic_ns"], f"direct workload process observation execution interval mismatch for {run_id}")
     observed = process.get("observed_monotonic_ns")
+    exit_observed = process.get("exit_observed_monotonic_ns")
     _fail(isinstance(observed, int) and not isinstance(observed, bool) and observed >= invocation["started_monotonic_ns"], f"direct workload process observation predates its execution for {run_id}")
+    _fail(isinstance(exit_observed, int) and not isinstance(exit_observed, bool) and observed < exit_observed <= terminal["ended_monotonic_ns"], f"direct workload process observed live lifetime mismatch for {run_id}")
+    _fail(observed <= execution["terminal"]["process_exit_monotonic_ns"], f"direct workload process observation was fabricated after profiler exit for {run_id}")
     _fail(isinstance(process.get("process_start_ticks"), int) and not isinstance(process["process_start_ticks"], bool) and process["process_start_ticks"] > 0, f"direct workload process start-tick evidence mismatch for {run_id}")
 
 
@@ -1603,7 +1651,7 @@ def _check_workload_process(
     _fail(isinstance(workload_argv, list) and bool(workload_argv) and all(isinstance(argument, str) and argument for argument in workload_argv), f"workload argv missing for {run_id}")
     _fail(run["command"] == shlex.join(workload_argv), f"workload command/profiler target mismatch for {run_id}")
     actual_workload_argv = workload_argv
-    if direct and activity["profiler"]["format"] == "rocprofiler-sdk-json-v1":
+    if direct:
         workload_image = profiler_execution["invocation"].get("workload_execution_image")
         _fail(isinstance(workload_image, dict), f"missing sealed workload execution image for {run_id}")
         actual_workload_argv = workload_image.get("actual_argv")
@@ -1616,27 +1664,27 @@ def _check_workload_process(
         _fail("--" in argv, f"direct workload profiler must wrap its target for {run_id}")
         target = argv[argv.index("--") + 1:]
         _fail(target == workload_argv, f"workload GPU profiler target mismatch for {run_id}")
-        if activity["profiler"]["format"] == "rocprofiler-sdk-json-v1":
-            _fail(expected_process_id != profiler_execution["terminal"]["process_id"], f"direct profiler target/tracer PID confusion for {run_id}")
-            supervision = profiler_execution["terminal"].get("execution_supervision_observation")
-            _fail(isinstance(supervision, dict), f"missing direct profiler workload identity for {run_id}")
-            profiler_workload_pid = supervision.get("workload_pid")
-            _fail(isinstance(profiler_workload_pid, int) and not isinstance(profiler_workload_pid, bool) and profiler_workload_pid > 0 and profiler_workload_pid != profiler_execution["terminal"]["process_id"], f"direct profiler workload/tracer identity mismatch for {run_id}")
-            _check_direct_workload_process_observation(run, activity, execution, process)
-            exec_observation = profiler_execution["terminal"].get("workload_exec_observation")
-            _fail(isinstance(exec_observation, dict), f"missing sealed workload exec observation for {run_id}")
-            _fail(process.get("observation_kind") == "direct-profiler-child" and process.get("process_id") == exec_observation.get("pid") == expected_process_id, f"workload sealed-exec identity mismatch for {run_id}")
-            _fail(process.get("process_start_ticks") == exec_observation.get("process_start_ticks"), f"workload sealed-exec start-tick mismatch for {run_id}")
-            parent_process_id = process.get("parent_process_id")
-            _fail(isinstance(parent_process_id, int) and not isinstance(parent_process_id, bool) and parent_process_id > 0, f"workload direct-child ancestry missing for {run_id}")
-            ancestors = process.get("ancestor_process_ids")
-            _fail(isinstance(ancestors, list) and all(isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 for pid in ancestors), f"workload direct-child ancestry mismatch for {run_id}")
-            if ancestors:
-                _fail(ancestors[0] == parent_process_id, f"workload direct-child ancestry mismatch for {run_id}")
-            else:
-                _fail(parent_process_id == 1, f"workload direct-child ancestry mismatch for {run_id}")
+        _fail(expected_process_id != profiler_execution["terminal"]["process_id"], f"direct profiler target/tracer PID confusion for {run_id}")
+        supervision = profiler_execution["terminal"].get("execution_supervision_observation")
+        _fail(isinstance(supervision, dict), f"missing direct profiler workload identity for {run_id}")
+        profiler_workload_pid = supervision.get("workload_pid")
+        _fail(isinstance(profiler_workload_pid, int) and not isinstance(profiler_workload_pid, bool) and profiler_workload_pid > 0 and profiler_workload_pid != profiler_execution["terminal"]["process_id"], f"direct profiler workload/tracer identity mismatch for {run_id}")
+        _check_direct_workload_process_observation(run, activity, execution, process)
+        exec_observation = profiler_execution["terminal"].get("workload_exec_observation")
+        _fail(isinstance(exec_observation, dict), f"missing sealed workload exec observation for {run_id}")
+        _fail(process.get("observation_kind") == "direct-profiler-child" and process.get("process_id") == exec_observation.get("pid") == profiler_workload_pid == expected_process_id, f"workload sealed-exec identity mismatch for {run_id}")
+        _fail(process.get("process_start_ticks") == exec_observation.get("process_start_ticks") == supervision.get("workload_process_start_ticks"), f"workload sealed-exec start-tick mismatch for {run_id}")
+        parent_process_id = process.get("parent_process_id")
+        _fail(isinstance(parent_process_id, int) and not isinstance(parent_process_id, bool) and parent_process_id > 0, f"workload direct-child ancestry missing for {run_id}")
+        ancestors = process.get("ancestor_process_ids")
+        _fail(isinstance(ancestors, list) and all(isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 for pid in ancestors), f"workload direct-child ancestry mismatch for {run_id}")
+        if ancestors:
+            _fail(ancestors[0] == parent_process_id, f"workload direct-child ancestry mismatch for {run_id}")
         else:
-            _fail(process.get("observation_kind") == "direct-profiler-child" and process.get("parent_process_id") == profiler_execution["terminal"]["process_id"], f"workload direct-child ancestry mismatch for {run_id}")
+            _fail(parent_process_id == 1, f"workload direct-child ancestry mismatch for {run_id}")
+        if activity["profiler"]["format"] == "cupti-activity-json-v1":
+            root_profiler_pid = supervision.get("root_profiler_pid")
+            _fail(isinstance(root_profiler_pid, int) and not isinstance(root_profiler_pid, bool) and root_profiler_pid > 0 and (parent_process_id == root_profiler_pid or root_profiler_pid in ancestors), f"workload direct-child ancestry mismatch for {run_id}")
     else:
         _fail("--" not in argv and "--pid" in argv and argv[argv.index("--pid") + 1] == str(expected_process_id), f"separate profiler must attach to the workload PID for {run_id}")
         if execution_backend != "oci":

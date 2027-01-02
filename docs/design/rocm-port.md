@@ -505,53 +505,58 @@ helpers for these version, profile, and capture executions live in
 `scripts/rocm_profiler.py`.
 
 The profiler's semantic target must equal `workload_argv` and the workload
-command. Direct AMD profiling separately authenticates the sealed-read profiler
-PID, attached tracer PID, and wrapped workload's exec-time PID/start ticks. A
-mandatory independent observation execution reads the authenticated target's
-live `/proc/<pid>/status` PPid and start ticks and requires its
+command. Direct AMD and direct CUPTI profiling prepare a sealed workload image
+and separately authenticate the wrapped workload's exec-time PID/start ticks,
+actual argv, and executable device/inode/digest. A mandatory runner-issued
+`workload_process_observation_execution` reads the authenticated target's live
+`/proc/<pid>/status` PPid and start ticks and requires its
 `/proc/<pid>/cmdline` to equal `workload_execution_image.actual_argv`, which is
 distinct from logical `workload_argv` for sealed scripts and descriptors. The
-live executable device/inode and profiler metadata PID must match the same exec
-observation. Ancestor consistency uses the observed live chain, including a
-real PPid of 1 after reparenting, rather than assigning the attached tracer or
-profiler as the parent. Direct profiling on a host uses the logical argv
-following `--`; attach-style
-profiling uses the exact traced PID and runner-observed ancestry. Host
-attach-style profiling also requires a runner-issued
-`workload_process_observation_execution` with exact observation code and output.
-Its `/proc` monitor captures real ancestry, argv, process start and exit, starts
-before worker exit, and binds the worker terminal lifetime; a post-hoc JSON
-claim cannot substitute for that execution. Both initial and zombie-polling
+observer captures argv, executable identity, and ancestry while the target is
+live, then polls the same PID/start-tick generation through target exit before
+reading the profiler metadata. Its `observed_monotonic_ns` and
+`exit_observed_monotonic_ns` must establish a live interval inside the
+observation execution; `on_complete` JSON, missing executions or start ticks,
+stale generations, substituted executable identities, and post-exit fabrication
+fail. Direct CUPTI's observed parent/ancestor chain must contain the separately
+authenticated root profiler PID. Direct AMD ancestry uses the observed live
+chain, including a real PPid of 1 after reparenting, rather than assigning the
+attached tracer or profiler as the parent. Direct profiling on a host uses the
+logical argv following `--`; attach-style profiling uses the exact traced PID
+and runner-observed ancestry. Host attach-style profiling uses the same
+mandatory observation-execution and start-tick contract. Its `/proc` monitor
+captures real ancestry, argv, process start and exit, starts before worker exit,
+and binds the worker terminal lifetime. Both initial and zombie-polling
 `/proc/<pid>/stat` parses split after the final closing parenthesis, so process
 names containing spaces preserve the state field. Attach observations accept
 the runner itself and direct or multi-level descendants. They record the actual
 immediate `parent_process_id` and order `ancestor_process_ids` as
 `[immediate parent, ..., runner]`. OCI workloads use a host-executed
-attach-style profiler bound to the daemon-inspected container `State.Pid`, rather than treating the `docker run` client PID as the
-workload parent. The inspection snapshot records that PID's start ticks and
-argv. Every OCI attach also requires a runner-issued
-`workload_process_observation_execution`: it starts after inspection and before
-profiling, authenticates the inspection digest and container ID, reads real
-`/proc` start ticks, argv, and ancestry, publishes initial-capture readiness,
-rejects PID reuse while polling for exit, and waits for the worker terminal
-before emitting its observation. The
-validator binds the observation's parent, source, environment, result, output,
-freshness, and execution census, and requires its start-tick/argv identity to
-match the independent inspection snapshot. Post-hoc JSON files, missing
-executions, stale process identities, and invalid ancestry or lifetimes fail. A digest-bound
+attach-style profiler bound to the daemon-inspected container `State.Pid`,
+rather than treating the `docker run` client PID as the workload parent. The
+inspection snapshot records that PID's start ticks and argv. Every OCI attach
+observation starts after inspection and before profiling, authenticates the
+inspection digest and container ID, reads real `/proc` start ticks, argv, and
+ancestry, publishes initial-capture readiness, rejects PID reuse while polling
+for exit, and waits for the worker terminal before emitting its observation.
+The validator binds the observation's parent, source, environment, result,
+output, freshness, and execution census, and requires its start-tick/argv
+identity to match the independent inspection snapshot. A digest-bound
 `workload_process_observation` is required with `execution_id`, `process_id`,
-`parent_process_id` (or the full `ancestor_process_ids` chain), `argv`, `host`,
-`host_id`, `observation_kind`, `started_monotonic_ns`, `ended_monotonic_ns`, and
-`result_digest`. OCI observations additionally carry `container_id`,
-`process_start_ticks`, `observed_monotonic_ns`, and
-`exit_observed_monotonic_ns`. The inline process record must equal that physical observation.
+`process_start_ticks`, `parent_process_id` (or the full
+`ancestor_process_ids` chain), `argv`, `host`, `host_id`, `observation_kind`,
+`observed_monotonic_ns`, `exit_observed_monotonic_ns`, `started_monotonic_ns`,
+`ended_monotonic_ns`, and `result_digest`. OCI observations additionally carry
+`container_id`. The inline process record must equal that physical observation.
 This is the runtime
 producer interface required for every positive AMD and NVIDIA workload; a
 separate platform smoke operation or unrelated concurrent profiler cannot
 prove workload GPU usage. Validator fixtures exercise the schema and negative
 gates and cannot substantiate a production parity claim. In particular, the
 fixtures do not demonstrate that `rocprofv3` attach works in a container;
-production AMD workload evidence uses direct `rocprofv3` profiling.
+production AMD workload evidence uses direct `rocprofv3` profiling. Deterministic
+CUPTI-format fixtures exercise process/lifecycle validation only and do not
+claim real `rocprofv3 --pid` or CUPTI container attach.
 
 `evaluation_platforms` permits multiple AMD hosts. ROCm UCX/RDMA behaviors
 require an ordered pair of AMD endpoint platform IDs, distinct physical host
@@ -2704,9 +2709,14 @@ enable them between the wrapped exec and sealed script read, and remove them
 again afterward while preserving exec and proc-exe supervision. The bounded
 supervision interval is five minutes with process-tree cleanup. Handoff chains,
 PIDs, stopped-descendant censuses, argv, workload exit status, and replacement
-policy/image observations are mandatory evidence. Workload identity comes from
-authenticated exec and sealed-read observations rather than racy early child
-enumeration.
+policy/image observations are mandatory evidence. Wrapped profiling records the
+root profiler and wrapped workload as independent PID/start-tick/exit-status
+lifecycles. The execution result is the root profiler's own traced wait status;
+the wrapped workload status remains separate bound evidence, and missing or
+forged root exit records fail even when the target succeeds. Redirects cannot
+replace the authenticated workload PID during later handoffs. Workload identity
+comes from authenticated exec and sealed-read observations rather than racy
+early child enumeration.
 Script-origin `lib`, `share`, `llvm`, and shallow installation-alias snapshots
 plus bounded GPU/topology sysfs snapshots keep profiler path replay closed.
 This preserves `$0`,
@@ -2723,8 +2733,13 @@ identities, launch and inherited-descriptor mappings, execution supervisor redir
 original-path restoration, and the final activity identity. OCI source paths
 are resolved through the invocation's normalized read-only sealed mounts when
 the full invocation argv is the in-container command; host-side OCI tooling
-keeps host resolution. File mounts match only their exact target; directory
-mounts cover descendants, and
+keeps host resolution. Bare executable names map every recorded `PATH` candidate
+through that same invocation-aware resolver before checking physical identity
+or reconstructing the logical exec spelling. Absolute and relative entries and
+empty entries (`.`) retain execvp semantics relative to the container working
+directory, so host same-name binaries and sibling-prefix mounts cannot supply
+the image. `/usr/bin/env` runtime reconstruction uses the same mapping. File
+mounts match only their exact target; directory mounts cover descendants, and
 the longest canonical target wins over broader mount or explicit path mappings.
 A selected mount root is independently rehashed using its file or directory
 identity evidence before use, and mount-backed physical copies retain full
@@ -2743,7 +2758,11 @@ tracer mismatch fails. Every child installs a descendant-inherited
 no-new-privileges libseccomp filter before exec that returns `EPERM` for all
 three io_uring setup/enter/register syscalls. Validation recomputes the exact
 architecture-aware policy and library path/digest/version, then requires the
-matching child report and mode-2 process status. Host executions and their
+matching child report and mode-2 process status. Both the recorded and expected
+logical libseccomp paths pass through the invocation-aware mount resolver before
+physical-path comparison. A mounted copy with identical bytes may therefore
+have a distinct inode/path, while wrong bytes, wrong mapped targets, policy or
+version changes, and incomplete independent OCI loader closure still fail. Host executions and their
 `strace` launch environment reject `LD_PRELOAD` and `LD_AUDIT`, so a loader
 constructor cannot alter the tracer or its evidence. Each production
 method's measured start/end is contained in the driver's monotonic interval,
@@ -3402,11 +3421,14 @@ Then run the complete ledger, including:
   observations determine independent peaks and final retained memory; an
   expected-consumer array cannot omit a worker. Each current and baseline
   profiler document uses `deepstream-memory-profiler-json-v1` and carries a
-  `production` identity binding the workload execution ID, actual workload PID,
-  selected device UUID, producer/version/capture execution IDs, exact absolute
-  output path, and sampling interval. That pair must occur in the consumer set
-  and match `workload_gpu_activity` when present, preventing an unrelated
-  low-memory process or GPU from satisfying the budget.
+  `production` identity binding the workload execution ID, actual workload PID
+  and `/proc` start-tick generation, selected device UUID,
+  producer/version/capture execution IDs, exact absolute output path, and
+  sampling interval. The PID/device pair must occur in the consumer set and
+  match `workload_gpu_activity` when present. The start ticks must match the
+  authenticated direct, wrapped, attach-style, or OCI target observation,
+  preventing PID reuse or an unrelated low-memory process or GPU from
+  satisfying the budget.
 
   The corresponding platform `memory_profiler` authenticates the approved tool
   identity and version exactly as for workload profiling, and the same identity
@@ -3414,14 +3436,18 @@ Then run the complete ledger, including:
   NVIDIA require explicitly approved `rocm-memory` and `cupti-memory` producer
   kinds respectively. The profiler execution is a successful child of the
   workload execution and invokes exactly:
-  `<path> --pid <PID> --device <UUID> --interval-ns <N> --output-file <PATH>
-  --workload-execution-id <ID> --producer-execution-id <ID>
-  --version-execution-id <ID> --capture-execution-id <ID>`.
-  The producer starts before host workload exit and finishes inside the workload
-  execution interval. Observations occur inside both lifetimes, and consecutive
-  samples for each PID/device are separated by more than zero and at most `N`
-  nanoseconds, with `0 < N <= 1,000,000,000`. Raw activities and observations
-  are accepted only from this digest-bound producer output. Execution envelopes
+  `<path> --pid <PID> --process-start-ticks <TICKS> --device <UUID>
+  --interval-ns <N> --output-file <PATH> --workload-execution-id <ID>
+  --producer-execution-id <ID> --version-execution-id <ID>
+  --capture-execution-id <ID>`.
+  Producer startup and every sample must fit the authenticated target's start
+  through target-exit observation on host, wrapped, attach-style, and OCI runs;
+  the producer must also finish inside the outer execution interval. A wrapper
+  or tracer terminal exit cannot extend the target lifetime, so samples after
+  child exit fail even when the wrapper remains alive. Consecutive samples for
+  each PID/device are separated by more than zero and at most `N` nanoseconds,
+  with `0 < N <= 1,000,000,000`. Raw activities and observations are accepted
+  only from this digest-bound producer output. Execution envelopes
   live in `performance.memory_profiler` and platform evidence; raw production
   identity contains only their IDs, avoiding recursive execution records in the
   hashed raw output.

@@ -53,6 +53,7 @@ def memory_profiler_argv(identity: dict[str, Any], production: dict[str, Any]) -
     return [
         identity["path"],
         "--pid", str(production["process_id"]),
+        "--process-start-ticks", str(production["process_start_ticks"]),
         "--device", production["device_id"],
         "--interval-ns", str(production["sampling_interval_ns"]),
         "--output-file", production["output_path"],
@@ -124,8 +125,10 @@ def execute_workload_profiler(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     arguments = [str(argument) for argument in argv]
     wrapped_argv = None
-    if "--runtime-trace" in arguments and "--" in arguments:
+    if "--" in arguments:
         wrapped_argv = arguments[arguments.index("--") + 1:]
+        if not wrapped_argv:
+            raise ValueError("direct workload profiler target is empty")
     profile = execute(
         arguments,
         wrapped_argv=wrapped_argv,

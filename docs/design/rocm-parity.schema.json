@@ -157,10 +157,11 @@
           "format": { "const": "deepstream-memory-profiler-json-v1" },
           "production": {
             "type": "object",
-            "required": ["execution_id", "process_id", "device_id", "producer_execution_id", "version_execution_id", "capture_execution_id", "output_path", "sampling_interval_ns"],
+            "required": ["execution_id", "process_id", "process_start_ticks", "device_id", "producer_execution_id", "version_execution_id", "capture_execution_id", "output_path", "sampling_interval_ns"],
             "properties": {
               "execution_id": { "$ref": "#/$defs/id" },
               "process_id": { "type": "string", "minLength": 1 },
+              "process_start_ticks": { "type": "integer", "minimum": 1 },
               "device_id": { "type": "string", "minLength": 1 },
               "producer_execution_id": { "$ref": "#/$defs/id" },
               "version_execution_id": { "$ref": "#/$defs/id" },
@@ -2764,7 +2765,7 @@
         "execution": { "$ref": "#/$defs/execution_record" },
         "workload_gpu_activity": {
           "type": "object",
-          "required": ["path", "digest", "profiler", "profiler_execution", "profiler_version_execution_id", "profiler_output_capture", "execution_id", "process_id", "device", "result_digest", "workload_argv", "workload_process", "workload_process_observation", "records"],
+          "required": ["path", "digest", "profiler", "profiler_execution", "profiler_version_execution_id", "profiler_output_capture", "execution_id", "process_id", "device", "result_digest", "workload_argv", "workload_process", "workload_process_observation", "workload_process_observation_execution", "records"],
           "properties": {
             "path": { "type": "string", "minLength": 1 },
             "digest": { "$ref": "#/$defs/digest" },
@@ -2784,7 +2785,7 @@
             "workload_process_observation_execution": { "$ref": "#/$defs/execution_record" },
             "workload_process": {
               "type": "object",
-              "required": ["execution_id", "process_id", "parent_process_id", "argv", "host", "host_id", "observation_kind", "started_monotonic_ns", "ended_monotonic_ns", "result_digest"],
+              "required": ["execution_id", "process_id", "process_start_ticks", "parent_process_id", "argv", "host", "host_id", "observation_kind", "observed_monotonic_ns", "exit_observed_monotonic_ns", "started_monotonic_ns", "ended_monotonic_ns", "result_digest"],
               "properties": {
                 "execution_id": { "$ref": "#/$defs/id" },
                 "container_id": { "type": "string", "minLength": 1 },
