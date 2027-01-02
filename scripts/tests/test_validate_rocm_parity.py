@@ -23327,7 +23327,7 @@ def test_openclip_tokenizer_kwargs_revision_precedence_and_immutability(tmp_path
     assert any(record["origin"] == f"release:fetch.py:{caller_url}" for record in records)
     assert not any(record["origin"] == f"release:fetch.py:{sealed_tokenizer_url}" for record in records)
 
-    dynamic_source = "import open_clip\nopen_clip.get_tokenizer('hf-hub:apple/model', revision=CALLER_REVISION)\n"
+    dynamic_source = "import open_clip\nopen_clip.get_tokenizer('hf-hub:apple/model', **{'revision': CALLER_REVISION})\n"
     arguments, tokenizer_key = case("dynamic", dynamic_source, {"revision": sealed_tokenizer_revision})
     arguments["resolved_revisions"].pop(tokenizer_key)
     with pytest.raises(ParityError, match="mutable or unresolved Hugging Face revision"):
@@ -23363,25 +23363,27 @@ def test_openclip_tokenizer_kwargs_revision_precedence_and_immutability(tmp_path
     assert local_caller[0]["url"] == caller_url
 
     for index, invalid_revision in enumerate((None, "", 3333)):
-        invalid_source = f"import open_clip\nopen_clip.get_tokenizer('hf-hub:apple/model', revision={invalid_revision!r})\n"
-        arguments, _ = case(f"invalid-{index}", invalid_source, {"revision": sealed_tokenizer_revision})
-        with pytest.raises(ParityError, match="invalid OpenCLIP tokenizer revision"):
-            _source_inventory(**arguments)
+        for expanded in (False, True):
+            invocation = f"**{{'revision': {invalid_revision!r}}}" if expanded else f"revision={invalid_revision!r}"
+            invalid_source = f"import open_clip\nopen_clip.get_tokenizer('hf-hub:apple/model', {invocation})\n"
+            arguments, _ = case(f"invalid-{index}-{expanded}", invalid_source, {"revision": sealed_tokenizer_revision})
+            with pytest.raises(ParityError, match="invalid OpenCLIP tokenizer revision"):
+                _source_inventory(**arguments)
 
-        local_source = (
-            "import open_clip\nopen_clip.add_model_config('configs')\n"
-            f"open_clip.get_tokenizer('LOCAL', revision={invalid_revision!r})\n"
-        )
-        local_root = tmp_path / f"local-invalid-{index}"
-        local_root.mkdir()
-        _, local_invalid = _python_dynamic_inventory("fetch.py", local_source, openclip_config_reader=local_reader)
-        arguments = _python_source_inventory_arguments(local_root, local_source, {"configs/LOCAL.json": json.dumps(local_document).encode()})
-        arguments["resolved_revisions"] = {local_invalid[0]["resolution_key"]: resolver_revision}
-        local_asset = _snapshot_release_asset("local-resolver.py", local_root / "resolver", {"tokenizer.json": b"{}\n"})
-        local_asset["revision"] = resolver_revision
-        arguments["offline_assets"] = {resolver_url: local_asset}
-        with pytest.raises(ParityError, match="invalid OpenCLIP tokenizer revision"):
-            _source_inventory(**arguments)
+            local_source = (
+                "import open_clip\nopen_clip.add_model_config('configs')\n"
+                f"open_clip.get_tokenizer('LOCAL', {invocation})\n"
+            )
+            local_root = tmp_path / f"local-invalid-{index}-{expanded}"
+            local_root.mkdir()
+            _, local_invalid = _python_dynamic_inventory("fetch.py", local_source, openclip_config_reader=local_reader)
+            arguments = _python_source_inventory_arguments(local_root, local_source, {"configs/LOCAL.json": json.dumps(local_document).encode()})
+            arguments["resolved_revisions"] = {local_invalid[0]["resolution_key"]: resolver_revision}
+            local_asset = _snapshot_release_asset("local-resolver.py", local_root / "resolver", {"tokenizer.json": b"{}\n"})
+            local_asset["revision"] = resolver_revision
+            arguments["offline_assets"] = {resolver_url: local_asset}
+            with pytest.raises(ParityError, match="invalid OpenCLIP tokenizer revision"):
+                _source_inventory(**arguments)
 
 
 def test_openclip_dynamic_model_names_require_typed_resolution(tmp_path):
@@ -23584,6 +23586,8 @@ def test_openclip_config_selected_text_tower_tracks_checkpoint_and_load_weights(
 
     config_document = {
         "model_cfg": {
+            "embed_dim": 8,
+            "vision_cfg": {},
             "text_cfg": {
                 "hf_tokenizer_name": "org/tokenizer",
                 "hf_model_name": "org/text-tower",
@@ -23809,6 +23813,85 @@ def test_openclip_local_dir_requires_model_cfg_wrapper(tmp_path):
     }
     with pytest.raises(ParityError, match="invalid OpenCLIP model config"):
         _source_inventory(**hf_arguments)
+
+
+@pytest.mark.parametrize("document", [
+    None,
+    [],
+    {},
+    {"embed_dim": 1},
+    {"model_cfg": None},
+    {"model_cfg": []},
+    {"model_cfg": {}},
+    {"model_cfg": {"embed_dim": 1}},
+    {"model_cfg": {"embed_dim": 1, "vision_cfg": {}}},
+    {"model_cfg": {"embed_dim": 1, "text_cfg": {}}},
+    {"model_cfg": {"embed_dim": 0, "vision_cfg": {}, "text_cfg": {}}},
+    {"model_cfg": {"embed_dim": "1", "vision_cfg": {}, "text_cfg": {}}},
+    {"model_cfg": {"embed_dim": True, "vision_cfg": {}, "text_cfg": {}}},
+])
+def test_openclip_create_model_rejects_invalid_model_cfg(tmp_path, document):
+    source = "import open_clip\nopen_clip.create_model_from_pretrained('hf-hub:apple/model')\n"
+    revision = "1" * 40
+    config_url = f"https://huggingface.co/apple/model/resolve/{revision}/open_clip_config.json"
+    safe_url = f"https://huggingface.co/apple/model/resolve/{revision}/open_clip_model.safetensors"
+    default_url = f"https://huggingface.co/apple/model/resolve/{revision}/open_clip_pytorch_model.bin"
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    _, downloads = _python_dynamic_inventory("fetch.py", source)
+    config_key = downloads[0]["resolution_key"]
+    arguments["resolved_revisions"] = {config_key: revision}
+    config_asset = tmp_path / "open_clip_config.json"
+    config_asset.write_text(json.dumps(document))
+    config_digest = "sha256:" + hashlib.sha256(config_asset.read_bytes()).hexdigest()
+    arguments["offline_assets"] = {
+        config_url: {
+            "path": str(config_asset), "kind": "file", "digest": config_digest, "source_path": "fetch.py",
+            "revision": revision,
+            "members": [{"path": "open_clip_config.json", "type": "file", "digest": config_digest, "exports": [], "dynamic": []}],
+        },
+        safe_url: _python_huggingface_file_asset(tmp_path / "open_clip_model.safetensors", safe_url, revision),
+        default_url: _python_huggingface_file_asset(tmp_path / "open_clip_pytorch_model.bin", default_url, revision),
+    }
+    with pytest.raises(ParityError, match="invalid OpenCLIP model config"):
+        _source_inventory(**arguments)
+
+
+def test_openclip_local_dir_tokenizer_config_and_revision_validation(tmp_path):
+    resolver_revision = "2" * 40
+    resolver_url = f"https://huggingface.co/org/tokenizer/tree/{resolver_revision}"
+    config_document = {
+        "model_cfg": {
+            "embed_dim": 8,
+            "vision_cfg": {},
+            "text_cfg": {"hf_tokenizer_name": "org/tokenizer"},
+        },
+    }
+    source = "import open_clip\nopen_clip.get_tokenizer('local-dir:./local')\n"
+    root = tmp_path / "valid"
+    root.mkdir()
+    arguments = _python_source_inventory_arguments(root, source, {"local/open_clip_config.json": json.dumps(config_document).encode()})
+    records = _source_inventory(**arguments)
+    assert not any(record["origin"].startswith("release:fetch.py:https://huggingface.co/") for record in records)
+
+    for index, invalid_revision in enumerate((None, "", 3333)):
+        invalid_source = f"import open_clip\nopen_clip.get_tokenizer('local-dir:./local', **{{'revision': {invalid_revision!r}}})\n"
+        invalid_root = tmp_path / f"invalid-{index}"
+        invalid_root.mkdir()
+        arguments = _python_source_inventory_arguments(invalid_root, invalid_source, {"local/open_clip_config.json": json.dumps(config_document).encode()})
+        arguments["resolved_revisions"] = {
+            f"fetch.py:get_tokenizer:2:0:'local-dir:./local'::tokenizer": resolver_revision,
+        }
+        resolver_asset = _snapshot_release_asset("resolver.py", invalid_root / "resolver", {"tokenizer.json": b"{}\n"})
+        resolver_asset["revision"] = resolver_revision
+        arguments["offline_assets"] = {resolver_url: resolver_asset}
+        with pytest.raises(ParityError, match="invalid OpenCLIP tokenizer revision"):
+            _source_inventory(**arguments)
+
+    bare_root = tmp_path / "bare"
+    bare_root.mkdir()
+    bare_arguments = _python_source_inventory_arguments(bare_root, source, {"local/open_clip_config.json": json.dumps(config_document["model_cfg"]).encode()})
+    with pytest.raises(ParityError, match="unresolved OpenCLIP local model"):
+        _source_inventory(**bare_arguments)
 
 
 def test_openclip_local_dir_checkpoint_preferences_and_text_state(tmp_path):
@@ -25861,6 +25944,33 @@ def test_httpx_client_and_direct_request_semantics(tmp_path):
     assert downloads[0]["url"] == "http://example.com/b?q=x+y"
     assert downloads[1]["url"] == "http://example.com:80/b?q=x+y"
     assert downloads[2]["url"] == "http://example.com/b?q=x+y"
+
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    arguments["offline_assets"] = _python_offline_assets(tmp_path, expected)
+    records = _source_inventory(**arguments)
+    assert {
+        record["origin"] for record in records
+        if record["category"] == "release" and record["origin"].startswith("release:fetch.py:")
+    } == {f"release:fetch.py:{url}" for url in set(expected)}
+
+
+def test_http_import_alias_library_identity_and_offline_assets(tmp_path):
+    import httpx
+    import requests
+
+    base = "HTTP://EXAMPLE.COM:80/a/../b?old=1"
+    source = (
+        "import requests as httpx\n"
+        f"httpx.get({base!r}, params={{'q': 'x y'}})\n"
+        "import httpx as requests\n"
+        f"requests.get({base!r}, params={{'q': 'x y'}})\n"
+    )
+    expected = [
+        requests.Request("GET", base, params={"q": "x y"}).prepare().url,
+        str(httpx.get(base, params={"q": "x y"}).url),
+    ]
+    _, downloads = _python_dynamic_inventory("fetch.py", source)
+    assert [download["url"] for download in downloads] == expected
 
     arguments = _python_source_inventory_arguments(tmp_path, source)
     arguments["offline_assets"] = _python_offline_assets(tmp_path, expected)

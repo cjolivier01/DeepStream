@@ -3173,8 +3173,11 @@ Unresolved dynamic model names retain a typed local-model alternative and
 require explicit Hub resolution with independent per-file URL keys or fail
 closed. `add_model_config` registrations and `local-dir:` schemas read sealed
 local JSON from the pinned source tree; `local-dir:` and HF create-model configs
-require an outer `model_cfg`, while registered model files accept bare configs.
-Local checkpoints and directories do not invent Hub config or weight assets.
+require an outer `model_cfg` containing positive-integer `embed_dim` and mapping
+`text_cfg`/`vision_cfg` values, while registered model files accept bare configs.
+Local-dir tokenizers validate that wrapper and caller revisions without inventing
+Hub downloads. Local checkpoints and directories do not invent Hub config or
+weight assets.
 `local-dir:` checkpoint discovery follows
 OpenCLIP's preferred filenames and suffix/lexical fallback while requiring sealed
 regular-file content digests. A discovered checkpoint suppresses default HF text
@@ -3211,9 +3214,11 @@ static config `tokenizer_kwargs.revision` is used only when the caller omits a
 revision and takes precedence over resolver entries; a dynamic caller requires
 its own resolution. Explicit `None`, empty strings, and non-string literal
 revisions fail before resolver lookup, while genuine unresolved expressions keep
-typed resolution. Effective revision type and immutability are validated before
-accepting tokenizer assets, and derived repositories never inherit the CLIP
-config revision. The caller revision reaches `AutoTokenizer.from_pretrained` and
+typed resolution. Closed `**` mappings receive the same presence/type checks;
+genuinely dynamic mappings retain resolver behavior. Effective revision type and
+immutability are validated before accepting tokenizer assets, and derived
+repositories never inherit the CLIP config revision. The caller revision reaches
+`AutoTokenizer.from_pretrained` and
 cannot be replaced by the config revision; mutable `main` fails without a typed
 immutable resolution. File URLs follow `hf_hub_url` identity:
 filename/subfolder paths and revisions are percent-encoded, explicit endpoint
@@ -3232,6 +3237,7 @@ web prefixes correctly.
 Generic HTTP discovery handles `url=`/`uri=` keywords, request-method
 positional URLs, common session/client forms, and imported requests/httpx/
 urllib aliases without treating arbitrary mapping `.get()` calls as downloads.
+Client semantics follow the resolved library identity rather than the alias spelling.
 Constructor assignments such as `s = requests.Session()` and
 `c = httpx.Client()` mark even abbreviated receivers as HTTP clients;
 `requests.sessions.Session`, imported constructor aliases, and annotated

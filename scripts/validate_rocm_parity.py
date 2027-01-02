@@ -5724,6 +5724,17 @@ def _shell_logical_text(text: str) -> str:
     return re.sub(r"\\\r?\n", " ", text)
 
 
+def _valid_openclip_model_config(document):
+    return (
+        isinstance(document, dict)
+        and isinstance(document.get("text_cfg"), dict)
+        and isinstance(document.get("vision_cfg"), dict)
+        and isinstance(document.get("embed_dim"), int)
+        and not isinstance(document.get("embed_dim"), bool)
+        and document["embed_dim"] > 0
+    )
+
+
 def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str] | None = None, resolved_revisions: dict[str, str] | None = None, openclip_config_reader: Any = None, openclip_directory_reader: Any = None) -> tuple[list[tuple[int, str]], list[dict[str, Any]]]:
     try:
         tree = python_ast.parse(text, filename=path)
@@ -5774,9 +5785,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
             document = document["model_cfg"]
         elif isinstance(document, dict):
             document = document.get("model_cfg", document)
-        if not isinstance(document, dict) or not all(key in document for key in ("embed_dim", "vision_cfg", "text_cfg")):
-            return None
-        return document
+        return document if _valid_openclip_model_config(document) else None
 
     def registered_openclip_config(model_name):
         if model_name in openclip_model_configs:
@@ -7503,7 +7512,9 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         if isinstance(node, python_ast.Attribute):
             found, stored = read_location_values(location_for(node, constants), constants)
             if found:
-                return reaching_http_markers(stored)
+                markers = reaching_http_markers(stored)
+                if markers or known_non_http_expression(node.value, constants):
+                    return markers
             receiver_markers = http_attribute(node.value, constants)
             constructors = set()
             for marker in receiver_markers:
@@ -8233,8 +8244,6 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
         return states
 
     def http_parameter_styles(node, constants):
-        if python_ast.unparse(node.func).startswith("httpx."):
-            return {"httpx"}
         styles = set()
         urllib_only = False
         for marker in http_attribute(node.func, constants):
@@ -8623,15 +8632,40 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                         for candidate in possible_expression_values(explicit, constants):
                             if isinstance(candidate, LiteralValue) and (not isinstance(candidate.value, str) or not candidate.value):
                                 return None, expression_text(explicit), False
+                    for keyword in node.keywords:
+                        if keyword.arg is not None:
+                            continue
+                        expanded = live_value(http_value(keyword.value, constants), constants)
+                        for mapping in value_possibilities(expanded):
+                            if not isinstance(mapping, MappingValue):
+                                continue
+                            matches = [value for key, value, _ in mapping.entries if key in {"revision", "commit_hash", "commit"}]
+                            for candidate in value_possibilities(live_value(reaching_values(*matches), constants)):
+                                if isinstance(candidate, LiteralValue) and (not isinstance(candidate.value, str) or not candidate.value):
+                                    return None, "**" + expression_text(keyword.value), False
                     revision, expression = scalar_argument({"revision", "commit_hash", "commit"}, -1, "revision")
                     return revision, expression, revision is None or bool(revision)
 
                 for repository, expression in repositories:
-                    if repository and repository.startswith(("local-dir:", ".", "/")):
-                        continue
                     resolution_key = f"{path}:{api}:{target.lineno}:{target.col_offset}:{expression}:"
                     tokenizer_key = resolution_key + ":tokenizer"
                     caller_revision, caller_revision_expression, caller_revision_valid = openclip_caller_revision()
+                    if repository and repository.startswith("local-dir:"):
+                        local_config = openclip_config_for_repository(repository)
+                        if local_config is None:
+                            emit_unresolved_openclip_model(expression, resolution_key)
+                        elif not caller_revision_valid:
+                            download_results[(target, "huggingface", api, expression, "tokenizer", resolution_key, None, None)] = {
+                                "url": None, "expression": expression, "offset": (target.lineno, target.col_offset),
+                                "revision": None, "revision_expression": caller_revision_expression,
+                                "resolution_key": tokenizer_key, "kind": "snapshot", "api": "AutoTokenizer.from_pretrained",
+                                "repo_type": "model", "filename": None, "endpoint": "https://huggingface.co",
+                                "repository_identity": None, "tokenizer": True, "config_resolution_key": resolution_key,
+                                "openclip_local_config": True, "openclip_caller_revision_valid": False,
+                            }
+                        continue
+                    if repository and repository.startswith((".", "/")):
+                        continue
                     if repository and not repository.startswith("hf-hub:"):
                         local_config = registered_openclip_config(repository)
                         if local_config is not None:
@@ -10225,6 +10259,8 @@ def _source_inventory(
                 if config_download["api"] in {"create_model", "create_model_and_transforms", "create_model_from_pretrained"}:
                     _fail(isinstance(document, dict) and "model_cfg" in document, f"invalid OpenCLIP model config for {config_url}")
                 model_config = document.get("model_cfg", document)
+                if config_download["api"] in {"create_model", "create_model_and_transforms", "create_model_from_pretrained"}:
+                    _fail(_valid_openclip_model_config(model_config), f"invalid OpenCLIP model config for {config_url}")
                 text_config = model_config.get("text_cfg", {}) if isinstance(model_config, dict) else {}
                 config_resolution_key = config_download["config_resolution_key"]
                 openclip_tokenizer_sources[config_resolution_key] = text_config.get("hf_tokenizer_name") or config_download["repository_identity"]
