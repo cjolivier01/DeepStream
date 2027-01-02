@@ -3488,8 +3488,13 @@ Then run the complete ledger, including:
   --producer-execution-id <ID> --version-execution-id <ID>
   --capture-execution-id <ID>`.
   Producer startup and every sample must fit the authenticated target's start
-  through target-exit observation on host, wrapped, attach-style, and OCI runs;
-  the producer must also finish inside the outer execution interval. A wrapper
+  through target-exit observation on host, wrapped, attach-style, and OCI runs.
+  Because that start is derived from `/proc/uptime` and scheduler ticks, its
+  lower-bound comparisons use `target_started - PROCESS_START_TIME_TOLERANCE_NS`.
+  Thus the derived start may exceed target exit, producer start, or a sample by
+  at most 20 ms, while the target-exit upper bounds remain exact and later
+  evidence fails. PID/start-tick generation checks remain exact. The producer
+  must also finish inside the outer execution interval. A wrapper
   or tracer terminal exit cannot extend the target lifetime, so samples after
   child exit fail even when the wrapper remains alive. Consecutive samples for
   each PID/device are separated by more than zero and at most `N` nanoseconds,

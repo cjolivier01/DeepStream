@@ -11504,6 +11504,55 @@ def test_memory_evidence_requires_target_exit_observation(tmp_path, monkeypatch,
         _check_memory_lifetime_fixture(context)
 
 
+@pytest.mark.parametrize("aspect,offset,message", [
+    ("producer-start", 0, None),
+    ("producer-start", -1, "memory profiler producer outside target lifetime"),
+    ("observation", 0, None),
+    ("observation", -1, "memory profiler observation outside"),
+    ("start-exit", 0, None),
+    ("start-exit", -1, "memory profiler target exit observation missing"),
+], ids=[
+    "producer-at-tolerance", "producer-beyond-tolerance",
+    "observation-at-tolerance", "observation-beyond-tolerance",
+    "start-exit-at-tolerance", "start-exit-beyond-tolerance",
+])
+def test_traced_memory_applies_process_start_rounding_tolerance(tmp_path, monkeypatch, aspect, offset, message):
+    monkeypatch.setattr(parity_module, "_check_execution", lambda record, *args, **kwargs: record["execution"]["validated"])
+    monkeypatch.setattr(parity_module, "_check_profiler_output_capture", lambda *args: None)
+    monkeypatch.setattr(parity_module, "_check_profiler_version", lambda *args: None)
+    context = _memory_lifetime_fixture(tmp_path, "traced")
+    run, execution, _, profiler, producer = context
+    target_started = 110_000_000
+    tolerance = execution_module.PROCESS_START_TIME_TOLERANCE_NS
+    boundary = target_started - tolerance
+    execution["invocation"]["activity_trace"] = {"path": "activity.strace"}
+    execution["terminal"]["ended_monotonic_ns"] = 1_000_000_000
+    execution["terminal"]["target_process_observation"] = {
+        "pid": 20, "process_start_ticks": 222,
+        "started_monotonic_ns": target_started,
+        "exit_observed_monotonic_ns": 200_000_000,
+    }
+    producer["invocation"]["started_monotonic_ns"] = boundary
+    producer["terminal"]["ended_monotonic_ns"] = 900_000_000
+    for observation, timestamp in zip(profiler["observations"], (boundary, boundary + 1)):
+        observation["timestamp_ns"] = timestamp
+    if aspect == "producer-start":
+        producer["invocation"]["started_monotonic_ns"] += offset
+    elif aspect == "observation":
+        for observation, timestamp in zip(profiler["observations"], (boundary + offset, boundary + offset + 1)):
+            observation["timestamp_ns"] = timestamp
+    else:
+        target_exit = boundary + offset
+        execution["terminal"]["target_process_observation"]["exit_observed_monotonic_ns"] = target_exit
+        producer["invocation"]["started_monotonic_ns"] = target_exit
+        profiler["observations"] = [{**profiler["observations"][0], "timestamp_ns": target_exit}]
+    if message is None:
+        _check_memory_lifetime_fixture(context)
+    else:
+        with pytest.raises(ParityError, match=message):
+            _check_memory_lifetime_fixture(context)
+
+
 def _memory_context_for_traced_execution(tmp_path, record, style):
     evidence = validate_execution_record(record, acceptance_run_id="acceptance", parent_execution_id="driver")
     target = evidence["terminal"]["target_process_observation"]

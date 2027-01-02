@@ -42,7 +42,7 @@ import packaging
 
 from scripts.rocm_binary_evidence import debian_ar_members, inspect_archive, inspect_elf_bytes, inspect_wheel, snapshot_tree, source_input_digest
 from scripts.rocm_config import canonicalize_configuration, canonicalize_pair, canonicalizer_digest
-from scripts.rocm_execution import ACTIVITY_DEVICE_SEARCH_PATHS, activity_behavior_metadata_inputs, activity_search_paths, auxiliary_shell_commands, compiler_argument_inputs, read_activity_trace, script_activity_search_paths, validate_activity_executions, validate_execution_record
+from scripts.rocm_execution import ACTIVITY_DEVICE_SEARCH_PATHS, PROCESS_START_TIME_TOLERANCE_NS, activity_behavior_metadata_inputs, activity_search_paths, auxiliary_shell_commands, compiler_argument_inputs, read_activity_trace, script_activity_search_paths, validate_activity_executions, validate_execution_record
 from scripts.rocm_numerical import compute_metric, normalized_elementwise_error, validate_tensor_datatype
 from scripts.rocm_loader import DEFAULT_LIBRARY_PATHS, loader_dependencies, resolve_library
 from scripts.rocm_oci_evidence import _canonical_container_working_dir, _logical_layer_path, inspect_oci_layout
@@ -515,7 +515,7 @@ def _check_memory_production(
         target_exit = execution["terminal"].get("process_exit_monotonic_ns")
     _fail(isinstance(expected_start_ticks, int) and not isinstance(expected_start_ticks, bool) and expected_start_ticks > 0, f"memory profiler target process generation missing for {run_id}")
     _fail(isinstance(target_started, int) and not isinstance(target_started, bool), f"memory profiler target start missing for {run_id}")
-    _fail(isinstance(target_exit, int) and not isinstance(target_exit, bool) and target_started <= target_exit, f"memory profiler target exit observation missing for {run_id}")
+    _fail(isinstance(target_exit, int) and not isinstance(target_exit, bool) and target_started <= target_exit + PROCESS_START_TIME_TOLERANCE_NS, f"memory profiler target exit observation missing for {run_id}")
     _fail(
         production.get("execution_id") == run["execution"]["execution_id"]
         and production.get("process_id") == expected_process
@@ -538,12 +538,12 @@ def _check_memory_production(
     _fail(Path(producer["invocation"]["executable_path"]).resolve() == Path(identity["path"]).resolve() and producer["invocation"]["executable_digest"] == identity["digest"], f"memory profiler executable mismatch for {run_id}")
     _fail(producer["invocation"]["argv"] == memory_profiler_argv(identity, production), f"memory profiler argv mismatch for {run_id}")
     _fail(execution["invocation"]["started_monotonic_ns"] <= producer["invocation"]["started_monotonic_ns"] and producer["terminal"]["ended_monotonic_ns"] <= execution["terminal"]["ended_monotonic_ns"], f"memory profiler execution outside workload interval for {run_id}")
-    _fail(target_started <= producer["invocation"]["started_monotonic_ns"] <= target_exit, f"memory profiler producer outside target lifetime for {run_id}")
+    _fail(target_started - PROCESS_START_TIME_TOLERANCE_NS <= producer["invocation"]["started_monotonic_ns"] <= target_exit, f"memory profiler producer outside target lifetime for {run_id}")
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for observation in profiler["observations"]:
         timestamp = observation["timestamp_ns"]
         _fail(producer["invocation"]["started_monotonic_ns"] <= timestamp <= producer["terminal"]["ended_monotonic_ns"], f"memory profiler observation outside producer interval for {run_id}")
-        _fail(target_started <= timestamp <= target_exit, f"memory profiler observation outside target lifetime for {run_id}: timestamp={timestamp} started={target_started} exit={target_exit}")
+        _fail(target_started - PROCESS_START_TIME_TOLERANCE_NS <= timestamp <= target_exit, f"memory profiler observation outside target lifetime for {run_id}: timestamp={timestamp} started={target_started} exit={target_exit}")
         grouped.setdefault((observation["process_id"], observation["device_id"]), []).append(observation)
     for observations in grouped.values():
         observations.sort(key=lambda observation: observation["timestamp_ns"])
