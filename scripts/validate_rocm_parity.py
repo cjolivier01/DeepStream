@@ -8657,7 +8657,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                     explicit = explicit_argument({"revision", "commit_hash", "commit"}, -1)
                     if explicit is not None:
                         for candidate in possible_expression_values(explicit, constants):
-                            if isinstance(candidate, (MappingValue, SequenceValue)) or isinstance(candidate, LiteralValue) and (not isinstance(candidate.value, str) or not candidate.value):
+                            if candidate == non_http_value or isinstance(candidate, (MappingValue, SequenceValue)) or isinstance(candidate, LiteralValue) and (not isinstance(candidate.value, str) or not candidate.value):
                                 return None, expression_text(explicit), False
                     for keyword in node.keywords:
                         if keyword.arg is not None:
@@ -8668,7 +8668,7 @@ def _python_dynamic_inventory(path: str, text: str, resolved_urls: dict[str, str
                                 continue
                             matches = [value for key, value, _ in mapping.entries if key in {"revision", "commit_hash", "commit"}]
                             for candidate in value_possibilities(live_value(reaching_values(*matches), constants)):
-                                if isinstance(candidate, (MappingValue, SequenceValue)) or isinstance(candidate, LiteralValue) and (not isinstance(candidate.value, str) or not candidate.value):
+                                if candidate == non_http_value or isinstance(candidate, (MappingValue, SequenceValue)) or isinstance(candidate, LiteralValue) and (not isinstance(candidate.value, str) or not candidate.value):
                                     return None, "**" + expression_text(keyword.value), False
                     revision, expression = scalar_argument({"revision", "commit_hash", "commit"}, -1, "revision")
                     return revision, expression, revision is None or bool(revision)
@@ -10275,6 +10275,7 @@ def _source_inventory(
             openclip_text_model_sources = {}
             openclip_tokenizer_revisions = {}
             openclip_local_tokenizer_configs = set()
+            openclip_simple_tokenizer_configs = set()
             for config_download in list(python_downloads):
                 if not config_download.get("openclip_config"):
                     continue
@@ -10292,14 +10293,27 @@ def _source_inventory(
                 model_config = document.get("model_cfg", document)
                 if config_download["api"] in {"create_model", "create_model_and_transforms", "create_model_from_pretrained"}:
                     _fail(_valid_openclip_model_config(model_config), f"invalid OpenCLIP model config for {config_url}")
-                text_config = model_config.get("text_cfg", {}) if isinstance(document, dict) and document.get("model_cfg") else {}
+                outer_model_config = document.get("model_cfg") if isinstance(document, dict) else None
+                if outer_model_config:
+                    _fail(isinstance(outer_model_config, dict), f"invalid OpenCLIP model config for {config_url}")
+                    text_config = outer_model_config.get("text_cfg", {})
+                    _fail(isinstance(text_config, dict), f"invalid OpenCLIP model config for {config_url}")
+                else:
+                    text_config = {}
                 config_resolution_key = config_download["config_resolution_key"]
                 tokenizer_source = text_config.get("hf_tokenizer_name")
-                if tokenizer_source and tokenizer_source.startswith((".", "/")):
+                if tokenizer_source is not None and not isinstance(tokenizer_source, str):
+                    raise ParityError(f"invalid OpenCLIP tokenizer source for {path}:{config_download['expression']}")
+                if not outer_model_config:
+                    openclip_tokenizer_sources[config_resolution_key] = config_download["repository_identity"]
+                elif not tokenizer_source:
+                    openclip_simple_tokenizer_configs.add(config_resolution_key)
+                    openclip_tokenizer_sources[config_resolution_key] = None
+                elif tokenizer_source.startswith((".", "/")):
                     openclip_local_tokenizer_configs.add(config_resolution_key)
                     openclip_tokenizer_sources[config_resolution_key] = None
                 else:
-                    openclip_tokenizer_sources[config_resolution_key] = tokenizer_source or config_download["repository_identity"]
+                    openclip_tokenizer_sources[config_resolution_key] = tokenizer_source
                 if any(download.get("tokenizer") and download["config_resolution_key"] == config_resolution_key for download in python_downloads):
                     tokenizer_kwargs = text_config.get("tokenizer_kwargs", {})
                     _fail(isinstance(tokenizer_kwargs, dict), f"invalid OpenCLIP tokenizer kwargs for {path}:{config_download['expression']}")
@@ -10354,10 +10368,32 @@ def _source_inventory(
                     download = {**download, "revision": tokenizer_revision}
                     if download["config_resolution_key"] in openclip_local_tokenizer_configs:
                         download = {**download, "local_tokenizer": True}
+                    if download["config_resolution_key"] in openclip_simple_tokenizer_configs:
+                        download = {**download, "simple_tokenizer": True}
                 _fail(not download.get("collection_open"), f"dynamic data_files collection requires per-element evidence for {path}:{expression}")
                 _fail(not download.get("openclip_unresolved"), f"unresolved OpenCLIP local model for {path}:{expression}")
-                if huggingface and (not download.get("local_tokenizer") or download.get("revision_expression")):
+                if huggingface and not download.get("simple_tokenizer") and (not download.get("local_tokenizer") or download.get("revision_expression")):
                     _fail(re.fullmatch(r"[0-9a-f]{40}", download.get("revision") or "") is not None, f"mutable or unresolved Hugging Face revision for {path}:{expression}")
+                if download.get("simple_tokenizer"):
+                    continue
+                if download.get("text_tower"):
+                    fallback_text_model = download["repository_identity"] if download.get("openclip_local_config") else None
+                    text_model_name, text_pretrained = openclip_text_model_sources.get(
+                        download["config_resolution_key"],
+                        (fallback_text_model, download.get("openclip_text_pretrained", True)),
+                    )
+                    if text_model_name and not (download["text_tower"] == "model" and not text_pretrained):
+                        download = {
+                            **download, "repository_identity": text_model_name,
+                            "url": f"https://huggingface.co/{text_model_name}/tree/{quote(download['revision'], safe='')}",
+                        }
+                if download.get("tokenizer"):
+                    tokenizer_source = openclip_tokenizer_sources.get(download["config_resolution_key"], download["repository_identity"])
+                    if tokenizer_source:
+                        download = {
+                            **download, "repository_identity": tokenizer_source,
+                            "url": f"https://huggingface.co/{tokenizer_source}/tree/{quote(download['revision'], safe='')}",
+                        }
                 resolved_url = (resolved_urls or {}).get(download.get("url_resolution_key", download["resolution_key"]))
                 _fail(
                     not download["url"] or download["resolution_key"] in dynamic_http_resolution_keys or resolved_url is None or resolved_url == download["url"],

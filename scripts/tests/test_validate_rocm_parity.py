@@ -23496,6 +23496,55 @@ def test_openclip_tokenizer_kwargs_revision_precedence_and_immutability(tmp_path
                 _source_inventory(**arguments)
 
 
+def test_openclip_constructor_revisions_are_invalid(tmp_path):
+    config_revision = "1" * 40
+    resolver_revision = "2" * 40
+    config_url = f"https://huggingface.co/apple/model/resolve/{config_revision}/open_clip_config.json"
+    resolver_url = f"https://huggingface.co/org/tokenizer/tree/{resolver_revision}"
+    config_document = {
+        "model_cfg": {
+            "embed_dim": 8,
+            "vision_cfg": {},
+            "text_cfg": {"hf_tokenizer_name": "org/tokenizer"},
+        },
+    }
+    config_bytes = json.dumps(config_document).encode()
+    for constructor in ("set()", "frozenset()", "dict()"):
+        for expanded in (False, True):
+            invocation = f"**{{'revision': {constructor}}}" if expanded else f"revision={constructor}"
+            for schema in ("hub", "local-dir"):
+                target = "hf-hub:apple/model" if schema == "hub" else "local-dir:./local"
+                source = f"import open_clip\nopen_clip.get_tokenizer({target!r}, {invocation})\n"
+                root = tmp_path / f"{schema}-{constructor}-{expanded}"
+                root.mkdir()
+                extra = {"local/open_clip_config.json": config_bytes} if schema == "local-dir" else {}
+                arguments = _python_source_inventory_arguments(root, source, extra)
+                reader = lambda location: config_bytes if location.endswith("local/open_clip_config.json") else None
+                _, downloads = _python_dynamic_inventory("fetch.py", source, openclip_config_reader=reader)
+                if schema == "hub":
+                    arguments["resolved_revisions"] = {
+                        downloads[0]["resolution_key"]: config_revision,
+                        downloads[1]["resolution_key"]: resolver_revision,
+                    }
+                else:
+                    arguments["resolved_revisions"] = {downloads[0]["resolution_key"]: resolver_revision}
+                config_asset = root / "open_clip_config.json"
+                config_asset.write_text(json.dumps(config_document))
+                config_digest = "sha256:" + hashlib.sha256(config_asset.read_bytes()).hexdigest()
+                resolver_asset = _snapshot_release_asset("resolver.py", root / "resolver", {"tokenizer.json": b"{}\n"})
+                resolver_asset["revision"] = resolver_revision
+                arguments["offline_assets"] = {
+                    config_url: {
+                        "path": str(config_asset), "kind": "file", "digest": config_digest, "source_path": "fetch.py",
+                        "revision": config_revision,
+                        "members": [{"path": "open_clip_config.json", "type": "file", "digest": config_digest, "exports": [], "dynamic": []}],
+                    },
+                    resolver_url: resolver_asset,
+                }
+                with pytest.raises(ParityError, match="invalid OpenCLIP tokenizer revision"):
+                    _source_inventory(**arguments)
+
+
 def test_openclip_dynamic_model_names_require_typed_resolution(tmp_path):
     revision = "1" * 40
     apis = ["create_model_from_pretrained", "create_model", "create_model_and_transforms"]
@@ -23918,6 +23967,132 @@ def test_openclip_bare_hf_tokenizer_config_uses_model_repository(tmp_path):
     records = _source_inventory(**arguments)
     assert any(record["origin"] == f"release:fetch.py:{decoy_url}" for record in records)
     assert not any(record["origin"] == f"release:fetch.py:{apple_url}" for record in records)
+
+
+def test_openclip_simple_tokenizer_requires_config_but_no_snapshot(tmp_path):
+    config_revision = "1" * 40
+    tokenizer_revision = "2" * 40
+    config_url = f"https://huggingface.co/apple/model/resolve/{config_revision}/open_clip_config.json"
+    apple_url = f"https://huggingface.co/apple/model/tree/{tokenizer_revision}"
+    source = "import open_clip\nopen_clip.get_tokenizer('hf-hub:apple/model')\n"
+    _, downloads = _python_dynamic_inventory("fetch.py", source)
+    config_key = downloads[0]["resolution_key"]
+    tokenizer_key = downloads[1]["resolution_key"]
+
+    def arguments_for(name, document, include_apple=False):
+        root = tmp_path / name
+        root.mkdir()
+        arguments = _python_source_inventory_arguments(root, source)
+        config_asset = root / "open_clip_config.json"
+        config_asset.write_text(json.dumps(document))
+        config_digest = "sha256:" + hashlib.sha256(config_asset.read_bytes()).hexdigest()
+        arguments["resolved_revisions"] = {config_key: config_revision}
+        arguments["offline_assets"] = {
+            config_url: {
+                "path": str(config_asset), "kind": "file", "digest": config_digest, "source_path": "fetch.py",
+                "revision": config_revision,
+                "members": [{"path": "open_clip_config.json", "type": "file", "digest": config_digest, "exports": [], "dynamic": []}],
+            },
+        }
+        if include_apple:
+            arguments["resolved_revisions"][tokenizer_key] = tokenizer_revision
+            apple_asset = _snapshot_release_asset("apple.py", root / "apple", {"tokenizer.json": b"{}\n"})
+            apple_asset["revision"] = tokenizer_revision
+            arguments["offline_assets"][apple_url] = apple_asset
+        return arguments
+
+    for index, text_config in enumerate(({}, {"hf_tokenizer_name": ""}, {"hf_tokenizer_name": None})):
+        document = {"model_cfg": {"embed_dim": 8, "vision_cfg": {}, "text_cfg": text_config}}
+        arguments = arguments_for(f"simple-{index}", document)
+        records = _source_inventory(**arguments)
+        assert not any(record["origin"].startswith("release:fetch.py:https://huggingface.co/apple/model/tree/") for record in records)
+        assert any(record["origin"] == f"release:fetch.py:{config_url}" for record in records)
+
+    for name, document in (
+        ("bare", {"text_cfg": {}}),
+        ("none", {"model_cfg": None}),
+        ("empty", {"model_cfg": {}}),
+    ):
+        arguments = arguments_for(name, document, include_apple=True)
+        records = _source_inventory(**arguments)
+        assert any(record["origin"] == f"release:fetch.py:{apple_url}" for record in records)
+
+
+@pytest.mark.parametrize("model_config", [
+    "invalid",
+    ["invalid"],
+    {"text_cfg": []},
+    {"text_cfg": {"hf_tokenizer_name": ["org/tokenizer"]}},
+    {"text_cfg": {"hf_tokenizer_name": {"repo": "x"}}},
+])
+def test_openclip_invalid_tokenizer_config_types_are_contextual(tmp_path, model_config):
+    config_revision = "1" * 40
+    tokenizer_revision = "2" * 40
+    config_url = f"https://huggingface.co/apple/model/resolve/{config_revision}/open_clip_config.json"
+    tokenizer_url = f"https://huggingface.co/apple/model/tree/{tokenizer_revision}"
+    source = "import open_clip\nopen_clip.get_tokenizer('hf-hub:apple/model')\n"
+    _, downloads = _python_dynamic_inventory("fetch.py", source)
+    config_key = downloads[0]["resolution_key"]
+    tokenizer_key = downloads[1]["resolution_key"]
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    config_asset = tmp_path / "open_clip_config.json"
+    config_asset.write_text(json.dumps({"model_cfg": model_config}))
+    config_digest = "sha256:" + hashlib.sha256(config_asset.read_bytes()).hexdigest()
+    arguments["resolved_revisions"] = {config_key: config_revision, tokenizer_key: tokenizer_revision}
+    arguments["resolved_urls"] = {tokenizer_key: tokenizer_url}
+    tokenizer_asset = _snapshot_release_asset("tokenizer.py", tmp_path / "tokenizer", {"tokenizer.json": b"{}\n"})
+    tokenizer_asset["revision"] = tokenizer_revision
+    arguments["offline_assets"] = {
+        config_url: {
+            "path": str(config_asset), "kind": "file", "digest": config_digest, "source_path": "fetch.py",
+            "revision": config_revision,
+            "members": [{"path": "open_clip_config.json", "type": "file", "digest": config_digest, "exports": [], "dynamic": []}],
+        },
+        tokenizer_url: tokenizer_asset,
+    }
+    with pytest.raises(ParityError, match=r"invalid OpenCLIP (model config|tokenizer source).*(open_clip_config\.json|hf-hub:apple/model)"):
+        _source_inventory(**arguments)
+
+
+def test_openclip_config_selected_tokenizer_allows_matching_resolver(tmp_path):
+    config_revision = "1" * 40
+    tokenizer_revision = "2" * 40
+    config_url = f"https://huggingface.co/apple/model/resolve/{config_revision}/open_clip_config.json"
+    tokenizer_url = f"https://huggingface.co/org/tokenizer/tree/{tokenizer_revision}"
+    other_url = f"https://huggingface.co/org/other/tree/{tokenizer_revision}"
+    source = "import open_clip\nopen_clip.get_tokenizer('hf-hub:apple/model')\n"
+    _, downloads = _python_dynamic_inventory("fetch.py", source)
+    config_key = downloads[0]["resolution_key"]
+    tokenizer_key = downloads[1]["resolution_key"]
+    document = {
+        "model_cfg": {
+            "embed_dim": 8,
+            "vision_cfg": {},
+            "text_cfg": {"hf_tokenizer_name": "org/tokenizer"},
+        },
+    }
+    arguments = _python_source_inventory_arguments(tmp_path, source)
+    config_asset = tmp_path / "open_clip_config.json"
+    config_asset.write_text(json.dumps(document))
+    config_digest = "sha256:" + hashlib.sha256(config_asset.read_bytes()).hexdigest()
+    arguments["resolved_revisions"] = {config_key: config_revision, tokenizer_key: tokenizer_revision}
+    arguments["resolved_urls"] = {tokenizer_key: tokenizer_url}
+    resolver_asset = _snapshot_release_asset("resolver.py", tmp_path / "resolver", {"tokenizer.json": b"{}\n"})
+    resolver_asset["revision"] = tokenizer_revision
+    arguments["offline_assets"] = {
+        config_url: {
+            "path": str(config_asset), "kind": "file", "digest": config_digest, "source_path": "fetch.py",
+            "revision": config_revision,
+            "members": [{"path": "open_clip_config.json", "type": "file", "digest": config_digest, "exports": [], "dynamic": []}],
+        },
+        tokenizer_url: resolver_asset,
+    }
+    records = _source_inventory(**arguments)
+    assert any(record["origin"] == f"release:fetch.py:{tokenizer_url}" for record in records)
+
+    arguments["resolved_urls"] = {tokenizer_key: other_url}
+    with pytest.raises(ParityError, match="tokenizer repository/resolution contradiction|contradictory Python download URL resolver"):
+        _source_inventory(**arguments)
 
 
 def test_openclip_config_selected_local_tokenizer_paths_stay_local(tmp_path):

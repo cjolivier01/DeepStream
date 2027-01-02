@@ -3217,22 +3217,33 @@ an independently resolved immutable commit can seal those file URLs and their
 fallbacks. The `endpoint`
 argument likewise belongs to model kwargs and cannot invent mirror provenance;
 OpenCLIP evidence uses the official default Hub endpoint. `get_tokenizer` on an
-`hf-hub:` model additionally requires the Hub config and
-`AutoTokenizer.from_pretrained` snapshot evidence; a locally registered model
-uses its pinned JSON config without a Hub config download. Sealed
+`hf-hub:` model additionally requires the Hub config and, when a Hub tokenizer is
+selected, `AutoTokenizer.from_pretrained` snapshot evidence; a locally registered
+model uses its pinned JSON config without a Hub config download. Sealed
 `model_cfg.text_cfg.hf_tokenizer_name` selects the tokenizer repository only from
-a truthy outer `model_cfg`; otherwise the model repository is the fallback.
-Config-selected relative or absolute tokenizer paths stay local and never create
-Hub snapshots. Sealed `tokenizer_kwargs` merge with caller kwargs using caller
-precedence. A
+a truthy outer `model_cfg`. A truthy outer config with a missing, empty, or null
+tokenizer name selects `SimpleTokenizer`: sealed config evidence remains
+mandatory, while tokenizer snapshot and tokenizer revision evidence are not
+required. Only an absent or false outer `model_cfg` falls back to the model
+repository. Config-selected relative or absolute tokenizer paths stay local and
+never create Hub snapshots. A truthy non-mapping outer `model_cfg`, a non-mapping
+selected `text_cfg`, or a present non-string tokenizer source fails with a
+contextual `ParityError` naming the config URL or tokenizer callsite. Sealed
+`tokenizer_kwargs` merge with caller kwargs using caller precedence. A
 static config `tokenizer_kwargs.revision` is used only when the caller omits a
 revision and takes precedence over resolver entries; a dynamic caller requires
 its own resolution. Explicit `None`, empty strings, and non-string or container
 literal revisions fail before resolver lookup, while genuine unresolved
-expressions keep typed resolution. Closed `**` mappings receive the same
+expressions keep typed resolution. Constructor-valued `set()`, `frozenset()`,
+and `dict()` revisions fail in direct and closed-`**` forms even when valid
+resolver evidence is available. Closed `**` mappings receive the same
 presence/type checks; genuinely dynamic mappings retain resolver behavior.
 Effective revision type and immutability are validated before accepting tokenizer assets, and derived
-repositories never inherit the CLIP config revision. The caller revision reaches
+repositories never inherit the CLIP config revision. Tokenizer and text-tower
+repository identities and URLs are rewritten to their final config-selected
+values before generic resolver comparison, so `resolved_urls` must match those
+final identities and immutable revisions rather than the provisional `hf-hub:`
+model repository. The caller revision reaches
 `AutoTokenizer.from_pretrained` and
 cannot be replaced by the config revision; mutable `main` fails without a typed
 immutable resolution. File URLs follow `hf_hub_url` identity:
