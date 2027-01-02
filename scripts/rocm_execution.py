@@ -4111,8 +4111,15 @@ def _validate_syscall_policy_evidence(invocation: dict[str, Any], terminal: dict
         raise ValueError("libseccomp path/digest mismatch")
     mount_mapped = library["path"] in getattr(mapped_path, "sealed_mount_sources", set()) or library["path"] in getattr(mapped_path, "sealed_mount_relocations", set())
     expected_library_path = mapped_path(expected["library"]["path"])
-    if library_path.resolve(strict=True) != expected_library_path.resolve(strict=True) and (not mount_mapped or Path(library["path"]).resolve(strict=True) != Path(expected["library"]["path"]).resolve(strict=True)):
-        raise ValueError("libseccomp loaded path mismatch")
+    if library_path.resolve(strict=True) != expected_library_path.resolve(strict=True):
+        same_logical_path = library["path"] == expected["library"]["path"]
+        if mount_mapped and not same_logical_path:
+            try:
+                same_logical_path = Path(library["path"]).resolve(strict=True) == Path(expected["library"]["path"]).resolve(strict=True)
+            except OSError:
+                pass
+        if not mount_mapped or not same_logical_path:
+            raise ValueError("libseccomp loaded path mismatch")
     expected["library"]["path"] = library["path"]
     expected["policy_digest"] = canonical_digest({key: value for key, value in expected.items() if key != "policy_digest"})
     if policy != expected:
